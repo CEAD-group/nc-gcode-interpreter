@@ -121,6 +121,8 @@ pub struct State {
     /// XYZ + translation. Every other axis gets `axis_scale` and its
     /// translation, so programmed A/B/C orientations are never rotated.
     pub rotation: Matrix3,
+    /// Currently selected parent of the programmable frame.
+    settable: [f64; 6],
     /// SCALE/ASCALE factor of each non-geometry axis (manual 3.12.2.6 scales
     /// all path, synchronized and positioning axes): machine = factor * local
     /// + translation. An absent axis has factor 1.
@@ -188,6 +190,13 @@ pub struct State {
     /// The FGROUP value and FGREF radii (axis, radius) at the end of the run.
     pub fgroup: Option<String>,
     pub fgref: Vec<(String, f64)>,
+}
+
+pub(crate) struct SuppressedFrame {
+    rotation: Matrix3,
+    translation: FxMap<String, f64>,
+    axis_scale: FxMap<String, f64>,
+    settable: [f64; 6],
 }
 
 impl State {
@@ -273,6 +282,7 @@ impl State {
             string_table: HashMap::new(),
             translation,
             rotation: frame::IDENTITY,
+            settable: [0.0; 6],
             inverse: frame::IDENTITY,
             rotated: false,
             axis_scale: FxMap::default(),
@@ -397,28 +407,6 @@ impl State {
         BLOCK_ADDRESSES.contains(&key.to_uppercase().as_str())
     }
 
-    /// Updates the translation value for an axis
-    pub fn update_translation(
-        &mut self,
-        axis: &str,
-        value: f64,
-        line_no: usize,
-        preview: &str,
-    ) -> Result<(), ParsingError> {
-        if self.is_axis(axis) {
-            self.translation.insert(axis.to_string(), value);
-            Ok(())
-        } else {
-            Err(ParsingError::UnexpectedAxis {
-                axis: axis.to_string(),
-                axes: self.axis_identifiers.join(", "),
-                line_no,
-                preview: preview.to_string(),
-            })
-        }
-    }
-
-    /// Gets the translation value for an axis
     /// The programmable frame as `[R row-major, t]` when the `frame_*` columns
     /// are requested and it differs from what the last row carried.
     pub fn take_frame_change(&mut self) -> Option<[f64; 12]> {
@@ -453,10 +441,122 @@ impl State {
     /// (manual 3.12.2.1, "deletes all previously programmed frames").
     pub fn reset_frame(&mut self) {
         self.reset_translations();
-        self.rotation = frame::IDENTITY;
-        self.inverse = frame::IDENTITY;
-        self.rotated = false;
+        let [x, y, z, a, b, c] = self.settable;
+        let linear = frame::rpy_rotation(a, b, c);
+        self.set_linear(linear).expect("a settable frame is rigid");
+        for (axis, value) in frame::AXIS_NAMES.iter().zip([x, y, z]) {
+            if value != 0.0 {
+                self.translation.insert(axis.to_string(), value);
+            }
+        }
         self.axis_scale.clear();
+    }
+
+    fn programmable_geometry(&self) -> (Matrix3, [f64; 3]) {
+        let [x, y, z, a, b, c] = self.settable;
+        let r = frame::rpy_rotation(a, b, c);
+        let inverse = std::array::from_fn(|i| std::array::from_fn(|j| r[j][i]));
+        let origin = [x, y, z];
+        let delta = std::array::from_fn(|i| self.get_translation(frame::AXIS_NAMES[i]) - origin[i]);
+        (frame::multiply(&inverse, &self.rotation), frame::apply(&inverse, delta))
+    }
+
+    /// Keep the programmable frame relative to its new parent. The caller decides whether
+    /// the axes describe a restart in workpiece coordinates or a stationary frame switch.
+    fn install_settable(&mut self, pose: [f64; 6]) {
+        if self.settable == pose {
+            return;
+        }
+        let (linear, translation) = self.programmable_geometry();
+        let [x, y, z, a, b, c] = pose;
+        let r = frame::rpy_rotation(a, b, c);
+        self.set_linear(frame::multiply(&r, &linear))
+            .expect("a rigid parent preserves orthogonal columns");
+        for ((key, offset), origin) in frame::AXIS_NAMES
+            .iter()
+            .zip(frame::apply(&r, translation))
+            .zip([x, y, z])
+        {
+            self.translation.insert(key.to_string(), offset + origin);
+        }
+        self.settable = pose;
+    }
+
+    pub fn select_work_offset(&mut self, code: &str, line_no: usize, restart: bool) -> Result<(), ParsingError> {
+        let Some(table) = self.ext.work_offsets.as_ref() else {
+            return Ok(());
+        };
+        let pose = if code == "G500" {
+            [0.0; 6]
+        } else {
+            *table.get(code).ok_or_else(|| {
+                ParsingError::with_context(
+                    line_no,
+                    self.get_line(line_no).unwrap_or("").to_string(),
+                    "work offset".to_string(),
+                    format!("work offset {code} is not defined in work_offsets"),
+                )
+            })?
+        };
+        if self.settable == pose {
+            return Ok(());
+        }
+        if restart {
+            self.install_settable(pose);
+            return Ok(());
+        }
+        self.change_frame(|state| {
+            state.install_settable(pose);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn begin_offset_block<'a>(
+        &mut self,
+        words: impl Iterator<Item = &'a str>,
+        line_no: usize,
+    ) -> Result<Option<SuppressedFrame>, ParsingError> {
+        let mut suppress = false;
+        for word in words {
+            let code = crate::modal_groups::normalize_g_command(word);
+            if matches!(
+                crate::modal_groups::classify_g_command(&code),
+                Some(("gg08_work_offset", _))
+            ) {
+                self.select_work_offset(&code, line_no, false)?;
+            }
+            suppress |= matches!(code.as_str(), "G53" | "G153" | "SUPA" | "G74" | "G75");
+        }
+        if !suppress {
+            return Ok(None);
+        }
+        let saved = SuppressedFrame {
+            rotation: self.rotation,
+            translation: self.translation.clone(),
+            axis_scale: self.axis_scale.clone(),
+            settable: self.settable,
+        };
+        self.change_frame(|state| {
+            state.settable = [0.0; 6];
+            state.reset_frame();
+            Ok(())
+        })?;
+        Ok(Some(saved))
+    }
+
+    pub(crate) fn end_offset_block(&mut self, saved: Option<SuppressedFrame>) -> Result<(), ParsingError> {
+        if let Some(saved) = saved {
+            self.change_frame(|state| {
+                state.settable = saved.settable;
+                state.translation = saved.translation;
+                state.axis_scale = saved.axis_scale;
+                state
+                    .set_linear(saved.rotation)
+                    .expect("restore the validated linear frame");
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// SCALE/ASCALE factor of a non-geometry axis.
@@ -759,9 +859,14 @@ impl State {
     /// stays consistent with its machine X/Y/Z. That only models arcs that
     /// stay circles in the machine plane with the programmed sense of
     /// rotation; any other frame under an arc block is an error.
-    pub fn finish_block_frame(&mut self, last: &mut CellMap, line_no: usize) -> Result<(), ParsingError> {
+    pub fn finish_block_frame(
+        &mut self,
+        last: &mut CellMap,
+        line_no: usize,
+        flattening: bool,
+    ) -> Result<Option<Matrix3>, ParsingError> {
         if !self.rotated {
-            return Ok(());
+            return Ok(None);
         }
         let mut offsets = [0.0; 3];
         let mut programmed = [false; 3];
@@ -776,10 +881,17 @@ impl State {
             _ => None,
         };
         if !programmed.iter().any(|p| *p) && radius.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let normal = self.plane.normal_axis();
         let Some(scale) = frame::plane_similarity(&self.rotation, normal) else {
+            if flattening
+                && self.ext.work_offsets.is_some()
+                && (0..3).all(|c| ((0..3).map(|r| self.rotation[r][c].powi(2)).sum::<f64>() - 1.0).abs() < frame::EPS)
+            {
+                // Leave I/J/K in the programmed plane. The flattener rotates its samples to G500.
+                return Ok(Some(self.rotation));
+            }
             return Err(ParsingError::UnsupportedStatement {
                 line_no,
                 preview: self.get_line(line_no).unwrap_or("").to_string(),
@@ -804,7 +916,7 @@ impl State {
         if let Some(radius) = radius {
             last.insert("CR", Value::Float(radius * scale));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Updates an axis value in local coordinates (without translation). The
@@ -871,12 +983,22 @@ impl State {
     /// g_groups, feed}`, the shape `start` accepts.
     #[allow(dead_code)]
     pub fn final_state(&self) -> FinalState {
+        let mut translation = self.translation.clone();
+        let rotation = if self.settable != [0.0; 6] {
+            let (linear, offset) = self.programmable_geometry();
+            for (key, value) in frame::AXIS_NAMES.iter().zip(offset) {
+                translation.insert(key.to_string(), value);
+            }
+            linear
+        } else {
+            self.rotation
+        };
         FinalState {
             axes: self.axes.clone(),
             symbol_table: self.symbol_table.clone(),
-            translation: self.translation.clone(),
+            translation,
             axis_scale: self.axis_scale.clone(),
-            rotation: self.rotation,
+            rotation,
             string_table: self.string_table.clone(),
             g_groups: self.g_groups.clone(),
             feed: self.feed,

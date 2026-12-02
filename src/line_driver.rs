@@ -644,6 +644,17 @@ fn execute_decoded(
     }
     output.start_row(line.line_no)?;
     let mut flow = BlockFlow::Continue;
+    let suppressed = if state.ext.work_offsets.is_some() {
+        state.begin_offset_block(
+            arena[line.words.clone()].iter().filter_map(|word| match word {
+                Word::GCommand(_, raw) => Some(*raw),
+                _ => None,
+            }),
+            line.line_no,
+        )?
+    } else {
+        None
+    };
     // Split borrows: row insertion vs axis-state updates.
     for word in &arena[line.words.clone()] {
         match word {
@@ -803,13 +814,12 @@ fn execute_decoded(
             }
         }
     }
-    let last = output.last_mut().expect("row was just pushed");
-    // Same end-of-block frame hook as interpret_block (arc words under a rotation).
-    state.finish_block_frame(last, line.line_no)?;
+    output.finish_block_frame(state, line.line_no)?;
     output.seed_assumed_starts(&mut state.assumed_starts);
     if let Some(frame) = state.take_frame_change() {
         output.seed_frame(frame);
     }
+    state.end_offset_block(suppressed)?;
     let last = output.last_mut().expect("row was just pushed");
     if let Some(n) = line.n {
         last.insert("N", Value::Str(n.to_string()));

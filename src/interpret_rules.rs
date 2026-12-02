@@ -1288,7 +1288,7 @@ fn run_subprogram(
     // The rest of the calling block gets a row of its own, after the body's rows.
     output.start_row(call_line)?;
     if let Some(saved) = saved_g_functions {
-        restore_g_functions(name, saved, output, state);
+        restore_g_functions(name, saved, output, state, call_line)?;
     }
     Ok(())
 }
@@ -1408,7 +1408,13 @@ fn run_subprogram_pass(
 
 /// PROC ... SAVE: the modal G functions active before the call are active
 /// again after it (manual 4.2.2.4). They go on the row after the body's rows.
-fn restore_g_functions(name: &str, saved: HashMap<&'static str, String>, output: &mut Output, state: &mut State) {
+fn restore_g_functions(
+    name: &str,
+    saved: HashMap<&'static str, String>,
+    output: &mut Output,
+    state: &mut State,
+    line_no: usize,
+) -> Result<(), ParsingError> {
     let changed: Vec<(&'static str, String)> = state
         .ext
         .modal_g
@@ -1421,6 +1427,8 @@ fn restore_g_functions(name: &str, saved: HashMap<&'static str, String>, output:
             Some(before) => {
                 if group == "gg06_plane_select" {
                     state.set_plane(before);
+                } else if group == "gg08_work_offset" {
+                    state.select_work_offset(before, line_no, false)?;
                 }
                 if let Some(row) = output.last_mut() {
                     row.insert(group, Value::Str(before.clone()));
@@ -1434,6 +1442,7 @@ fn restore_g_functions(name: &str, saved: HashMap<&'static str, String>, output:
             )),
         }
     }
+    Ok(())
 }
 
 /// Bind a VAR parameter to the caller's variable named by `argument`.
@@ -4153,8 +4162,11 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
             // programmed frames"; 3.12.2.4 example 1 relies on a TRANS after
             // AROT dropping the rotation). Bare TRANS is therefore just the reset.
             state.reset_frame();
-            for (key, value) in frame_assignments(assignments, state)? {
-                state.update_translation(&key, value, line_no, &preview)?;
+            let offsets = frame_assignments(assignments, state)?;
+            for (index, (key, value)) in offsets.iter().enumerate() {
+                if !offsets[index + 1..].iter().any(|(later, _)| later == key) {
+                    state.add_translation(key, *value, line_no, &preview)?;
+                }
             }
             Ok(())
         }
@@ -4237,6 +4249,32 @@ fn annotate_error(pair: &Pair<Rule>, context: &str, message: String, state: &Sta
     ParsingError::with_context(line_no, preview, context.to_string(), message)
 }
 
+fn begin_offset_block(
+    block: &Pair<Rule>,
+    state: &mut State,
+    line_no: usize,
+) -> Result<Option<crate::state::SuppressedFrame>, ParsingError> {
+    if state.ext.work_offsets.is_none() {
+        return Ok(None);
+    }
+    // A G word applies to axes anywhere on its block, including axes before it.
+    state.begin_offset_block(
+        block
+            .clone()
+            .into_inner()
+            .filter(|p| p.as_rule() == Rule::statement)
+            .filter_map(|p| p.into_inner().next())
+            .filter(|p| {
+                matches!(
+                    p.as_rule(),
+                    Rule::g_command | Rule::g_command_numbered | Rule::non_returning_function_call
+                )
+            })
+            .map(|p| p.as_str()),
+        line_no,
+    )
+}
+
 pub(crate) fn interpret_block(
     element: Pair<Rule>,
     output: &mut Output,
@@ -4247,6 +4285,7 @@ pub(crate) fn interpret_block(
             // Start this block's output row, flushing the previous one.
             let line_no = element.line_col().0;
             reject_second_call(&element, state)?;
+            let suppressed = begin_offset_block(&element, state, line_no)?;
             output.start_row(line_no)?;
 
             let mut flow = BlockFlow::Continue;
@@ -4292,10 +4331,10 @@ pub(crate) fn interpret_block(
             }
             if had_statements {
                 output.seed_assumed_starts(&mut state.assumed_starts);
-                let last = output.last_mut().expect("Output vector should not be empty");
-                state.finish_block_frame(last, line_no)?;
+                output.finish_block_frame(state, line_no)?;
+                state.end_offset_block(suppressed)?;
                 if !state.ext.m_functions.is_empty() {
-                    let m_codes = match last.get("M") {
+                    let m_codes = match output.last_mut().expect("row started").get("M") {
                         Some(Value::StrList(codes)) => codes.clone(),
                         _ => Vec::new(),
                     };

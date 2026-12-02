@@ -350,6 +350,53 @@ impl Flattener {
     // Arcs
     // ------------------------------------------------------------------
 
+    /// Sample a tilted circle or helix in its programmed plane, then return XYZ to machine axes.
+    pub fn push_framed_arc(
+        &mut self,
+        mut row: Row,
+        out: &mut Vec<Row>,
+        rotation: crate::frame::Matrix3,
+    ) -> Result<(), ParsingError> {
+        use crate::frame::{apply, AXIS_NAMES};
+        let line = row.line_no;
+        let error = |message| ParsingError::with_context(line, "", "tilted arc", message);
+        let [Some(x), Some(y), Some(z)] = AXIS_NAMES.map(|k| self.axis_slot(k)) else {
+            return Err(error("A tilted arc needs XYZ axes"));
+        };
+        let slots = [x, y, z];
+        let [Some(x), Some(y), Some(z)] = slots.map(|s| self.positions[s]) else {
+            return Err(error("A tilted arc needs a known starting XYZ"));
+        };
+        if self.buffering_spline() {
+            self.flush_spline(out);
+        }
+        let start = [x, y, z];
+        let end = std::array::from_fn(|i| cell_float(&row, AXIS_NAMES[i]).unwrap_or(start[i]));
+        let inverse = std::array::from_fn(|i| std::array::from_fn(|j| rotation[j][i]));
+        let local_start = apply(&inverse, start);
+        let local_end = apply(&inverse, end);
+        for i in 0..3 {
+            self.positions[slots[i]] = Some(local_start[i]);
+            row.cells.insert(AXIS_NAMES[i], Value::Float(local_end[i]));
+        }
+        let begin = out.len();
+        self.push(row, out);
+        let samples = &mut out[begin..];
+        if !matches!(samples.first().and_then(|r| r.cells.get("gg01_motion")), Some(Value::Str(code)) if code=="G1") {
+            return Err(error("Could not flatten the arc in its programmed plane"));
+        }
+        for sample in samples.iter_mut() {
+            let local = std::array::from_fn(|i| cell_float(sample, AXIS_NAMES[i]).unwrap_or(local_start[i]));
+            for (key, value) in AXIS_NAMES.into_iter().zip(apply(&rotation, local)) {
+                sample.cells.insert(key, Value::Float(value));
+            }
+        }
+        for (slot, value) in slots.into_iter().zip(end) {
+            self.positions[slot] = Some(value);
+        }
+        Ok(())
+    }
+
     fn flatten_arc(&mut self, row: Row, cw: bool, out: &mut Vec<Row>) {
         let plane = self.plane;
         let u_axis = intern_column(plane.axes[0]);

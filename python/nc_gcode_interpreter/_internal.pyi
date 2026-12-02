@@ -62,6 +62,7 @@ def nc_to_batches(
     stop_on_setal: bool = False,
     defer_rows: bool = False,
     include_frame: bool = False,
+    work_offsets: dict[str, list[float]] | None = None,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 

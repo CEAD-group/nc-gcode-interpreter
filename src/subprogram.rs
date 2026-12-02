@@ -91,6 +91,8 @@ pub struct Extensions {
     /// Keep finished rows batched across provider calls instead of sending
     /// them first; for a consumer that reads no row before the run ends.
     pub defer_rows: bool,
+    /// Settable frames relative to G500, as X/Y/Z and frame rotations about X/Y/Z in degrees.
+    pub work_offsets: Option<HashMap<String, [f64; 6]>>,
     /// Put the programmable frame on the rows (`frame_*` columns).
     pub include_frame: bool,
 }
@@ -172,6 +174,7 @@ pub(crate) struct ExtState {
     pub required: Arc<HashSet<String>>,
     pub stop_on_setal: bool,
     pub include_frame: bool,
+    pub work_offsets: Option<Arc<HashMap<String, [f64; 6]>>>,
     external_names: Arc<HashSet<String>>,
     provider: Option<SharedProvider>,
     /// The batch sink to flush before a provider call, when rows are streamed.
@@ -231,6 +234,10 @@ impl ExtState {
             .into_iter()
             .map(|(number, name)| (number, name.to_uppercase()))
             .collect();
+        let mut modal_g = HashMap::new();
+        if extensions.work_offsets.is_some() {
+            modal_g.insert("gg08_work_offset", "G500".to_string());
+        }
         ExtState {
             required: Arc::new(
                 extensions
@@ -241,13 +248,14 @@ impl ExtState {
             ),
             stop_on_setal: extensions.stop_on_setal,
             include_frame: extensions.include_frame,
+            work_offsets: extensions.work_offsets.map(Arc::new),
             m_functions: Arc::new(m_functions),
             subprograms: Arc::new(subprograms),
             external_names: Arc::new(names),
             provider,
             flush: None,
             frames: Vec::new(),
-            modal_g: HashMap::new(),
+            modal_g,
             parsed: HashMap::new(),
         }
     }

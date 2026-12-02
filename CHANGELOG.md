@@ -4,6 +4,10 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## Unreleased
+
+- A caller can supply a work-offset table to interpret moves in G54 through G57 and G505 through G599 in a common G500 frame. Partial-axis moves, programmable frames and flattened arcs use the active offset.
+
 ## [v0.4.2] - 2026-11-28
 
 ### Added

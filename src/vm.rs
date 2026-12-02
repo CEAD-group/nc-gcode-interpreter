@@ -306,6 +306,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     }
     let line_no = block.line_col().0;
     reject_second_call(&block, state)?;
+    let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
 
     // Mirror `interpret_block`: process EVERY item, letting the control-flow
@@ -349,14 +350,14 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     }
     // Same end-of-block frame hook as interpret_block (arc words under a rotation).
     if had_statements {
-        let last = output.last_mut().expect("row started");
-        state.finish_block_frame(last, line_no)?;
+        output.finish_block_frame(state, line_no)?;
         output.seed_assumed_starts(&mut state.assumed_starts);
     }
     // A frame block is no statement, and its comment or block number can still give a row.
     if let Some(frame) = state.take_frame_change() {
         output.seed_frame(frame);
     }
+    state.end_offset_block(suppressed)?;
     Ok(match flow {
         BlockFlow::Continue => Step::Continue,
         BlockFlow::EndProgram => Step::EndProgram,
