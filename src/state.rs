@@ -503,12 +503,13 @@ impl State {
         }
         if restart {
             self.install_settable(pose);
-            return Ok(());
+        } else {
+            self.change_frame(|state| {
+                state.install_settable(pose);
+                Ok(())
+            })?;
         }
-        self.change_frame(|state| {
-            state.install_settable(pose);
-            Ok(())
-        })
+        self.check_rotation_axes(line_no, self.get_line(line_no).unwrap_or(""))
     }
 
     pub(crate) fn begin_offset_block<'a>(
@@ -654,6 +655,10 @@ impl State {
                 ),
             });
         }
+        self.check_rotation_axes(line_no, preview)
+    }
+
+    fn check_rotation_axes(&self, line_no: usize, preview: &str) -> Result<(), ParsingError> {
         // A geometry axis that is not configured cannot report the motion a
         // rotation would give it, so the frame must not mix it with another.
         for (index, key) in self.geometry_keys.iter().enumerate() {

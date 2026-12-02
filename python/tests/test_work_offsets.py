@@ -115,3 +115,8 @@ def test_export_requires_resolved_curve_and_orientation(tmp_path):
     tilted, _ = run("G511 G0 X0 Y0 Z0 A30")
     with pytest.raises(ValueError, match="orienting A/B/C"):
         dataframe_to_nc(tilted, output)
+
+
+def test_rotated_offset_requires_each_coupled_geometry_axis():
+    with pytest.raises(NcError, match="axis Y, which is not a configured axis"):
+        run("G511 G0 X4", axis_identifiers=["X"])
