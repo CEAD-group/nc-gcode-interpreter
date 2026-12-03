@@ -517,17 +517,24 @@ mod python_bindings {
                 let mut table = HashMap::new();
                 for (key, pose) in rows {
                     let code = crate::modal_groups::normalize_g_command(&key.to_uppercase());
-                    if !matches!(
+                    let problem = if !matches!(
                         crate::modal_groups::classify_g_command(&code),
                         Some(("gg08_work_offset", _))
-                    ) || pose.iter().any(|v| !v.is_finite())
-                        || (code == "G500" && pose != [0.0; 6])
-                        || table.insert(code, pose).is_some()
-                    {
-                        return Err(PyValueError::new_err(format!(
-                            "Invalid or duplicate work_offsets entry {key}"
-                        )));
+                    ) {
+                        Some("is not a settable work offset (G500, G54-G57, G505-G599)")
+                    } else if pose.iter().any(|v| !v.is_finite()) {
+                        Some("has a value that is not finite")
+                    } else if code == "G500" && pose != [0.0; 6] {
+                        Some("must be all zeros, because G500 is the reference frame")
+                    } else if table.contains_key(&code) {
+                        Some("names an offset that another key already names")
+                    } else {
+                        None
+                    };
+                    if let Some(problem) = problem {
+                        return Err(PyValueError::new_err(format!("work_offsets entry {key} {problem}")));
                     }
+                    table.insert(code, pose);
                 }
                 Ok(table)
             })

@@ -1,5 +1,8 @@
 """Settable and programmable frames under both interpreter paths."""
 
+import itertools
+import math
+
 import polars as pl
 import pytest
 from nc_gcode_interpreter import (
@@ -83,6 +86,53 @@ def test_tilted_helical_arc_uses_the_programmed_plane():
         assert 28 - 1e-8 <= y <= 30 + 1e-8
     assert arc[-1] == pytest.approx((10, 28, 8))
     assert frame.select("X", "Y", "Z").row(-1) == pytest.approx((11, 28, 8))
+
+
+# Images of local X1, Y1, Z1 under Rz(30) Ry(20) Rx(10), the Z Y' X'' order of MD10600 = 1.
+TILTED = {"G508": [0, 0, 0, 10, 20, 30]}
+TILTED_AXES = [
+    (0.81380, 0.46985, -0.34202),
+    (-0.44097, 0.88256, 0.16318),
+    (0.37852, 0.01803, 0.92542),
+]
+
+
+def test_offset_rotated_about_two_axes_turns_z_then_y_then_x():
+    frame, _ = nc_to_dataframe("G508 G0 X1 Y0 Z0\nX0 Y1\nY0 Z1", work_offsets=TILTED)
+    for row, expected in enumerate(TILTED_AXES):
+        assert frame.select("X", "Y", "Z").row(row) == pytest.approx(expected, abs=1e-5)
+
+
+def test_arc_flattens_in_an_offset_rotated_about_two_axes():
+    frame, _ = nc_to_dataframe(
+        "G508 G0 X1 Y0 Z0\nG2 X0 Y-1 I-1 J0 F600", work_offsets=TILTED, flatten_tolerance=0.01
+    )
+    points = frame.select("X", "Y", "Z").rows()
+    assert len(points) > 4
+    local = [
+        tuple(sum(a * p for a, p in zip(axis, point, strict=True)) for axis in TILTED_AXES)
+        for point in points
+    ]
+    angles = [math.atan2(y, x) for x, y, _ in local]
+    for x, y, z in local:
+        assert x**2 + y**2 == pytest.approx(1, abs=1e-4)
+        assert z == pytest.approx(0, abs=1e-4)
+    assert all(later < earlier for earlier, later in itertools.pairwise(angles))
+    assert points[-1] == pytest.approx(tuple(-v for v in TILTED_AXES[1]), abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    "table, message",
+    [
+        ({"G53": [0] * 6}, "G53 is not a settable work offset"),
+        ({"G54": [0, 0, float("nan"), 0, 0, 0]}, "G54 has a value that is not finite"),
+        ({"G500": [1, 0, 0, 0, 0, 0]}, "G500 must be all zeros"),
+        ({"G54": [0] * 6, "g54": [0] * 6}, "(?i)g54 names an offset that another key already names"),
+    ],
+)
+def test_invalid_table_entry_names_the_rule(table, message):
+    with pytest.raises(ValueError, match=message):
+        nc_to_dataframe("G0 X0", work_offsets=table)
 
 
 def test_save_restores_implicit_g500():

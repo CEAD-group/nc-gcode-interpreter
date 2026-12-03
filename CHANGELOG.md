@@ -6,7 +6,20 @@ released to PyPI.
 
 ## Unreleased
 
-- A caller can supply a work-offset table to interpret moves in G54 through G57 and G505 through G599 in a common G500 frame. Partial-axis moves, programmable frames and flattened arcs use the active offset.
+### Added
+
+- `nc_to_dataframe` and `nc_to_batches` take a `work_offsets` table (#139)
+  that maps G54 to G57 and G505 to G599 to a pose in G500, and then report
+  X, Y, Z and the `frame_*` columns in G500. Selecting an offset holds the
+  machine position, so partial-axis moves, `IC` increments, programmable
+  frames and flattened arcs and helices follow the active offset. G53, G153,
+  SUPA, G74 and G75 suppress the offset and the programmable frame for their
+  block only. Selecting an offset the table does not define raises an error
+  naming the block. A Boolean `xyz_in_g500` column marks the resolved rows.
+  `nc_to_rows` and the command-line tools do not take the table.
+- `dataframe_to_nc` writes a frame with `xyz_in_g500` as G500 and G90 moves,
+  so the exported program reproduces the same positions. It refuses curved
+  motions that were not flattened and any A, B or C column.
 
 ## [v0.4.2] - 2026-11-28
 

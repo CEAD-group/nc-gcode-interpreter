@@ -212,9 +212,16 @@ def nc_to_dataframe(
         Map settable work offsets (G54-G57, G505-G599) to [X, Y, Z, rot X,
         rot Y, rot Z] in G500, in program length units and frame RPY degrees.
         Supplying a table resolves XYZ and frame columns in G500. G500 is
-        identity. A selected offset missing from the table raises an error.
-        The Boolean column ``xyz_in_g500`` records the XYZ coordinate system
-        while ``gg08_work_offset`` continues to report the selected offset.
+        identity and a non-zero G500 entry is refused; when the control's
+        $P_UIFR[0] carries values, pass inv(T_G500) @ T_Gn for each offset.
+        The translation is the sum of the coarse and fine parts (TR + FI);
+        settable SCALE and MIRROR are not represented. A program that writes
+        $P_UIFR does not change what the table selects. A selected offset
+        missing from the table raises an error. The Boolean column
+        ``xyz_in_g500`` records the XYZ coordinate system while
+        ``gg08_work_offset`` continues to report the selected offset.
+        ``nc_to_dataframe`` and ``nc_to_batches`` take the table;
+        ``nc_to_rows`` and the command-line tools do not.
     include_frame: bool, optional
         If True, add the programmable frame (TRANS, ROT, SCALE, MIRROR and
         their additive forms) that is active on each row as twelve Float64
@@ -222,7 +229,8 @@ def nc_to_dataframe(
         `frame_tx`, `frame_ty`, `frame_tz`, the translation t, in machine XYZ
         = R * local XYZ + t. R is the rotation with the scale and mirror
         factors folded in, so it is a pure rotation only while no SCALE or
-        MIRROR is active.
+        MIRROR is active. With ``work_offsets`` the columns hold the
+        selected offset times the programmable frame, in G500.
         The values are written on the first row and on the first row after
         each change, and forward-filled like the axis columns; with
         `disable_forward_fill` the other rows are null. Programmed A/B/C
@@ -235,6 +243,9 @@ def nc_to_dataframe(
         A tuple containing:
         - A Polars DataFrame representing the parsed G-code.
         - A nested dictionary representing the final state after execution.
+          With ``work_offsets`` its translation and rotation are the
+          programmable frame relative to the selected offset, as ``start``
+          expects.
 
     Raises:
     -------
@@ -753,7 +764,10 @@ def nc_to_batches(
     with ``how="diagonal"`` and select the final column order.
 
     The returned iterator exposes a ``state`` attribute holding the final
-    interpreter state once it is exhausted, like :func:`nc_to_rows`.
+    interpreter state once it is exhausted, like :func:`nc_to_rows`. With
+    ``work_offsets`` its translation and rotation are the programmable frame
+    relative to the selected offset, while the ``frame_*`` columns hold the
+    offset times the programmable frame.
     ``definitions``, ``variables`` and ``start`` work as in
     :func:`nc_to_dataframe`.
 
