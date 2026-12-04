@@ -998,6 +998,15 @@ impl State {
         } else {
             self.rotation
         };
+        // A settable frame has XYZ even when the caller configured fewer axes.
+        // Restart input accepts translations only for the configured axes.
+        if self.ext.work_offsets.is_some() {
+            for (key, configured) in frame::AXIS_NAMES.iter().zip(self.geometry_keys) {
+                if configured.is_none() {
+                    translation.remove(*key);
+                }
+            }
+        }
         FinalState {
             axes: self.axes.clone(),
             symbol_table: self.symbol_table.clone(),

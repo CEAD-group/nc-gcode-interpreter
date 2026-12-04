@@ -170,3 +170,14 @@ def test_export_requires_resolved_curve_and_orientation(tmp_path):
 def test_rotated_offset_requires_each_coupled_geometry_axis():
     with pytest.raises(NcError, match="axis Y, which is not a configured axis"):
         run("G511 G0 X4", axis_identifiers=["X"])
+
+
+@pytest.mark.parametrize("last_frame", ["G54", "G500"])
+def test_restart_with_reduced_axes(last_frame):
+    options = dict(axis_identifiers=["X"], work_offsets={"G54": [20, 30, 40, 0, 0, 0]})
+    program = f"G54 G0 X1\nTRANS X2\nX4\n{last_frame}"
+    expected, _ = nc_to_dataframe(program + "\nX=IC(1)", **options)
+    _, state = nc_to_dataframe(program, **options)
+    assert set(state["translation"]) == {"X"}
+    resumed, _ = nc_to_dataframe("X=IC(1)", start=state, **options)
+    assert resumed["X"][-1] == pytest.approx(expected["X"][-1])
