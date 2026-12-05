@@ -371,6 +371,7 @@ pub struct OutputRows {
     /// sink: arc and spline rows are replaced by sampled runs of G1 rows
     /// before they reach the sink (see [`crate::flatten`]).
     flattener: Option<crate::flatten::Flattener>,
+    arc_frame: Option<crate::frame::Matrix3>,
     /// Reused output buffer for the flattener (one allocation per run, not per row).
     flattened: Vec<Row>,
     /// Whether the once-per-run G91 warning has fired (see `flush`).
@@ -613,6 +614,7 @@ impl OutputRows {
             sink: RowSink::Collect(Vec::new()),
             record_variables: false,
             flattener: None,
+            arc_frame: None,
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
@@ -630,6 +632,7 @@ impl OutputRows {
             sink: RowSink::Stream(sender),
             record_variables: true,
             flattener: None,
+            arc_frame: None,
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
@@ -714,6 +717,7 @@ impl OutputRows {
             // log: on only when the caller opted in via `include_variables`.
             record_variables,
             flattener: None,
+            arc_frame: None,
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
@@ -776,6 +780,11 @@ impl OutputRows {
         );
     }
 
+    pub fn finish_block_frame(&mut self, state: &mut crate::state::State, line_no: usize) -> Result<(), ParsingError> {
+        self.arc_frame = state.finish_block_frame(&mut self.current.cells, line_no, self.flattener.is_some())?;
+        Ok(())
+    }
+
     pub fn seed_assumed_starts(&mut self, starts: &mut Vec<(String, f64)>) {
         for (axis, machine_value) in starts.drain(..) {
             if let Some(flattener) = self.flattener.as_mut() {
@@ -811,6 +820,7 @@ impl OutputRows {
                 sink: RowSink::Collect(rows.clone()),
                 record_variables: self.record_variables,
                 flattener: None,
+                arc_frame: None,
                 flattened: Vec::new(),
                 warned_g91: self.warned_g91,
                 call_context: self.call_context.clone(),
@@ -843,7 +853,11 @@ impl OutputRows {
     fn deliver(&mut self, row: Row) -> Result<Option<Row>, ParsingError> {
         if let Some(mut flattener) = self.flattener.take() {
             let mut flattened = std::mem::take(&mut self.flattened);
-            flattener.push(row, &mut flattened);
+            if let Some(frame) = self.arc_frame.take() {
+                flattener.push_framed_arc(row, &mut flattened, frame)?;
+            } else {
+                flattener.push(row, &mut flattened);
+            }
             self.flattener = Some(flattener);
             // Keep one recycled row for the caller to reuse; hand any others the
             // sink returns this call straight back to the pool so they are not

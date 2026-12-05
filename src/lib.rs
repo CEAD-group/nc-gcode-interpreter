@@ -495,6 +495,7 @@ mod python_bindings {
         stop_on_setal: bool,
         defer_rows: bool,
         include_frame: bool,
+        work_offsets: Option<HashMap<String, [f64; 6]>>,
     ) -> PyResult<(
         mpsc::Receiver<WorkerMessage>,
         mpsc::Receiver<Result<FinalState, ErrInfo>>,
@@ -511,7 +512,35 @@ mod python_bindings {
             });
             (names, provider)
         });
+        let work_offsets = work_offsets
+            .map(|rows| {
+                let mut table = HashMap::new();
+                for (key, pose) in rows {
+                    let code = crate::modal_groups::normalize_g_command(&key.to_uppercase());
+                    let problem = if !matches!(
+                        crate::modal_groups::classify_g_command(&code),
+                        Some(("gg08_work_offset", _))
+                    ) {
+                        Some("is not a settable work offset (G500, G54-G57, G505-G599)")
+                    } else if pose.iter().any(|v| !v.is_finite()) {
+                        Some("has a value that is not finite")
+                    } else if code == "G500" && pose != [0.0; 6] {
+                        Some("must be all zeros, because G500 is the reference frame")
+                    } else if table.contains_key(&code) {
+                        Some("names an offset that another key already names")
+                    } else {
+                        None
+                    };
+                    if let Some(problem) = problem {
+                        return Err(PyValueError::new_err(format!("work_offsets entry {key} {problem}")));
+                    }
+                    table.insert(code, pose);
+                }
+                Ok(table)
+            })
+            .transpose()?;
         let extensions = Extensions {
+            work_offsets,
             subprograms,
             external,
             m_functions,
@@ -1134,7 +1163,7 @@ mod python_bindings {
     /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
     /// `nc_to_dataframe`.
     #[pyfunction]
-    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false))]
+    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_batches(
         input: PyBackedStr,
@@ -1159,6 +1188,7 @@ mod python_bindings {
         stop_on_setal: bool,
         defer_rows: bool,
         include_frame: bool,
+        work_offsets: Option<HashMap<String, [f64; 6]>>,
         py: Python<'_>,
     ) -> PyResult<NcBatchIterator> {
         // The provider declares the variable names it serves.
@@ -1192,6 +1222,7 @@ mod python_bindings {
             stop_on_setal,
             defer_rows,
             include_frame,
+            work_offsets,
         )?;
 
         Ok(NcBatchIterator {

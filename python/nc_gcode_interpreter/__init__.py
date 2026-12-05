@@ -135,6 +135,7 @@ def nc_to_dataframe(
     required_subprograms: "Iterable[str] | None" = None,
     stop_on_setal: bool = False,
     include_frame: bool = False,
+    work_offsets: dict[str, list[float]] | None = None,
 ) -> tuple[pl.DataFrame, dict]:
     """
     Parses Sinumerik-flavored NC G-code and converts it into a Polars DataFrame along with the final state.
@@ -207,6 +208,20 @@ def nc_to_dataframe(
         across a jump, matching the streaming `nc_to_rows`. Never
         forward-filled; `dataframe_to_nc` ignores it. Default False (column
         absent, output schema unchanged).
+    work_offsets: dict, optional
+        Map settable work offsets (G54-G57, G505-G599) to [X, Y, Z, rot X,
+        rot Y, rot Z] in G500, in program length units and frame RPY degrees.
+        Supplying a table resolves XYZ and frame columns in G500. G500 is
+        identity and a non-zero G500 entry is refused; when the control's
+        $P_UIFR[0] carries values, pass inv(T_G500) @ T_Gn for each offset.
+        The translation is the sum of the coarse and fine parts (TR + FI);
+        settable SCALE and MIRROR are not represented. A program that writes
+        $P_UIFR does not change what the table selects. A selected offset
+        missing from the table raises an error. The Boolean column
+        ``xyz_in_g500`` records the XYZ coordinate system while
+        ``gg08_work_offset`` continues to report the selected offset.
+        ``nc_to_dataframe`` and ``nc_to_batches`` take the table;
+        ``nc_to_rows`` and the command-line tools do not.
     include_frame: bool, optional
         If True, add the programmable frame (TRANS, ROT, SCALE, MIRROR and
         their additive forms) that is active on each row as twelve Float64
@@ -214,7 +229,8 @@ def nc_to_dataframe(
         `frame_tx`, `frame_ty`, `frame_tz`, the translation t, in machine XYZ
         = R * local XYZ + t. R is the rotation with the scale and mirror
         factors folded in, so it is a pure rotation only while no SCALE or
-        MIRROR is active.
+        MIRROR is active. With ``work_offsets`` the columns hold the
+        selected offset times the programmable frame, in G500.
         The values are written on the first row and on the first row after
         each change, and forward-filled like the axis columns; with
         `disable_forward_fill` the other rows are null. Programmed A/B/C
@@ -227,6 +243,9 @@ def nc_to_dataframe(
         A tuple containing:
         - A Polars DataFrame representing the parsed G-code.
         - A nested dictionary representing the final state after execution.
+          With ``work_offsets`` its translation and rotation are the
+          programmable frame relative to the selected offset, as ``start``
+          expects.
 
     Raises:
     -------
@@ -279,10 +298,11 @@ def nc_to_dataframe(
         # No row is read before the run ends, so a provider call need not wait for one.
         defer_rows=True,
         include_frame=include_frame,
+        work_offsets=work_offsets,
     )
     # pl.DataFrame wraps each Arrow record batch via __arrow_c_array__ (polars
     # >= 1.3), no pyarrow needed. Exhaust the iterator before reading .state.
-    frames: list[pl.DataFrame] = [_batch_frame(batch) for batch in it]
+    frames: list[pl.DataFrame] = [_batch_frame(batch, work_offsets is not None) for batch in it]
     state = it.state
     if not frames:
         # A program with no output rows (e.g. only variable assignments) yields
@@ -373,7 +393,7 @@ _G_GROUP_CATEGORIES: dict[str, pl.Series] = {
 }
 
 
-def _batch_frame(batch: Any) -> pl.DataFrame:
+def _batch_frame(batch: Any, xyz_in_g500: bool) -> pl.DataFrame:
     """Wrap one Arrow batch from Rust, with every G-group column as its Enum.
 
     Rust sends each G-group column as UInt8 indices into the group's commands
@@ -381,7 +401,9 @@ def _batch_frame(batch: Any) -> pl.DataFrame:
     Enum, since polars 2 no longer casts integers to an Enum.
     """
     frame = pl.DataFrame(batch)
-    columns = [_G_GROUP_CATEGORIES[name].gather(frame[name]) for name in frame.columns if name in _G_GROUP_CATEGORIES]
+    columns: list[pl.Series | pl.Expr] = [_G_GROUP_CATEGORIES[name].gather(frame[name]) for name in frame.columns if name in _G_GROUP_CATEGORIES]
+    if xyz_in_g500:
+        columns.append(pl.lit(True).alias("xyz_in_g500"))
     return frame.with_columns(columns) if columns else frame
 
 
@@ -432,7 +454,7 @@ def sanitize_dataframe(
 
     # Value columns: anything that is not a known string/list column.
     value_columns = [
-        c for c in df.columns if c not in string_columns and c not in ("M", "N")
+        c for c in df.columns if c not in string_columns and c not in ("M", "N", "xyz_in_g500")
     ]
 
     # Cast to the canonical dtypes.
@@ -456,6 +478,7 @@ def sanitize_dataframe(
         *known_axes,
         *sorted(c for c in value_columns if c not in known_axes and c not in block_addresses),
         *block_addresses,
+        "xyz_in_g500",
         "T",
         "M",
         "non_returning_function_call",
@@ -502,6 +525,16 @@ def dataframe_to_nc(df: pl.DataFrame, file_path: str | Path):
     >>> df = pl.DataFrame({'X': [10, 20], 'Y': [0, 0], 'Z': [0, 0]})
     >>> dataframe_to_nc(df, 'output.MPF')
     """
+    if "xyz_in_g500" in df.columns:
+        if df["xyz_in_g500"].null_count() or not df["xyz_in_g500"].all():
+            raise ValueError("Cannot export mixed XYZ coordinate systems")
+        if "gg01_motion" in df.columns and not df["gg01_motion"].drop_nulls().is_in(["G0", "G1"]).all():
+            raise ValueError("Flatten curved motions before exporting G500 coordinates")
+        if {"A", "B", "C"} & set(df.columns):
+            raise ValueError("G500 XYZ export requires orienting A/B/C in the output frame")
+        df = df.drop("xyz_in_g500", "flattened", strict=False).with_columns(
+            pl.lit("G500").alias("gg08_work_offset"), pl.lit("G90").alias("gg14_wp_measure_mode")
+        )
     df = sanitize_dataframe(df)
     # Python prototype of df to nc conversion code
     float_cols = [col for col in df.columns if df[col].dtype == pl.Float64]
@@ -654,14 +687,15 @@ class _BatchIterator:
     the iterator returned by :func:`nc_to_rows`.
     """
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, xyz_in_g500: bool) -> None:
         self._inner = inner
+        self._xyz_in_g500 = xyz_in_g500
 
     def __iter__(self) -> "Iterator[pl.DataFrame]":
         return self
 
     def __next__(self) -> pl.DataFrame:
-        return _batch_frame(next(self._inner))
+        return _batch_frame(next(self._inner), self._xyz_in_g500)
 
     @property
     def state(self) -> dict | None:
@@ -712,6 +746,7 @@ def nc_to_batches(
     required_subprograms: "Iterable[str] | None" = None,
     stop_on_setal: bool = False,
     include_frame: bool = False,
+    work_offsets: dict[str, list[float]] | None = None,
 ) -> _BatchIterator:
     """Interpret an NC program into a stream of columnar polars DataFrames.
 
@@ -729,7 +764,10 @@ def nc_to_batches(
     with ``how="diagonal"`` and select the final column order.
 
     The returned iterator exposes a ``state`` attribute holding the final
-    interpreter state once it is exhausted, like :func:`nc_to_rows`.
+    interpreter state once it is exhausted, like :func:`nc_to_rows`. With
+    ``work_offsets`` its translation and rotation are the programmable frame
+    relative to the selected offset, while the ``frame_*`` columns hold the
+    offset times the programmable frame.
     ``definitions``, ``variables`` and ``start`` work as in
     :func:`nc_to_dataframe`.
 
@@ -780,5 +818,6 @@ def nc_to_batches(
         None if required_subprograms is None else list(required_subprograms),
         stop_on_setal,
         include_frame=include_frame,
+        work_offsets=work_offsets,
     )
-    return _BatchIterator(inner)
+    return _BatchIterator(inner, work_offsets is not None)

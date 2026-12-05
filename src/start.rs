@@ -568,6 +568,9 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
         if column == "gg06_plane_select" {
             state.set_plane(&code);
         }
+        if column == "gg08_work_offset" {
+            state.select_work_offset(&code, 1, true)?;
+        }
         // A PROC with SAVE restores the groups to these values.
         state.ext.modal_g.insert(column, code.clone());
         seed.push((column, Value::Str(code)));
