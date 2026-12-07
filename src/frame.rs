@@ -58,6 +58,78 @@ impl Plane {
 
 pub const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
 
+/// What changed the frame, as reported in the frame events table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// The frame the program starts in.
+    Start,
+    Trans,
+    Atrans,
+    G58,
+    G59,
+    Rot,
+    Arot,
+    Rots,
+    Arots,
+    Crots,
+    Scale,
+    Ascale,
+    Mirror,
+    Amirror,
+    /// A settable work offset selection (G500, G54, ...) from `work_offsets`.
+    WorkOffset,
+    /// G53, G153, SUPA, G74 or G75 suppressing the frame for their block.
+    Suppress,
+    /// The frame coming back after a suppressing block.
+    Restore,
+    /// A change no frame statement accounts for.
+    Unknown,
+}
+
+impl FrameKind {
+    pub fn from_keyword(keyword: &str) -> Option<FrameKind> {
+        Some(match keyword {
+            "TRANS" => FrameKind::Trans,
+            "ATRANS" => FrameKind::Atrans,
+            "G58" => FrameKind::G58,
+            "G59" => FrameKind::G59,
+            "ROT" => FrameKind::Rot,
+            "AROT" => FrameKind::Arot,
+            "ROTS" => FrameKind::Rots,
+            "AROTS" => FrameKind::Arots,
+            "CROTS" => FrameKind::Crots,
+            "SCALE" => FrameKind::Scale,
+            "ASCALE" => FrameKind::Ascale,
+            "MIRROR" => FrameKind::Mirror,
+            "AMIRROR" => FrameKind::Amirror,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrameKind::Start => "start",
+            FrameKind::Trans => "TRANS",
+            FrameKind::Atrans => "ATRANS",
+            FrameKind::G58 => "G58",
+            FrameKind::G59 => "G59",
+            FrameKind::Rot => "ROT",
+            FrameKind::Arot => "AROT",
+            FrameKind::Rots => "ROTS",
+            FrameKind::Arots => "AROTS",
+            FrameKind::Crots => "CROTS",
+            FrameKind::Scale => "SCALE",
+            FrameKind::Ascale => "ASCALE",
+            FrameKind::Mirror => "MIRROR",
+            FrameKind::Amirror => "AMIRROR",
+            FrameKind::WorkOffset => "work_offset",
+            FrameKind::Suppress => "suppress",
+            FrameKind::Restore => "restore",
+            FrameKind::Unknown => "unknown",
+        }
+    }
+}
+
 /// Index of a geometry axis by its (uppercase) name.
 pub fn geometry_index(key: &str) -> Option<usize> {
     match key {

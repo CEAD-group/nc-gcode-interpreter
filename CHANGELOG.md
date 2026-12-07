@@ -11,6 +11,14 @@ released to PyPI.
 - `NcError.axis` holds the axis an `unexpected_axis` or `missing_axis_mapping`
   error is about (#143), so a caller that offers a fix need not parse the
   message. It is `None` for every other kind.
+- `nc_to_batches(..., include_frame_events=True)` exposes `frame_events` once
+  the iterator is exhausted (#144): one row per change of the frame, with
+  `row_idx` (the output row the new frame first applies to), `line_no` (the
+  line of the statement), `kind` (`TRANS`, `AROT`, ..., `work_offset`,
+  `suppress`, `restore` or `start`) and the twelve `frame_*` values after the
+  change. The last event with `row_idx <= k` holds the frame of row `k`, as
+  the dense `include_frame` columns show it, so a caller that only needs the
+  changes no longer pays for twelve columns per row.
 
 ## [v0.4.3] - 2026-12-05
 

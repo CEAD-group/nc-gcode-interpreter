@@ -816,9 +816,7 @@ fn execute_decoded(
     }
     output.finish_block_frame(state, line.line_no)?;
     output.seed_assumed_starts(&mut state.assumed_starts);
-    if let Some(frame) = state.take_frame_change() {
-        output.seed_frame(frame);
-    }
+    output.note_frame_change(state);
     state.end_offset_block(suppressed)?;
     let last = output.last_mut().expect("row was just pushed");
     if let Some(n) = line.n {

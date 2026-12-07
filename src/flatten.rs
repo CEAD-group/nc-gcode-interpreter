@@ -560,6 +560,7 @@ impl Flattener {
                 line_no: row.line_no,
                 cells,
                 variable_changes: Vec::new(),
+                frame_events: Vec::new(),
             });
         }
 
@@ -567,6 +568,7 @@ impl Flattener {
         geometry.extend(linear.iter().map(|&(axis, _, _)| axis));
         merge_aux_cells(&row, &mut emitted[0], &geometry);
         emitted[0].variable_changes = row.variable_changes.clone();
+        emitted[0].frame_events = row.frame_events.clone();
 
         self.track_positions(&row);
         // The final position of unprogrammed plane axes is the arc endpoint
@@ -738,6 +740,7 @@ impl Flattener {
                             line_no: row.line_no,
                             cells,
                             variable_changes: Vec::new(),
+                            frame_events: Vec::new(),
                         });
                     } else {
                         for (si, sample) in samples.iter().enumerate() {
@@ -761,11 +764,13 @@ impl Flattener {
                                 line_no: row.line_no,
                                 cells,
                                 variable_changes: Vec::new(),
+                                frame_events: Vec::new(),
                             });
                         }
                     }
                     merge_aux_cells(&row, &mut emitted[0], &channels);
                     emitted[0].variable_changes = row.variable_changes.clone();
+                    emitted[0].frame_events = row.frame_events.clone();
                     if first_motion_pending {
                         emitted[0]
                             .cells
@@ -1371,6 +1376,7 @@ mod tests {
             line_no,
             cells: map,
             variable_changes: Vec::new(),
+            frame_events: Vec::new(),
         }
     }
 

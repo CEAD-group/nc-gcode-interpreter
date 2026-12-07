@@ -4153,7 +4153,7 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
     let assignments: Vec<Pair<Rule>> = pairs.collect();
 
     // A frame instruction never moves the machine (State::change_frame).
-    state.change_frame(|state| match op.as_str() {
+    state.change_frame_as(crate::frame::FrameKind::from_keyword(&op), |state| match op.as_str() {
         "TRANS" => {
             // TRANS is a substituting frame instruction: it deletes ALL
             // previously programmed frame components, the rotation included
@@ -4326,9 +4326,7 @@ pub(crate) fn interpret_block(
             // Only a statement row can carry arc words; a control block's
             // rows belong to its body blocks, which ran this hook themselves.
             // A frame block is no statement, and its comment or block number can still give a row.
-            if let Some(frame) = state.take_frame_change() {
-                output.seed_frame(frame);
-            }
+            output.note_frame_change(state);
             if had_statements {
                 output.seed_assumed_starts(&mut state.assumed_starts);
                 output.finish_block_frame(state, line_no)?;

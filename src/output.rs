@@ -8,6 +8,7 @@
 //! with the `csv` crate.
 
 use crate::errors::ParsingError;
+use crate::frame::FrameKind;
 use crate::modal_groups::{MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
 use crate::state::BLOCK_ADDRESSES;
 use crate::types::Value;
@@ -153,6 +154,18 @@ pub struct Row {
     /// Replaying `variable_changes` row by row reconstructs the symbol table
     /// as it stood at any point of the stream; the batch table ignores them.
     pub variable_changes: Vec<(String, f64)>,
+    /// Frame changes first seen at this block (`include_frame_events`).
+    pub frame_events: Vec<FrameEvent>,
+}
+
+/// One change of the programmable frame, as it rides on a row to the sink.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameEvent {
+    pub kind: FrameKind,
+    /// Main-program line of the statement; 0 for the start frame.
+    pub line_no: usize,
+    /// `[R row-major, t]`, the values of the `frame_*` columns.
+    pub frame: [f64; 12],
 }
 
 impl Row {
@@ -166,6 +179,62 @@ impl Row {
         self.line_no = 0;
         self.cells.clear();
         self.variable_changes.clear();
+        self.frame_events.clear();
+    }
+}
+
+/// Sparse side-table of frame changes for the batch path (`include_frame_events`),
+/// columnar like [`VariableEvents`]:
+///
+/// * `row_idx[i]` - the 0-based output row the frame first applies to: the
+///   row of the changing block when it has one, else the next output row
+///   (the row count when none follows). The last event with `row_idx <= k`
+///   holds the frame of output row `k`, which is what the `frame_*` columns
+///   of `include_frame` show there.
+/// * `line_no[i]` - main-program line of the statement; 0 for the start frame.
+/// * `kind[i]` - the statement, see [`FrameKind`].
+/// * `frame[i]` - `[R row-major, t]` after the statement.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct FrameEvents {
+    pub row_idx: Vec<u32>,
+    pub line_no: Vec<u32>,
+    pub kind: Vec<FrameKind>,
+    pub frame: Vec<[f64; 12]>,
+}
+
+impl FrameEvents {
+    fn push(&mut self, row_idx: u32, event: FrameEvent) {
+        self.row_idx.push(row_idx);
+        self.line_no.push(event.line_no as u32);
+        self.kind.push(event.kind);
+        self.frame.push(event.frame);
+    }
+
+    /// Render the events as an output [`Table`]: `row_idx`, `line_no` (null
+    /// for the start frame), `kind` and the twelve `frame_*` columns.
+    #[allow(dead_code)] // used by the python-feature bindings, not the bin
+    pub fn to_table(&self) -> Table {
+        let mut columns = vec![
+            (
+                "row_idx".to_string(),
+                Column::Int(self.row_idx.iter().map(|&v| Some(v as i64)).collect()),
+            ),
+            (
+                LINE_NO_COLUMN.to_string(),
+                Column::Int(self.line_no.iter().map(|&v| (v != 0).then_some(v as i64)).collect()),
+            ),
+            (
+                "kind".to_string(),
+                Column::Str(self.kind.iter().map(|kind| Some(kind.as_str().to_string())).collect()),
+            ),
+        ];
+        for (index, name) in FRAME_COLUMNS.iter().enumerate() {
+            columns.push((
+                name.to_string(),
+                Column::Float(self.frame.iter().map(|frame| Some(frame[index])).collect()),
+            ));
+        }
+        Table { columns }
     }
 }
 
@@ -268,6 +337,8 @@ pub struct BatchStreamSink {
     /// Count of cell-bearing (output) rows emitted so far - the `row_idx` a
     /// change is attributed to (see [`VariableEvents`]).
     output_row_count: u32,
+    /// Frame changes with the output row they were first seen at.
+    frame_events: FrameEvents,
 }
 
 impl BatchStreamSink {
@@ -294,6 +365,10 @@ impl BatchStreamSink {
                 self.events.name_id.push(id);
                 self.events.value.push(*value);
             }
+        }
+        // Same row attribution as the variable changes above.
+        for event in row.frame_events.drain(..) {
+            self.frame_events.push(self.output_row_count, event);
         }
         // A variable-only row carries no output cell: it is not buffered, so hand
         // its (cleared) allocation straight back for reuse.
@@ -387,6 +462,8 @@ pub struct OutputRows {
     modal: ModalTracker,
     /// The main program text, for errors raised at flush time.
     source: Option<crate::interpreter::SourceText>,
+    /// Line of the block that last ran the end-of-block frame check.
+    frame_check_line: usize,
 }
 
 /// The modal state the rows carry (G groups, F, T, transformation), kept as
@@ -622,6 +699,7 @@ impl OutputRows {
             seed: Vec::new(),
             modal: ModalTracker::default(),
             source: None,
+            frame_check_line: 0,
         }
     }
 
@@ -640,6 +718,7 @@ impl OutputRows {
             seed: Vec::new(),
             modal: ModalTracker::default(),
             source: None,
+            frame_check_line: 0,
         }
     }
 
@@ -712,6 +791,7 @@ impl OutputRows {
                 events: VariableEvents::default(),
                 name_ids: HashMap::new(),
                 output_row_count: 0,
+                frame_events: FrameEvents::default(),
             }),
             // Recording variable deltas on rows is what feeds the batch event
             // log: on only when the caller opted in via `include_variables`.
@@ -725,6 +805,7 @@ impl OutputRows {
             seed: Vec::new(),
             modal: ModalTracker::default(),
             source: None,
+            frame_check_line: 0,
         }
     }
 
@@ -768,9 +849,33 @@ impl OutputRows {
 
     /// Hand the axis starts the interpreter assumed in this block to the
     /// flattener, before the block's row reaches it.
+    /// End-of-block frame check: report a changed programmable frame in the
+    /// `frame_*` columns and as a frame event, whichever the run asked for.
+    pub fn note_frame_change(&mut self, state: &mut crate::state::State) {
+        if !state.ext.include_frame && !state.ext.include_frame_events {
+            return;
+        }
+        let previous_line = std::mem::replace(&mut self.frame_check_line, self.current.line_no);
+        let Some((frame, kind)) = state.take_frame_change() else {
+            return;
+        };
+        if state.ext.include_frame {
+            self.seed_frame(frame);
+        }
+        if state.ext.include_frame_events {
+            let line_no = match kind {
+                FrameKind::Start => 0,
+                // Seen one block late: the frame comes back after the suppressing block.
+                FrameKind::Restore => previous_line,
+                _ => self.current.line_no,
+            };
+            self.current.frame_events.push(FrameEvent { kind, line_no, frame });
+        }
+    }
+
     /// Put a changed programmable frame on the next row that has a cell: a
     /// frame block emits no row of its own.
-    pub fn seed_frame(&mut self, frame: [f64; 12]) {
+    fn seed_frame(&mut self, frame: [f64; 12]) {
         self.seed.retain(|(key, _)| !FRAME_COLUMNS.contains(key));
         self.seed.extend(
             FRAME_COLUMNS
@@ -828,6 +933,7 @@ impl OutputRows {
                 seed: self.seed.clone(),
                 modal: self.modal.clone(),
                 source: self.source.clone(),
+                frame_check_line: self.frame_check_line,
             }),
             _ => None,
         }
@@ -901,7 +1007,10 @@ impl OutputRows {
     }
 
     fn flush(&mut self) -> Result<(), ParsingError> {
-        if self.current.cells.is_empty() && self.current.variable_changes.is_empty() {
+        if self.current.cells.is_empty()
+            && self.current.variable_changes.is_empty()
+            && self.current.frame_events.is_empty()
+        {
             return Ok(());
         }
         let mut row = std::mem::take(&mut self.current);
@@ -1047,6 +1156,9 @@ impl OutputRows {
     /// `state` for the final state.
     pub(crate) fn finish_into(mut self, state: &mut crate::state::State) -> Result<Vec<Row>, ParsingError> {
         self.flush()?;
+        // A run that ends on a suppressing block, or without any block, still owes its last
+        // frame. It follows the last row, so that row is flushed first.
+        self.note_frame_change(state);
         let mut g_groups: Vec<(String, String)> = self
             .modal
             .g_groups
@@ -1072,12 +1184,22 @@ impl OutputRows {
             .collect();
         fgref.sort_by(|a, b| a.0.cmp(&b.0));
         state.fgref = fgref;
-        self.finish()
+        let (rows, frame_events) = self.finish_with_events()?;
+        if state.ext.include_frame_events {
+            state.frame_events = frame_events;
+        }
+        Ok(rows)
     }
 
     /// Flush the trailing row and return the collected rows (empty when
     /// streaming).
-    pub fn finish(mut self) -> Result<Vec<Row>, ParsingError> {
+    #[allow(dead_code)] // tests and the experiments finish without a state
+    pub fn finish(self) -> Result<Vec<Row>, ParsingError> {
+        self.finish_with_events().map(|(rows, _)| rows)
+    }
+
+    /// As [`finish`](Self::finish), with the frame events a batch sink recorded.
+    fn finish_with_events(mut self) -> Result<(Vec<Row>, Option<FrameEvents>), ParsingError> {
         self.flush()?;
         // A program ending inside a spline still owes its buffered curve.
         if let Some(mut flattener) = self.flattener.take() {
@@ -1088,17 +1210,18 @@ impl OutputRows {
             }
         }
         match self.sink {
-            RowSink::Collect(rows) => Ok(rows),
-            RowSink::Stream(_) => Ok(Vec::new()),
+            RowSink::Collect(rows) => Ok((rows, None)),
+            RowSink::Stream(_) => Ok((Vec::new(), None)),
             // Send the trailing partial batch (the buffered rows since the last
             // full batch), then close the channel by dropping the sender.
             RowSink::Batch(mut sink) => {
                 sink.close()?;
-                Ok(Vec::new())
+                Ok((Vec::new(), Some(sink.frame_events)))
             }
             RowSink::SharedBatch(sink) => {
-                sink.lock().expect("batch sink mutex poisoned").close()?;
-                Ok(Vec::new())
+                let mut sink = sink.lock().expect("batch sink mutex poisoned");
+                sink.close()?;
+                Ok((Vec::new(), Some(std::mem::take(&mut sink.frame_events))))
             }
         }
     }

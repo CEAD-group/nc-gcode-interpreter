@@ -66,6 +66,7 @@ def nc_to_batches(
     defer_rows: bool = False,
     include_frame: bool = False,
     work_offsets: dict[str, list[float]] | None = None,
+    include_frame_events: bool = False,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 
@@ -75,7 +76,9 @@ def nc_to_batches(
     ``fgref``) once
     exhausted, and
     - when ``include_variables`` is set - ``variable_events`` (an Arrow batch of
-    ``row_idx`` / ``name_id`` / ``value``) and ``variable_names`` (list[str]).
+    ``row_idx`` / ``name_id`` / ``value``) and ``variable_names`` (list[str]),
+    - when ``include_frame_events`` is set - ``frame_events`` (an Arrow batch of
+    ``row_idx`` / ``line_no`` / ``kind`` / ``frame_r11`` to ``frame_tz``).
     """
 
 __all__ = ["nc_to_batches", "nc_to_rows"]

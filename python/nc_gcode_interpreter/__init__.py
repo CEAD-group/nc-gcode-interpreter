@@ -724,6 +724,22 @@ class _BatchIterator:
         """
         return self._inner.variable_names
 
+    @property
+    def frame_events(self) -> "pl.DataFrame | None":
+        """Sparse frame-change events (``include_frame_events=True``).
+
+        A :class:`polars.DataFrame` with one row per change of the frame:
+        ``row_idx`` (the output row the new frame first applies to, or the
+        row count when no row follows), ``line_no`` (the main-program line of
+        the statement, null for the frame the program starts in), ``kind`` and
+        ``frame_r11`` to ``frame_tz`` (the frame after the change, the values
+        the ``include_frame`` columns show from ``row_idx`` on). ``None``
+        unless the iterator was created with ``include_frame_events=True``.
+        Available once exhausted.
+        """
+        batch = self._inner.frame_events
+        return None if batch is None else pl.DataFrame(batch)
+
 
 def nc_to_batches(
     input: "TextFileLike | str | os.PathLike",
@@ -747,6 +763,7 @@ def nc_to_batches(
     stop_on_setal: bool = False,
     include_frame: bool = False,
     work_offsets: dict[str, list[float]] | None = None,
+    include_frame_events: bool = False,
 ) -> _BatchIterator:
     """Interpret an NC program into a stream of columnar polars DataFrames.
 
@@ -788,6 +805,23 @@ def nc_to_batches(
     batch-path equivalent of the per-row ``variables`` dict :func:`nc_to_rows`
     yields; replaying the events reconstructs the symbol table at any row.
 
+    With ``include_frame_events=True`` the iterator exposes ``frame_events``
+    once exhausted: one row per change of the frame, without the dense
+    ``frame_*`` columns of ``include_frame``. ``row_idx`` is the output row the
+    new frame first applies to (the row of the changing block when it has one,
+    else the next row, or the row count when none follows), ``line_no`` the
+    main-program line of the statement (the call line for a statement inside
+    a subprogram), and ``frame_r11`` to ``frame_tz`` the frame after it, as
+    ``include_frame`` defines them. ``kind`` is the frame instruction
+    (``TRANS``, ``ATRANS``, ``ROT``, ``AROT``, ``ROTS``, ``AROTS``, ``CROTS``,
+    ``SCALE``, ``ASCALE``, ``MIRROR``, ``AMIRROR``), ``work_offset`` for a
+    G5xx selection from ``work_offsets``, ``suppress`` and ``restore`` around
+    a G53, G153 or SUPA block (only with ``work_offsets``), or ``start`` for
+    the frame the program starts in. The first event is at row 0: ``start``,
+    or the statement of the first block when that changes the frame. A
+    statement that leaves the frame as it was gives no event. The last event
+    with ``row_idx <= k`` holds the frame of output row ``k``.
+
     Example:
     --------
     >>> batches = nc_to_batches("G1 F500 X10\\nX20 Y5", batch_size=1)
@@ -819,5 +853,6 @@ def nc_to_batches(
         stop_on_setal,
         include_frame=include_frame,
         work_offsets=work_offsets,
+        include_frame_events=include_frame_events,
     )
     return _BatchIterator(inner, work_offsets is not None)
