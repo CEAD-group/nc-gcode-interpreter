@@ -149,6 +149,15 @@ def test_a_first_block_that_keeps_a_start_frame_leaves_the_start_event(driver):
     assert events["frame_tx"].to_list() == [7.0, 8.0]
 
 
+def test_g58_and_g59_name_their_changes(driver):
+    df, events = run("G1 F1000 X1 Y0 Z0\nG58 X5\nX2\nG59 X1 Y2\nX3\nG59 X1\nG25 X-9\nX4\n")
+    # The second G59 and the limit block leave the frame as it was.
+    assert kinds(events) == [(0, None, "start"), (1, 2, "G58"), (2, 4, "G59")]
+    assert events["frame_tx"].to_list() == [0.0, 5.0, 6.0]
+    assert events["frame_ty"].to_list() == [0.0, 0.0, 2.0]
+    assert df["X"].to_list() == [1.0, 7.0, 9.0, 10.0]
+
+
 def test_the_start_frame_is_the_first_event(driver):
     _, events = run(*PROGRAMS["start"][:1], **PROGRAMS["start"][1])
     assert kinds(events) == [(0, None, "start"), (1, 2, "ATRANS")]

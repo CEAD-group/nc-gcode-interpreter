@@ -245,6 +245,7 @@ fn start_state(map: &serde_json::Map<String, Json>) -> Result<StartState, String
         match key.as_str() {
             "axes" => start.axes = number_map(value, key)?,
             "translation" => start.translation = number_map(value, key)?,
+            "fine_translation" => start.fine_translation = number_map(value, key)?,
             "axis_scale" => start.axis_scale = number_map(value, key)?,
             "symbol_table" => start.symbol_table = number_map(value, key)?,
             "string_table" => start.string_table = string_map(value, key)?,
@@ -286,7 +287,7 @@ fn start_state(map: &serde_json::Map<String, Json>) -> Result<StartState, String
             }
             other => {
                 return Err(format!(
-                    "start has an unknown key '{other}' (expected axes, translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
+                    "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
                 ))
             }
         }

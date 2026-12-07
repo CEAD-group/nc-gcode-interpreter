@@ -38,6 +38,8 @@ pub struct StartState {
     /// Local (workpiece) positions per axis.
     pub axes: Vec<(String, f64)>,
     pub translation: Vec<(String, f64)>,
+    /// Fine (ATRANS, G59) part of `translation` per axis.
+    pub fine_translation: Vec<(String, f64)>,
     /// SCALE/ASCALE factor per non-geometry axis.
     pub axis_scale: Vec<(String, f64)>,
     /// Row-major linear part of the frame: a rotation with per-axis scale and mirror factors.
@@ -521,6 +523,11 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
         let field = format!("start['translation']['{axis}']");
         let key = axis_key(state, &field, axis)?;
         state.translation.insert(key, *value);
+    }
+    for (axis, value) in &start.fine_translation {
+        let field = format!("start['fine_translation']['{axis}']");
+        let key = axis_key(state, &field, axis)?;
+        state.fine.insert(key, *value);
     }
     for (axis, factor) in &start.axis_scale {
         let field = format!("start['axis_scale']['{axis}']");

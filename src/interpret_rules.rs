@@ -840,6 +840,9 @@ fn interpret_g_command(g_command: Pair<Rule>, state: &mut State) -> Result<(&'st
     // Normalize both case and padding: downstream frame/curve handling
     // compares canonical codes, so g02 and G018 must become G2 and G18.
     let code = crate::modal_groups::normalize_g_command(&command_str);
+    if let Some(error) = value_taking_g_command(&code, &g_command, state) {
+        return Err(error);
+    }
     match crate::modal_groups::classify_g_command(&code) {
         Some((group, modal)) => {
             // The frame model needs the active plane for RPL and the arc check.
@@ -860,6 +863,20 @@ fn interpret_g_command(g_command: Pair<Rule>, state: &mut State) -> Result<(&'st
             })
         }
     }
+}
+/// G group 3 words whose axis values are no target position. Read as a plain
+/// G word they would turn those values into a move.
+fn value_taking_g_command(code: &str, g_command: &Pair<Rule>, state: &State) -> Option<ParsingError> {
+    if !matches!(code, "G58" | "G59" | "G25" | "G26" | "G110" | "G111" | "G112") {
+        return None;
+    }
+    let (line_no, preview) = get_error_context(g_command, state);
+    Some(ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("{code} after another statement"),
+        hint: format!("{code} takes the axis values of its block and must start a separate NC block."),
+    })
 }
 fn interpret_m_command(m_command: Pair<Rule>) -> (String, String) {
     // Log the interpretd M command for debugging
@@ -3972,6 +3989,46 @@ fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(S
     Ok(result)
 }
 
+/// Evaluate the words of a block whose values are no positions (limits, a
+/// pole) without moving an axis. `others` names the non-axis words it takes.
+fn values_without_motion(
+    pairs: Vec<Pair<Rule>>,
+    state: &mut State,
+    others: &[&str],
+    takes: &str,
+) -> Result<(), ParsingError> {
+    for pair in pairs {
+        let (line_no, preview) = get_error_context(&pair, state);
+        let mut inner = pair.into_inner();
+        let key = inner.next().expect("assignment has a target").as_str().to_uppercase();
+        let value = unwrap_lone_operand(inner.next().expect("assignment has a value"));
+        let error = || {
+            ParsingError::with_context(
+                line_no,
+                preview.clone(),
+                "frame instruction".to_string(),
+                format!("{takes}, not '{key}'"),
+            )
+        };
+        if !state.is_axis(&key) && !others.contains(&key.as_str()) {
+            return Err(error());
+        }
+        match value.as_rule() {
+            Rule::value => {
+                parse_value_literal(value.as_str()).ok_or_else(error)?;
+            }
+            Rule::expression => {
+                evaluate_expression(value, state)?;
+            }
+            Rule::axis_increment => {
+                interpret_axis_increment(value, state, key)?;
+            }
+            _ => return Err(error()),
+        }
+    }
+    Ok(())
+}
+
 /// The words of a frame instruction that name geometry axes (plus `RPL=`
 /// where `rpl` allows it), evaluated without moving any axis.
 struct GeometryWords {
@@ -4162,7 +4219,7 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
     let (line_no, preview) = get_error_context(&element, state);
     let mut pairs = element.into_inner();
     let kw = pairs.next().expect("frame_op must start with a frame keyword");
-    let op = kw.as_str().to_uppercase();
+    let op = crate::modal_groups::normalize_g_command(kw.as_str());
     let assignments: Vec<Pair<Rule>> = pairs.collect();
 
     // A frame instruction never moves the machine (State::change_frame).
@@ -4187,9 +4244,36 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
             // Additive in the current workpiece system, so under a rotation
             // the offset is rotated with the frame (State::add_translation).
             for (key, value) in frame_assignments(assignments, state)? {
-                state.add_translation(&key, value, line_no, &preview)?;
+                state.add_fine_translation(&key, value, line_no, &preview)?;
             }
             Ok(())
+        }
+        "G58" | "G59" => {
+            // Each named axis gets its coarse (G58) or fine (G59) offset
+            // replaced; the other axes and the rotation stay (manual 3.12.2.3).
+            for (key, value) in frame_assignments(assignments, state)? {
+                state.set_translation_part(&key, value, op == "G59");
+            }
+            Ok(())
+        }
+        // Working area and spindle speed limits (manual 3.14.3.1, 3.6.5)
+        // bound the motion without changing it, and are not modeled.
+        "G25" | "G26" => values_without_motion(
+            assignments,
+            state,
+            &["S"],
+            "G25 and G26 take axis values and spindle speeds",
+        ),
+        // A pole is no position. Polar coordinates are not modeled, and the
+        // AP/RP words that use the pole warn on their own.
+        "G110" | "G111" | "G112" => {
+            state.warn_pole_definition(&op, line_no);
+            values_without_motion(
+                assignments,
+                state,
+                &["AP", "RP"],
+                "A pole definition takes axis values, AP and RP",
+            )
         }
         "ROT" | "AROT" => {
             let absolute = op == "ROT";

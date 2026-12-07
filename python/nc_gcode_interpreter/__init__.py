@@ -169,7 +169,9 @@ def nc_to_dataframe(
     start: Mapping | None, optional
         The machine state at program start, in the shape of the returned state
         dict, so a returned state can be passed back. Keys: ``axes`` and
-        ``translation`` (dict[str, float]), ``rotation`` (3x3), ``axis_scale``
+        ``translation`` (dict[str, float]), ``fine_translation`` (the part of
+        ``translation`` set by ATRANS and G59, dict[str, float]), ``rotation``
+        (3x3), ``axis_scale``
         (SCALE factor per non-geometry axis, dict[str, float]), ``symbol_table``
         (dict[str, float]), ``string_table`` (dict[str, str]), ``g_groups``
         (modal G group column to code, e.g. ``{"gg01_motion": "G1"}``),
@@ -653,8 +655,8 @@ def nc_to_rows(
 
     Errors raise ``ValueError`` from ``next()`` when reached. After the
     iterator is exhausted, its ``state`` attribute holds the final
-    interpreter state (axes, symbol_table, translation, rotation, axis_scale,
-    string_table, g_groups, feed, tool, transformation, fgroup, fgref).
+    interpreter state (axes, symbol_table, translation, fine_translation,
+    rotation, axis_scale, string_table, g_groups, feed, tool, transformation, fgroup, fgref).
 
     Example:
     --------
@@ -695,7 +697,7 @@ class _BatchIterator:
     no Python list of primitives materialized. ``pl.DataFrame`` wraps that
     capsule directly (polars >= 1.3), so no ``pyarrow`` is involved. After
     exhaustion its ``state`` attribute holds the final interpreter state (axes,
-    symbol_table, translation, rotation, axis_scale, string_table, g_groups, feed, tool,
+    symbol_table, translation, fine_translation, rotation, axis_scale, string_table, g_groups, feed, tool,
     transformation, fgroup, fgref), like
     the iterator returned by :func:`nc_to_rows`.
     """
@@ -845,7 +847,7 @@ def nc_to_batches(
     a subprogram), and ``frame_r11`` to ``frame_tz`` the frame after it, as
     ``include_frame`` defines them. ``kind`` is the frame instruction
     (``TRANS``, ``ATRANS``, ``ROT``, ``AROT``, ``ROTS``, ``AROTS``, ``CROTS``,
-    ``SCALE``, ``ASCALE``, ``MIRROR``, ``AMIRROR``), ``work_offset`` for a
+    ``SCALE``, ``ASCALE``, ``MIRROR``, ``AMIRROR``, ``G58``, ``G59``), ``work_offset`` for a
     G5xx selection from ``work_offsets``, ``suppress`` and ``restore`` around
     a G53, G153 or SUPA block (only with ``work_offsets``), or ``start`` for
     the frame the program starts in. The first event is at row 0: ``start``,

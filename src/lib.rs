@@ -162,6 +162,7 @@ mod python_bindings {
         dict.set_item("axes", state.axes.clone())?;
         dict.set_item("symbol_table", state.symbol_table.clone())?;
         dict.set_item("translation", state.translation.clone())?;
+        dict.set_item("fine_translation", state.fine_translation.clone())?;
         dict.set_item("axis_scale", state.axis_scale.clone())?;
         // Row-major 3x3: machine XYZ = rotation * local XYZ + translation.
         let rotation: Vec<Vec<f64>> = state.rotation.iter().map(|row| row.to_vec()).collect();
@@ -247,6 +248,7 @@ mod python_bindings {
             match key.as_str() {
                 "axes" => state.axes = number_items(&value, &key)?,
                 "translation" => state.translation = number_items(&value, &key)?,
+                "fine_translation" => state.fine_translation = number_items(&value, &key)?,
                 "axis_scale" => state.axis_scale = number_items(&value, &key)?,
                 "symbol_table" => state.symbol_table = number_items(&value, &key)?,
                 "string_table" => state.string_table = string_items(&value, &key)?,
@@ -294,7 +296,7 @@ mod python_bindings {
                 }
                 other => {
                     return Err(input_error(format!(
-                        "start has an unknown key '{other}' (expected axes, translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
+                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
                     )))
                 }
             }
