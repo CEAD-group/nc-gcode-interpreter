@@ -349,9 +349,15 @@ pub fn nc_to_batch_stream_with(
         ));
     }
     let defer_rows = extensions.defer_rows;
+    let reject_undeclared = extensions.reject_undeclared_assignments;
+    let list_undeclared = extensions.include_undeclared_names || reject_undeclared;
     state.ext = crate::subprogram::ExtState::new(extensions);
     let seed = apply_inputs(inputs, &mut state)?;
     state.ext.begin_main();
+    // After the inputs: definition files and `variables` declare names, they are not checked.
+    if list_undeclared {
+        state.undeclared = Some(Default::default());
+    }
     let mut output = OutputRows::batch_stream_to(
         send,
         batch_size,
@@ -369,6 +375,12 @@ pub fn nc_to_batch_stream_with(
     output.set_source(source.clone(), state.is_axis("F"));
     interpret_source(source, &mut state, &mut output)?;
     output.finish_into(&mut state)?;
+    // Raised after the last row, so the error names every undeclared name of the run.
+    if reject_undeclared {
+        if let Some(error) = state.undeclared_error() {
+            return Err(error);
+        }
+    }
     Ok(state)
 }
 

@@ -235,6 +235,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
             }
             interpret_variable(inner_pair, state).and_then(|key| {
                 if let Some(value) = state.symbol_table.get(&key).cloned() {
+                    state.note_read(&key);
                     Ok(value)
                 } else if state.string_table.contains_key(&key) {
                     Err(ParsingError::with_context(
@@ -245,6 +246,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                     ))
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!("Warning: Variable '{}' is undefined, initializing to 0.0", key));
+                    state.note_undefined_read(&key, line_no);
                     state.symbol_table.insert(key, 0.0);
                     Ok(0.0)
                 } else {
@@ -277,12 +279,14 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
             interpret_variable_array(inner_pair, state).and_then(|keys| {
                 let key = &keys[keys.len() - 1];
                 if let Some(value) = state.symbol_table.get(key).cloned() {
+                    state.note_read(key);
                     Ok(value)
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!(
                         "Warning: Variable array element '{}' is undefined, initializing to 0.0",
                         key
                     ));
+                    state.note_undefined_read(key, line_no);
                     state.symbol_table.insert(key.clone(), 0.0);
                     Ok(0.0)
                 } else {
@@ -614,6 +618,7 @@ fn comparison_operand(
             let text = match operand.as_rule() {
                 Rule::variable => {
                     let key = normalize_reserved_case(interpret_variable(operand, state)?, state);
+                    state.note_read(&key);
                     state.string_table.get(&key).cloned().unwrap_or_default()
                 }
                 Rule::arith_fun => evaluate_string_function(operand, state)?,
@@ -1853,6 +1858,8 @@ fn normalize_reserved_case(key: String, state: &State) -> String {
 /// `state.string_table`; strings never reach the numeric pipeline).
 fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(String, Option<f64>), ParsingError> {
     let (element_line_no, element_preview) = get_error_context(&element, state);
+    // The assignment starts at its target, so this is the column of the name.
+    let element_column = state.undeclared.is_some().then(|| element.line_col().1);
     let mut inner_pairs = element.into_inner();
 
     let variable_pair = inner_pairs
@@ -1923,6 +1930,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                 state,
             ));
         }
+        state.note_assignment(&key, element_line_no, element_column);
         state.string_table.insert(key.clone(), text);
         return Ok((key, None));
     }
@@ -2023,6 +2031,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             format!("'{key}' is a STRING variable; it cannot be assigned a number"),
         ));
     } else {
+        state.note_assignment(&key, element_line_no, element_column);
         state.symbol_table.insert(key.clone(), local_value);
     }
 
@@ -2208,6 +2217,7 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, Parsin
                 match prim.as_rule() {
                     Rule::variable => {
                         let key = normalize_reserved_case(interpret_variable(prim, state)?, state);
+                        state.note_read(&key);
                         Ok(state.string_table.get(&key).cloned().unwrap_or_default())
                     }
                     Rule::arith_fun => evaluate_string_function(prim, state),
@@ -3076,7 +3086,10 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                         return Err(ParsingError::ReservedNameUsedAsVariable { name, line_no, preview });
                     }
                 }
-                let res = interpret_assignment(pair, state)?;
+                let declaring = std::mem::replace(&mut state.declaring, true);
+                let res = interpret_assignment(pair, state);
+                state.declaring = declaring;
+                let res = res?;
                 if state.is_axis(res.0.as_str()) {
                     return Err(ParsingError::AxisUsedAsVariable {
                         name: res.0,

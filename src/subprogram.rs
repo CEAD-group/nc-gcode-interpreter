@@ -97,6 +97,10 @@ pub struct Extensions {
     pub include_frame: bool,
     /// Record every frame change as a sparse event (batch output only).
     pub include_frame_events: bool,
+    /// List the names the main program and its subprograms assign without declaring them.
+    pub include_undeclared_names: bool,
+    /// End the run with an error when it listed such a name (alarm 12550).
+    pub reject_undeclared_assignments: bool,
 }
 
 /// A subprogram text with its line-start table, shared across calls.

@@ -183,6 +183,10 @@ pub struct State {
     pub(crate) ext: crate::subprogram::ExtState,
     /// Declared type per variable base name (uppercase), recorded by DEF.
     pub var_types: HashMap<String, VarType>,
+    /// Names assigned without a declaration, when the run collects them.
+    pub undeclared: Option<crate::undeclared::UndeclaredNames>,
+    /// Set while a DEF initializer is assigned: that assignment is the declaration.
+    pub declaring: bool,
     /// Modal G group values (group column, code) at the end of the run, as the
     /// output rows carried them. Filled when the run finishes.
     pub g_groups: Vec<(String, String)>,
@@ -311,6 +315,8 @@ impl State {
             one_letter_keys,
             ext: crate::subprogram::ExtState::default(),
             var_types: HashMap::new(),
+            undeclared: None,
+            declaring: false,
             g_groups: Vec::new(),
             feed: None,
             tool: None,
@@ -353,6 +359,99 @@ impl State {
                 ));
             }
         }
+    }
+
+    /// Before an assignment stores `key`: list its name when nothing declares
+    /// it, or count the use when it is listed. `column` is the 1-based column
+    /// of the name when the caller knows it.
+    pub fn note_assignment(&mut self, key: &str, line_no: usize, column: Option<usize>) {
+        use crate::undeclared::Use;
+        let Some(names) = self.undeclared.as_mut() else {
+            return;
+        };
+        if self.declaring {
+            return;
+        }
+        let base = crate::subprogram::base_name(key);
+        let kind = if base.len() == key.len() {
+            Use::Assignment
+        } else {
+            Use::IndexedAssignment
+        };
+        if names.count(base, kind) {
+            return;
+        }
+        let declared = self.symbol_table.contains_key(key)
+            || self.string_table.contains_key(key)
+            // An index outside a declared array is no undeclared name.
+            || (kind == Use::IndexedAssignment && self.var_types.contains_key(base))
+            || crate::undeclared::is_predefined(base);
+        if !declared {
+            self.list_undeclared(base, kind, line_no, column);
+        }
+    }
+
+    /// Count a read of a variable that exists, when its name is listed.
+    #[inline]
+    pub fn note_read(&mut self, key: &str) {
+        if let Some(names) = self.undeclared.as_mut() {
+            if !names.is_empty() {
+                names.count(crate::subprogram::base_name(key), crate::undeclared::Use::Read);
+            }
+        }
+    }
+
+    /// A read of a name nothing defines, which `allow_undefined_variables` turns into 0.
+    pub fn note_undefined_read(&mut self, key: &str, line_no: usize) {
+        use crate::undeclared::Use;
+        let Some(names) = self.undeclared.as_mut() else {
+            return;
+        };
+        let base = crate::subprogram::base_name(key);
+        if !names.count(base, Use::Read) && !crate::undeclared::is_predefined(base) {
+            self.list_undeclared(base, Use::Read, line_no, None);
+        }
+    }
+
+    fn list_undeclared(&mut self, base: &str, kind: crate::undeclared::Use, line_no: usize, column: Option<usize>) {
+        let line_text = self.get_line(line_no).unwrap_or("").to_string();
+        let entry = crate::undeclared::UndeclaredName {
+            name: base.to_string(),
+            line_no,
+            col_no: column.unwrap_or_else(|| crate::undeclared::column_of(&line_text, base)),
+            subprogram: self
+                .ext
+                .frames
+                .last()
+                .map(|frame| frame.name.clone())
+                .unwrap_or_default(),
+            line_text,
+            assignments: 0,
+            indexed_assignments: 0,
+            reads: 0,
+        };
+        if let Some(names) = self.undeclared.as_mut() {
+            names.add(entry, kind);
+        }
+    }
+
+    /// The error a run that rejects undeclared assignments ends with, if it listed any name.
+    pub fn undeclared_error(&self) -> Option<ParsingError> {
+        let names = self.undeclared.as_ref()?.names();
+        let first = names.first()?;
+        Some(ParsingError::UndeclaredNames {
+            line_no: first.line_no,
+            column: first.col_no,
+            preview: first.line_text.clone(),
+            name: first.name.clone(),
+            place: if first.subprogram.is_empty() {
+                String::new()
+            } else {
+                format!(" of subprogram {}", first.subprogram)
+            },
+            list: names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", "),
+            names: names.to_vec(),
+        })
     }
 
     /// True if a jump target (canonical key) is defined in any scope on the
@@ -1049,6 +1148,7 @@ impl State {
             rotation,
             string_table: self.string_table.clone(),
             frame_events: self.frame_events.clone(),
+            undeclared_names: self.undeclared.clone(),
             g_groups: self.g_groups.clone(),
             feed: self.feed,
             tool: self.tool.clone(),
@@ -1079,6 +1179,8 @@ pub struct FinalState {
     pub string_table: HashMap<String, String>,
     /// Frame changes with their output row, when `include_frame_events` was set on a batch run.
     pub frame_events: Option<crate::output::FrameEvents>,
+    /// Names assigned without a declaration, when the run collected them.
+    pub undeclared_names: Option<crate::undeclared::UndeclaredNames>,
     /// Modal G group values at the end of the run, sorted by group.
     pub g_groups: Vec<(String, String)>,
     /// The F column value at the end of the run.

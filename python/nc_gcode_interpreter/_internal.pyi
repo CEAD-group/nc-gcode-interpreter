@@ -24,6 +24,10 @@ class NcError(ValueError):
     #: The axis an ``"unexpected_axis"`` or ``"missing_axis_mapping"`` error is
     #: about, None for other kinds.
     axis: str | None
+    #: The per-name summary of an ``"undeclared_name"`` error, None for other
+    #: kinds: dicts with ``name``, ``line``, ``column``, ``subprogram``,
+    #: ``assignments``, ``indexed_assignments`` and ``reads``.
+    undeclared_names: list[dict[str, Any]] | None
 
 def nc_to_rows(
     input: str,
@@ -67,6 +71,8 @@ def nc_to_batches(
     include_frame: bool = False,
     work_offsets: dict[str, list[float]] | None = None,
     include_frame_events: bool = False,
+    include_undeclared_names: bool = False,
+    allow_undeclared_assignments: bool = True,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 
@@ -79,6 +85,8 @@ def nc_to_batches(
     ``row_idx`` / ``name_id`` / ``value``) and ``variable_names`` (list[str]),
     - when ``include_frame_events`` is set - ``frame_events`` (an Arrow batch of
     ``row_idx`` / ``line_no`` / ``kind`` / ``frame_r11`` to ``frame_tz``).
+    - when ``include_undeclared_names`` is set - ``undeclared_names`` (an Arrow
+    batch with one row per name assigned without a declaration).
     """
 
 __all__ = ["nc_to_batches", "nc_to_rows"]

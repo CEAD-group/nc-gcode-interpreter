@@ -679,6 +679,7 @@ fn execute_decoded(
                         reject_string_variable(&key, state, line.line_no)?;
                         output.record_variable_change(&key, *value);
                         record_tool_number(&key, *value, output);
+                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, *value);
                     }
                 }
@@ -703,12 +704,16 @@ fn execute_decoded(
                             std::borrow::Cow::Borrowed(name)
                         };
                         let ident_value = match state.symbol_table.get(name.as_ref()).copied() {
-                            Some(v) => v,
+                            Some(v) => {
+                                state.note_read(name.as_ref());
+                                v
+                            }
                             None if state.allow_undefined_variables => {
                                 crate::state::emit_warning(format_args!(
                                     "Warning: Variable '{}' is undefined, initializing to 0.0",
                                     name
                                 ));
+                                state.note_undefined_read(name.as_ref(), line.line_no);
                                 state.symbol_table.insert(name.clone().into_owned(), 0.0);
                                 0.0
                             }
@@ -772,6 +777,7 @@ fn execute_decoded(
                         let local_value = increment_local(state, &key, value);
                         output.record_variable_change(&key, local_value);
                         record_tool_number(&key, local_value, output);
+                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, local_value);
                     }
                 }

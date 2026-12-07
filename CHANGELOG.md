@@ -19,6 +19,20 @@ released to PyPI.
   change. The last event with `row_idx <= k` holds the frame of row `k`, as
   the dense `include_frame` columns show it, so a caller that only needs the
   changes no longer pays for twelve columns per row.
+- Undeclared names (#137). A program that assigns a value to a name nothing
+  declares (`EXL=-300` for `ELX=-300`, or an axis that is not configured)
+  used to get a new variable without notice, where the control raises alarm
+  12550. `nc_to_batches(..., include_undeclared_names=True)` now exposes
+  `undeclared_names` once the iterator is exhausted: one row per such name
+  with the line and column of its first use, the subprogram it is in, and
+  its counts of assignments, indexed assignments and reads.
+  `allow_undeclared_assignments=False` on `nc_to_dataframe` and
+  `nc_to_batches` ends the run with an `NcError` of kind `undeclared_name`
+  that carries the same summary as `undeclared_names`. A name counts as
+  declared when it is an axis, a variable from DEF, `definitions` or
+  `variables`, an R parameter, a system variable or an NC address of the
+  manual's address tables (`CTOL`, `OVR`, `FA`, ...). The default behaviour
+  is unchanged.
 
 ## [v0.4.3] - 2026-12-05
 
