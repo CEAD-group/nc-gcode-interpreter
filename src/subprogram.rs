@@ -95,6 +95,8 @@ pub struct Extensions {
     pub work_offsets: Option<HashMap<String, [f64; 6]>>,
     /// Put the programmable frame on the rows (`frame_*` columns).
     pub include_frame: bool,
+    /// Record every frame change as a sparse event (batch output only).
+    pub include_frame_events: bool,
 }
 
 /// A subprogram text with its line-start table, shared across calls.
@@ -174,6 +176,7 @@ pub(crate) struct ExtState {
     pub required: Arc<HashSet<String>>,
     pub stop_on_setal: bool,
     pub include_frame: bool,
+    pub include_frame_events: bool,
     pub work_offsets: Option<Arc<HashMap<String, [f64; 6]>>>,
     external_names: Arc<HashSet<String>>,
     provider: Option<SharedProvider>,
@@ -248,6 +251,7 @@ impl ExtState {
             ),
             stop_on_setal: extensions.stop_on_setal,
             include_frame: extensions.include_frame,
+            include_frame_events: extensions.include_frame_events,
             work_offsets: extensions.work_offsets.map(Arc::new),
             m_functions: Arc::new(m_functions),
             subprograms: Arc::new(subprograms),

@@ -501,6 +501,7 @@ mod python_bindings {
         defer_rows: bool,
         include_frame: bool,
         work_offsets: Option<HashMap<String, [f64; 6]>>,
+        include_frame_events: bool,
     ) -> PyResult<(
         mpsc::Receiver<WorkerMessage>,
         mpsc::Receiver<Result<FinalState, ErrInfo>>,
@@ -553,6 +554,7 @@ mod python_bindings {
             stop_on_setal,
             defer_rows,
             include_frame,
+            include_frame_events,
         };
         if let Some(name) = extensions.duplicate_subprogram() {
             return Err(PyErr::new::<PyValueError, _>(format!(
@@ -1160,6 +1162,18 @@ mod python_bindings {
         fn variable_names(&self) -> Option<Vec<String>> {
             self.variable_events.as_ref().map(|ev| ev.names.clone())
         }
+
+        /// The sparse frame-change table as an Arrow record batch: `row_idx`,
+        /// `line_no`, `kind` and the twelve `frame_*` values after each change.
+        /// `None` unless `include_frame_events` was set; available once exhausted.
+        #[getter]
+        fn frame_events(&self) -> PyResult<Option<ArrowBatch>> {
+            self.state
+                .as_ref()
+                .and_then(|state| state.frame_events.as_ref())
+                .map(|events| table_to_arrow_batch(events.to_table()))
+                .transpose()
+        }
     }
 
     /// Interpret an NC program lazily into columnar batches: returns an iterator
@@ -1168,7 +1182,7 @@ mod python_bindings {
     /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
     /// `nc_to_dataframe`.
     #[pyfunction]
-    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None))]
+    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_batches(
         input: PyBackedStr,
@@ -1194,6 +1208,7 @@ mod python_bindings {
         defer_rows: bool,
         include_frame: bool,
         work_offsets: Option<HashMap<String, [f64; 6]>>,
+        include_frame_events: bool,
         py: Python<'_>,
     ) -> PyResult<NcBatchIterator> {
         // The provider declares the variable names it serves.
@@ -1228,6 +1243,7 @@ mod python_bindings {
             defer_rows,
             include_frame,
             work_offsets,
+            include_frame_events,
         )?;
 
         Ok(NcBatchIterator {

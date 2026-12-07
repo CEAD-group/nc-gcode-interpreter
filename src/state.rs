@@ -1,5 +1,5 @@
 use crate::errors::ParsingError;
-use crate::frame::{self, Matrix3, Plane};
+use crate::frame::{self, FrameKind, Matrix3, Plane};
 use crate::interpreter::SourceText;
 use crate::output::CellMap;
 use crate::types::Value;
@@ -150,8 +150,12 @@ pub struct State {
     warned_addresses: HashSet<String>,
     /// Axis starts assumed by IC() before any position (axis, machine value), handed to the flattener at block end.
     pub assumed_starts: Vec<(String, f64)>,
-    /// The frame the `frame_*` columns last reported.
+    /// The frame the `frame_*` columns and frame events last reported.
     emitted_frame: Option<[f64; 12]>,
+    /// The statement behind the next reported frame change.
+    pub frame_cause: Option<FrameKind>,
+    /// The frame events of the run, set when the output is finished.
+    pub frame_events: Option<crate::output::FrameEvents>,
     /// Interned output keys of the geometry axes X, Y, Z (`None` when the axis
     /// is not configured) and of the arc centre offsets I, J, K.
     geometry_keys: [Option<&'static str>; 3],
@@ -296,6 +300,8 @@ impl State {
             warned_addresses: HashSet::new(),
             assumed_starts: Vec::new(),
             emitted_frame: None,
+            frame_cause: None,
+            frame_events: None,
             geometry_keys,
             arc_offset_keys,
             warned_unpositioned: [false; 3],
@@ -407,22 +413,50 @@ impl State {
         BLOCK_ADDRESSES.contains(&key.to_uppercase().as_str())
     }
 
-    /// The programmable frame as `[R row-major, t]` when the `frame_*` columns
-    /// are requested and it differs from what the last row carried.
-    pub fn take_frame_change(&mut self) -> Option<[f64; 12]> {
-        if !self.ext.include_frame {
-            return None;
-        }
+    fn reported_frame(&self) -> [f64; 12] {
         let mut frame = [0.0; 12];
         for row in 0..3 {
             frame[row * 3..row * 3 + 3].copy_from_slice(&self.rotation[row]);
             frame[9 + row] = self.geometry_keys[row].map_or(0.0, |key| self.get_translation(key));
         }
+        frame
+    }
+
+    /// [`State::change_frame`] that names `kind` as the cause of the change. A
+    /// statement that leaves the frame as it was names nothing, so a change
+    /// that is still to be reported keeps its own cause.
+    pub fn change_frame_as(
+        &mut self,
+        kind: Option<FrameKind>,
+        change: impl FnOnce(&mut Self) -> Result<(), ParsingError>,
+    ) -> Result<(), ParsingError> {
+        let before = self.reported_frame();
+        self.change_frame(change)?;
+        if kind.is_some() && self.reported_frame() != before {
+            self.frame_cause = kind;
+        }
+        Ok(())
+    }
+
+    /// The programmable frame as `[R row-major, t]` with what changed it, when
+    /// the frame is reported and it differs from what the last row carried.
+    pub fn take_frame_change(&mut self) -> Option<([f64; 12], FrameKind)> {
+        if !self.ext.include_frame && !self.ext.include_frame_events {
+            return None;
+        }
+        // Taken even without a change: a frame that went and came back names no later change.
+        let cause = self.frame_cause.take();
+        let frame = self.reported_frame();
         if self.emitted_frame == Some(frame) {
             return None;
         }
+        let kind = cause.unwrap_or(if self.emitted_frame.is_none() {
+            FrameKind::Start
+        } else {
+            FrameKind::Unknown
+        });
         self.emitted_frame = Some(frame);
-        Some(frame)
+        Some((frame, kind))
     }
 
     pub fn get_translation(&self, axis: &str) -> f64 {
@@ -504,7 +538,7 @@ impl State {
         if restart {
             self.install_settable(pose);
         } else {
-            self.change_frame(|state| {
+            self.change_frame_as(Some(FrameKind::WorkOffset), |state| {
                 state.install_settable(pose);
                 Ok(())
             })?;
@@ -537,7 +571,7 @@ impl State {
             axis_scale: self.axis_scale.clone(),
             settable: self.settable,
         };
-        self.change_frame(|state| {
+        self.change_frame_as(Some(FrameKind::Suppress), |state| {
             state.settable = [0.0; 6];
             state.reset_frame();
             Ok(())
@@ -547,7 +581,7 @@ impl State {
 
     pub(crate) fn end_offset_block(&mut self, saved: Option<SuppressedFrame>) -> Result<(), ParsingError> {
         if let Some(saved) = saved {
-            self.change_frame(|state| {
+            self.change_frame_as(Some(FrameKind::Restore), |state| {
                 state.settable = saved.settable;
                 state.translation = saved.translation;
                 state.axis_scale = saved.axis_scale;
@@ -1014,6 +1048,7 @@ impl State {
             axis_scale: self.axis_scale.clone(),
             rotation,
             string_table: self.string_table.clone(),
+            frame_events: self.frame_events.clone(),
             g_groups: self.g_groups.clone(),
             feed: self.feed,
             tool: self.tool.clone(),
@@ -1042,6 +1077,8 @@ pub struct FinalState {
     /// identity when no rotation, scale or mirror is active.
     pub rotation: Matrix3,
     pub string_table: HashMap<String, String>,
+    /// Frame changes with their output row, when `include_frame_events` was set on a batch run.
+    pub frame_events: Option<crate::output::FrameEvents>,
     /// Modal G group values at the end of the run, sorted by group.
     pub g_groups: Vec<(String, String)>,
     /// The F column value at the end of the run.
