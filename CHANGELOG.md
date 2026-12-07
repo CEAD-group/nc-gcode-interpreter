@@ -4,7 +4,7 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
-## [Unreleased]
+## [v0.4.4] - 2026-12-07
 
 ### Added
 
@@ -42,10 +42,11 @@ released to PyPI.
   named axes in the programmable frame (manual 3.12.2.3): `ATRANS` adds to
   the fine part, `G59` replaces it, `G58` replaces the rest, and an absolute
   frame instruction clears both. The final state reports the fine part as
-  `fine_translation`, and `start` accepts it. `G25` and `G26` are accepted
-  without effect, because working area and spindle speed limits are not
-  modelled; their `S` value no longer lands in the `S` column. All four
-  must start their block, and raise an error after another statement.
+  `fine_translation`, and `start` accepts it. Frame events report `G58` and
+  `G59` as the `kind` of the change. `G25` and `G26` are accepted without
+  effect, because working area and spindle speed limits are not modelled;
+  their values are not stored, so `S` no longer lands in the `S` column. All
+  four must start their block, and raise an error after another statement.
 - The pole definitions `G110`, `G111` and `G112` no longer move the axes
   they name either. Polar coordinates are still not modelled: the block
   gives a warning, as `AP` and `RP` already do, and like the four words
