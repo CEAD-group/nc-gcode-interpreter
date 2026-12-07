@@ -1224,6 +1224,8 @@ fn decode_line_inner<'a>(
                     arena.push(Word::MCode(code));
                 } else {
                     match classify_g_command(&normalize_g_command(code)) {
+                        // G58, G59, G25, G26 and the pole words take the axis values of the block.
+                        Some(("gg03_frame_area_limit", _)) => return DecodeResult::NeedsGrammar,
                         Some((group, _modal)) => arena.push(Word::GCommand(group, code)),
                         // Unknown G code: let the full path produce its error.
                         None => return DecodeResult::NeedsGrammar,

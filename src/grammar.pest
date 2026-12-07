@@ -283,8 +283,10 @@ frame_chain = { frame_term ~ (":" ~ frame_term)* }
 frame_term  = { frame_fun ~ "(" ~ function_arguments? ~ ")" }
 frame_fun   = @{ (^"CTRANS" | ^"CROTS" | ^"CROT" | ^"CSCALE" | ^"CMIRROR" | ^"CFINE") ~ !(ASCII_ALPHANUMERIC | "_") }
 frame_kw = @{
-    (^"AMIRROR" | ^"AROTS" | ^"AROT" | ^"ASCALE" | ^"ATRANS" | ^"CROTS" | ^"MIRROR" | ^"ROTS" | ^"ROT" | ^"SCALE" | ^"TRANS") ~ !(ASCII_ALPHANUMERIC | "_")
+    (^"AMIRROR" | ^"AROTS" | ^"AROT" | ^"ASCALE" | ^"ATRANS" | ^"CROTS" | ^"MIRROR" | ^"ROTS" | ^"ROT" | ^"SCALE" | ^"TRANS" | frame_g_code) ~ !(ASCII_ALPHANUMERIC | "_")
 }
+// G58, G59 (offsets), G25, G26 (limits) and G110 to G112 (a pole) take the axis words of their block.
+frame_g_code = _{ ^"G" ~ "0"* ~ ("58" | "59" | "25" | "26" | "110" | "111" | "112") }
 
 // function call parser
 // PCALL may prefix a path to the name and P sets the number of runs (manual

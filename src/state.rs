@@ -116,6 +116,9 @@ pub struct State {
     /// symbol_table - using one in a numeric expression is a loud error.
     pub string_table: HashMap<String, String>,
     pub translation: FxMap<String, f64>,
+    /// Fine (additive) part of the programmable translation per axis, in the
+    /// coordinates of the frame's parent; `translation` holds the total.
+    pub fine: FxMap<String, f64>,
     /// Linear part of the programmable frame over the geometry axes X, Y, Z
     /// (row-major, rotation * scale * mirror): machine XYZ = rotation * local
     /// XYZ + translation. Every other axis gets `axis_scale` and its
@@ -203,6 +206,7 @@ pub struct State {
 pub(crate) struct SuppressedFrame {
     rotation: Matrix3,
     translation: FxMap<String, f64>,
+    fine: FxMap<String, f64>,
     axis_scale: FxMap<String, f64>,
     settable: [f64; 6],
 }
@@ -289,6 +293,7 @@ impl State {
             symbol_table: symbols,
             string_table: HashMap::new(),
             translation,
+            fine: FxMap::default(),
             rotation: frame::IDENTITY,
             settable: [0.0; 6],
             inverse: frame::IDENTITY,
@@ -454,6 +459,16 @@ impl State {
         })
     }
 
+    /// Warn once per run and pole word that polar coordinates are not interpreted.
+    pub fn warn_pole_definition(&mut self, code: &str, line_no: usize) {
+        if self.warned_addresses.insert(code.to_string()) {
+            emit_warning(format_args!(
+                "Warning [line {}]: pole definition '{}' is not interpreted; positions programmed with AP and RP will be wrong",
+                line_no, code
+            ));
+        }
+    }
+
     /// True if a jump target (canonical key) is defined in any scope on the
     /// currently active scope chain.
     pub fn jump_target_visible(&self, key: &str) -> bool {
@@ -574,6 +589,7 @@ impl State {
     /// (manual 3.12.2.1, "deletes all previously programmed frames").
     pub fn reset_frame(&mut self) {
         self.reset_translations();
+        self.fine.clear();
         let [x, y, z, a, b, c] = self.settable;
         let linear = frame::rpy_rotation(a, b, c);
         self.set_linear(linear).expect("a settable frame is rigid");
@@ -667,6 +683,7 @@ impl State {
         let saved = SuppressedFrame {
             rotation: self.rotation,
             translation: self.translation.clone(),
+            fine: self.fine.clone(),
             axis_scale: self.axis_scale.clone(),
             settable: self.settable,
         };
@@ -683,6 +700,7 @@ impl State {
             self.change_frame_as(Some(FrameKind::Restore), |state| {
                 state.settable = saved.settable;
                 state.translation = saved.translation;
+                state.fine = saved.fine;
                 state.axis_scale = saved.axis_scale;
                 state
                     .set_linear(saved.rotation)
@@ -849,6 +867,69 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// ATRANS: [`State::add_translation`], counted as fine offset (manual
+    /// 3.12.2.3: ATRANS adds to the fine component).
+    pub fn add_fine_translation(
+        &mut self,
+        axis: &str,
+        delta: f64,
+        line_no: usize,
+        preview: &str,
+    ) -> Result<(), ParsingError> {
+        // The frame's own linear part gives the offset in parent coordinates.
+        let (linear, _) = self.programmable_geometry();
+        self.add_translation(axis, delta, line_no, preview)?;
+        match frame::geometry_index(axis) {
+            Some(column) => {
+                for (row, name) in frame::AXIS_NAMES.iter().enumerate() {
+                    let component = linear[row][column] * delta;
+                    if component != 0.0 {
+                        *self.fine.entry(name.to_string()).or_insert(0.0) += component;
+                    }
+                }
+            }
+            None => {
+                let scaled = delta * self.axis_factor(axis);
+                *self.fine.entry(axis.to_string()).or_insert(0.0) += scaled;
+            }
+        }
+        Ok(())
+    }
+
+    /// G58 (`fine` false) or G59 (`fine` true): replace the coarse or the fine
+    /// translation of one axis and keep the other part (manual 3.12.2.3).
+    pub fn set_translation_part(&mut self, axis: &str, value: f64, fine: bool) {
+        let old_fine = self.fine.get(axis).copied().unwrap_or(0.0);
+        let index = frame::geometry_index(axis);
+        let total = match index {
+            Some(index) => self.programmable_geometry().1[index],
+            None => self.get_translation(axis),
+        };
+        let delta = if fine {
+            value - old_fine
+        } else {
+            value + old_fine - total
+        };
+        if fine {
+            self.fine.insert(axis.to_string(), value);
+        }
+        match index {
+            Some(column) => {
+                // The parent (settable frame) turns the axis into machine components.
+                let [_, _, _, a, b, c] = self.settable;
+                let parent = frame::rpy_rotation(a, b, c);
+                for row in 0..3 {
+                    let Some(key) = self.geometry_keys[row] else { continue };
+                    let component = parent[row][column] * delta;
+                    *self.translation.entry(key.to_string()).or_insert(0.0) += component;
+                }
+            }
+            None => {
+                self.translation.insert(axis.to_string(), total + delta);
+            }
+        }
     }
 
     /// Local X, Y, Z plus a flag per axis saying whether it has a position.
@@ -1144,6 +1225,12 @@ impl State {
             axes: self.axes.clone(),
             symbol_table: self.symbol_table.clone(),
             translation,
+            fine_translation: self
+                .fine
+                .iter()
+                .filter(|(_, value)| **value != 0.0)
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
             axis_scale: self.axis_scale.clone(),
             rotation,
             string_table: self.string_table.clone(),
@@ -1170,6 +1257,8 @@ pub struct FinalState {
     pub axes: FxMap<String, f64>,
     pub symbol_table: HashMap<String, f64>,
     pub translation: FxMap<String, f64>,
+    /// Fine (ATRANS, G59) part of `translation` per axis; absent means 0.
+    pub fine_translation: FxMap<String, f64>,
     /// SCALE/ASCALE factor of each scaled non-geometry axis.
     pub axis_scale: FxMap<String, f64>,
     /// Linear part of the programmable frame (row-major; machine = rotation *
