@@ -15,6 +15,7 @@ pub mod start;
 mod state;
 mod structure_scan;
 pub mod subprogram;
+pub mod undeclared;
 
 // Unstable research helpers, excluded from normal library/Python builds.
 #[cfg(feature = "bench-experiments")]
@@ -86,6 +87,8 @@ mod python_bindings {
          'undefined_variable') for branching without matching the message. \
          `axis` is the axis an 'unexpected_axis' or 'missing_axis_mapping' \
          error is about, None for other kinds. \
+         `undeclared_names` is the per-name summary of an 'undeclared_name' \
+         error (a list of dicts), None for other kinds. \
          `str(err)` is the full formatted message as before."
     );
 
@@ -98,6 +101,7 @@ mod python_bindings {
         location: Option<ErrorLocation>,
         definition_file: Option<usize>,
         axis: Option<String>,
+        undeclared_names: Option<Vec<crate::undeclared::UndeclaredName>>,
     }
 
     impl ErrInfo {
@@ -108,6 +112,7 @@ mod python_bindings {
                 location: error.location(),
                 definition_file: error.definition_index(),
                 axis: error.axis().map(str::to_string),
+                undeclared_names: error.undeclared_names().map(<[_]>::to_vec),
             }
         }
 
@@ -128,6 +133,22 @@ mod python_bindings {
             let _ = value.setattr("line_text", line_text);
             let _ = value.setattr("definition_file", self.definition_file);
             let _ = value.setattr("axis", self.axis);
+            let names = self.undeclared_names.map(|names| {
+                let list = PyList::empty(py);
+                for name in names {
+                    let entry = PyDict::new(py);
+                    let _ = entry.set_item("name", name.name);
+                    let _ = entry.set_item("line", name.line_no);
+                    let _ = entry.set_item("column", (name.col_no != 0).then_some(name.col_no));
+                    let _ = entry.set_item("subprogram", (!name.subprogram.is_empty()).then_some(name.subprogram));
+                    let _ = entry.set_item("assignments", name.assignments);
+                    let _ = entry.set_item("indexed_assignments", name.indexed_assignments);
+                    let _ = entry.set_item("reads", name.reads);
+                    let _ = list.append(entry);
+                }
+                list
+            });
+            let _ = value.setattr("undeclared_names", names);
             err
         }
     }
@@ -502,6 +523,8 @@ mod python_bindings {
         include_frame: bool,
         work_offsets: Option<HashMap<String, [f64; 6]>>,
         include_frame_events: bool,
+        include_undeclared_names: bool,
+        allow_undeclared_assignments: bool,
     ) -> PyResult<(
         mpsc::Receiver<WorkerMessage>,
         mpsc::Receiver<Result<FinalState, ErrInfo>>,
@@ -555,6 +578,8 @@ mod python_bindings {
             defer_rows,
             include_frame,
             include_frame_events,
+            include_undeclared_names,
+            reject_undeclared_assignments: !allow_undeclared_assignments,
         };
         if let Some(name) = extensions.duplicate_subprogram() {
             return Err(PyErr::new::<PyValueError, _>(format!(
@@ -1174,6 +1199,18 @@ mod python_bindings {
                 .map(|events| table_to_arrow_batch(events.to_table()))
                 .transpose()
         }
+
+        /// The names assigned without a declaration as an Arrow record batch,
+        /// one row per name. `None` unless the run collected them; available
+        /// once exhausted.
+        #[getter]
+        fn undeclared_names(&self) -> PyResult<Option<ArrowBatch>> {
+            self.state
+                .as_ref()
+                .and_then(|state| state.undeclared_names.as_ref())
+                .map(|names| table_to_arrow_batch(names.to_table()))
+                .transpose()
+        }
     }
 
     /// Interpret an NC program lazily into columnar batches: returns an iterator
@@ -1182,7 +1219,7 @@ mod python_bindings {
     /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
     /// `nc_to_dataframe`.
     #[pyfunction]
-    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false))]
+    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_batches(
         input: PyBackedStr,
@@ -1209,6 +1246,8 @@ mod python_bindings {
         include_frame: bool,
         work_offsets: Option<HashMap<String, [f64; 6]>>,
         include_frame_events: bool,
+        include_undeclared_names: bool,
+        allow_undeclared_assignments: bool,
         py: Python<'_>,
     ) -> PyResult<NcBatchIterator> {
         // The provider declares the variable names it serves.
@@ -1244,6 +1283,8 @@ mod python_bindings {
             include_frame,
             work_offsets,
             include_frame_events,
+            include_undeclared_names,
+            allow_undeclared_assignments,
         )?;
 
         Ok(NcBatchIterator {

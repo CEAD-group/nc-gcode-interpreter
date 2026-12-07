@@ -136,6 +136,7 @@ def nc_to_dataframe(
     stop_on_setal: bool = False,
     include_frame: bool = False,
     work_offsets: dict[str, list[float]] | None = None,
+    allow_undeclared_assignments: bool = True,
 ) -> tuple[pl.DataFrame, dict]:
     """
     Parses Sinumerik-flavored NC G-code and converts it into a Polars DataFrame along with the final state.
@@ -236,6 +237,17 @@ def nc_to_dataframe(
         `disable_forward_fill` the other rows are null. Programmed A/B/C
         values are not rotated by the interpreter, so a consumer can apply R
         to them. Default False (columns absent).
+    allow_undeclared_assignments: bool, optional
+        If False, a program that assigns a value to a name nothing declares
+        (``EXL=-300`` for ``ELX=-300``, or an axis that is not configured)
+        ends with an ``NcError`` of kind ``undeclared_name``, where the
+        control raises alarm 12550. A name is declared when it is an axis, a
+        variable defined with DEF or passed in ``variables`` or
+        ``definitions``, an R parameter, a system variable (``$...``) or an
+        NC address such as ``CTOL`` or ``OVR``. The run is interpreted to
+        the end first, so the error's ``undeclared_names`` attribute lists
+        every such name with its first use and its use counts. Default True:
+        the value is stored as a new variable, as before.
 
     Returns:
     --------
@@ -299,6 +311,7 @@ def nc_to_dataframe(
         defer_rows=True,
         include_frame=include_frame,
         work_offsets=work_offsets,
+        allow_undeclared_assignments=allow_undeclared_assignments,
     )
     # pl.DataFrame wraps each Arrow record batch via __arrow_c_array__ (polars
     # >= 1.3), no pyarrow needed. Exhaust the iterator before reading .state.
@@ -740,6 +753,22 @@ class _BatchIterator:
         batch = self._inner.frame_events
         return None if batch is None else pl.DataFrame(batch)
 
+    @property
+    def undeclared_names(self) -> "pl.DataFrame | None":
+        """Names assigned without a declaration (``include_undeclared_names=True``).
+
+        A :class:`polars.DataFrame` with one row per name, in order of first
+        use: ``name``, ``line_no`` and ``col_no`` of the first use (in the
+        text it is written in, ``col_no`` null when the name is not found on
+        the line), ``subprogram`` (null in the main program) and the use
+        counts ``assignments``, ``indexed_assignments`` and ``reads``. The
+        counts are executions, so a use inside a loop counts once per pass.
+        ``None`` unless the iterator was created with
+        ``include_undeclared_names=True``. Available once exhausted.
+        """
+        batch = self._inner.undeclared_names
+        return None if batch is None else pl.DataFrame(batch)
+
 
 def nc_to_batches(
     input: "TextFileLike | str | os.PathLike",
@@ -764,6 +793,8 @@ def nc_to_batches(
     include_frame: bool = False,
     work_offsets: dict[str, list[float]] | None = None,
     include_frame_events: bool = False,
+    include_undeclared_names: bool = False,
+    allow_undeclared_assignments: bool = True,
 ) -> _BatchIterator:
     """Interpret an NC program into a stream of columnar polars DataFrames.
 
@@ -822,6 +853,14 @@ def nc_to_batches(
     statement that leaves the frame as it was gives no event. The last event
     with ``row_idx <= k`` holds the frame of output row ``k``.
 
+    With ``include_undeclared_names=True`` the iterator exposes
+    ``undeclared_names`` once exhausted: one row per name the program assigns
+    without a declaration (see ``allow_undeclared_assignments`` of
+    :func:`nc_to_dataframe` for what declares a name), with its first use and
+    its use counts. The rows are what they are without the option. With
+    ``allow_undeclared_assignments=False`` the same summary is raised as an
+    ``NcError`` of kind ``undeclared_name`` after the last batch.
+
     Example:
     --------
     >>> batches = nc_to_batches("G1 F500 X10\\nX20 Y5", batch_size=1)
@@ -854,5 +893,7 @@ def nc_to_batches(
         include_frame=include_frame,
         work_offsets=work_offsets,
         include_frame_events=include_frame_events,
+        include_undeclared_names=include_undeclared_names,
+        allow_undeclared_assignments=allow_undeclared_assignments,
     )
     return _BatchIterator(inner, work_offsets is not None)

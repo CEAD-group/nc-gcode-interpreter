@@ -125,6 +125,27 @@ To fix this, ensure that each block contains at most one M command.
     },
     #[error(
         r#"
+Undeclared name on line {line_no}{place}
+----------------------------------------
+Line: {preview}
+
+Details: '{name}' is assigned a value without a declaration. It is no axis, no variable defined with DEF or passed in, no R parameter, no system variable and no NC address, so the control rejects the block with alarm 12550.
+Undeclared names in this run: {list}"#
+    )]
+    UndeclaredNames {
+        line_no: usize,
+        /// 1-based column of the name, 0 when not known.
+        column: usize,
+        preview: String,
+        name: String,
+        /// " of subprogram NAME" when the first use is in a subprogram.
+        place: String,
+        list: String,
+        /// One summary per name. Not shown in the message, exposed as data.
+        names: Vec<crate::undeclared::UndeclaredName>,
+    },
+    #[error(
+        r#"
 Missing axis mapping on line {line_no}
 ----------------------------------------
 Line: {preview}
@@ -312,6 +333,12 @@ impl ParsingError {
                 context,
                 ..
             } => some(*line_no, None, Some(context), Some(preview)),
+            Self::UndeclaredNames {
+                line_no,
+                column,
+                preview,
+                ..
+            } => some(*line_no, (*column != 0).then_some(*column), None, Some(preview)),
             Self::UnknownVariable { line_no, preview, .. }
             | Self::UndefinedVariable { line_no, preview, .. }
             | Self::TooManyMCommands { line_no, preview, .. }
@@ -359,6 +386,15 @@ impl ParsingError {
         }
     }
 
+    /// The summary an `undeclared_name` error carries, one entry per name.
+    /// Exposed to Python as the `NcError.undeclared_names` attribute.
+    pub fn undeclared_names(&self) -> Option<&[crate::undeclared::UndeclaredName]> {
+        match self {
+            Self::UndeclaredNames { names, .. } => Some(names),
+            _ => None,
+        }
+    }
+
     /// A stable, machine-readable discriminator for the error class, so a
     /// consumer can branch on the kind of error without string-matching the
     /// formatted message. Exposed to Python as the `NcError.kind` attribute.
@@ -380,6 +416,7 @@ impl ParsingError {
             Self::AxisUsedAsVariable { .. } => "axis_used_as_variable",
             Self::ReservedNameUsedAsVariable { .. } => "reserved_name_used_as_variable",
             Self::MissingAxisMapping { .. } => "missing_axis_mapping",
+            Self::UndeclaredNames { .. } => "undeclared_name",
             Self::InvalidAxisIndex { .. } => "invalid_axis_index",
             Self::UnsupportedStatement { .. } => "unsupported_statement",
             Self::JumpTargetNotFound { .. } => "jump_target_not_found",
