@@ -4,6 +4,14 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Added
+
+- `NcError.axis` holds the axis an `unexpected_axis` or `missing_axis_mapping`
+  error is about (#143), so a caller that offers a fix need not parse the
+  message. It is `None` for every other kind.
+
 ## [v0.4.3] - 2026-12-05
 
 ### Added

@@ -108,3 +108,37 @@ def test_glued_statements_report_the_second_statement_position():
         assert e.context == context
         assert "unexpected text 'DEF INT COUNT = 8'" in str(e)
         assert "own line" in str(e)
+
+
+def test_axis_errors_name_the_axis():
+    # #143: the axis is an attribute, so a caller need not parse the message.
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("G1 X0 F100\nFL[E]=10\n", extra_axes=["E"])
+    assert (exc.value.kind, exc.value.axis, exc.value.line) == ("missing_axis_mapping", "E", 2)
+
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("G1 X0 F100\nFL[E]=10\n", extra_axes=["E"], axis_index_map={"X": 0})
+    assert (exc.value.kind, exc.value.axis) == ("missing_axis_mapping", "E")
+
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("G1 X0 Y0 F100\nTRANS Q=10\n")
+    assert (exc.value.kind, exc.value.axis) == ("unexpected_axis", "Q")
+
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("G1 X0 Y0 F100\nFGROUP(X, Q)\n")
+    assert (exc.value.kind, exc.value.axis) == ("unexpected_axis", "Q")
+
+
+def test_axis_is_none_for_other_kinds():
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("X=R99\n")
+    assert exc.value.axis is None
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("G1 X10\nX20 Y((\n")
+    assert exc.value.axis is None
+
+
+def test_axis_error_in_a_definition_file_names_the_axis():
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe("G1 X0 F100\n", definitions=["DEF REAL FL[3]\nFL[E]=1\n"], extra_axes=["E"])
+    assert (exc.value.kind, exc.value.axis, exc.value.definition_file) == ("missing_axis_mapping", "E", 0)
