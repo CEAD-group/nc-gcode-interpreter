@@ -84,6 +84,8 @@ mod python_bindings {
          str, or None when not applicable), plus a stable `kind` string \
          discriminating the error class (e.g. 'unexpected_axis', \
          'undefined_variable') for branching without matching the message. \
+         `axis` is the axis an 'unexpected_axis' or 'missing_axis_mapping' \
+         error is about, None for other kinds. \
          `str(err)` is the full formatted message as before."
     );
 
@@ -95,6 +97,7 @@ mod python_bindings {
         kind: &'static str,
         location: Option<ErrorLocation>,
         definition_file: Option<usize>,
+        axis: Option<String>,
     }
 
     impl ErrInfo {
@@ -104,6 +107,7 @@ mod python_bindings {
                 kind: error.kind(),
                 location: error.location(),
                 definition_file: error.definition_index(),
+                axis: error.axis().map(str::to_string),
             }
         }
 
@@ -123,6 +127,7 @@ mod python_bindings {
             let _ = value.setattr("context", context);
             let _ = value.setattr("line_text", line_text);
             let _ = value.setattr("definition_file", self.definition_file);
+            let _ = value.setattr("axis", self.axis);
             err
         }
     }

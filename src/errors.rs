@@ -348,6 +348,17 @@ impl ParsingError {
         }
     }
 
+    /// The axis an axis error is about (`unexpected_axis`, `missing_axis_mapping`),
+    /// so a consumer need not parse it out of the message. Exposed to Python
+    /// as the `NcError.axis` attribute.
+    pub fn axis(&self) -> Option<&str> {
+        match self {
+            Self::UnexpectedAxis { axis, .. } | Self::MissingAxisMapping { axis, .. } => Some(axis),
+            Self::InDefinitionFile { error, .. } => error.axis(),
+            _ => None,
+        }
+    }
+
     /// A stable, machine-readable discriminator for the error class, so a
     /// consumer can branch on the kind of error without string-matching the
     /// formatted message. Exposed to Python as the `NcError.kind` attribute.
@@ -435,6 +446,8 @@ mod tests {
         let loc = axis.location().expect("UnexpectedAxis now has a location");
         assert_eq!((loc.line, loc.column), (4, None));
         assert_eq!(loc.line_text.as_deref(), Some("TRANS QQ10"));
+        assert_eq!(axis.axis(), Some("QQ"));
+        assert_eq!(ParsingError::InvalidCondition.axis(), None);
 
         let dup = ParsingError::AxisUsedAsVariable {
             name: "X".to_string(),

@@ -21,6 +21,9 @@ class NcError(ValueError):
     #: Index in ``definitions`` of the definition file the error is in, or
     #: None for an error in the main program or a subprogram.
     definition_file: int | None
+    #: The axis an ``"unexpected_axis"`` or ``"missing_axis_mapping"`` error is
+    #: about, None for other kinds.
+    axis: str | None
 
 def nc_to_rows(
     input: str,
