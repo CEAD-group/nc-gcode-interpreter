@@ -101,6 +101,8 @@ pub struct Extensions {
     pub include_undeclared_names: bool,
     /// End the run with an error when it listed such a name (alarm 12550).
     pub reject_undeclared_assignments: bool,
+    /// A line holding only a comment gives no row, as a blank line does.
+    pub omit_comment_rows: bool,
 }
 
 /// A subprogram text with its line-start table, shared across calls.
@@ -181,6 +183,7 @@ pub(crate) struct ExtState {
     pub stop_on_setal: bool,
     pub include_frame: bool,
     pub include_frame_events: bool,
+    pub omit_comment_rows: bool,
     pub work_offsets: Option<Arc<HashMap<String, [f64; 6]>>>,
     external_names: Arc<HashSet<String>>,
     provider: Option<SharedProvider>,
@@ -256,6 +259,7 @@ impl ExtState {
             stop_on_setal: extensions.stop_on_setal,
             include_frame: extensions.include_frame,
             include_frame_events: extensions.include_frame_events,
+            omit_comment_rows: extensions.omit_comment_rows,
             work_offsets: extensions.work_offsets.map(Arc::new),
             m_functions: Arc::new(m_functions),
             subprograms: Arc::new(subprograms),

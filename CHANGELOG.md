@@ -4,6 +4,19 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Added
+
+- `comment_rows=False` on `nc_to_dataframe`, `nc_to_batches` and `nc_to_rows`
+  (#151): a line that holds only a comment gives no row, as a blank line
+  does, also inside loops and subprograms. Inserting or removing such a line
+  then leaves the other rows as they were, apart from their line numbers.
+  Variable and frame events, the start state of the first row and the
+  `frame_*` values that landed on such a row move to the next row, as they
+  do after a blank line. A comment after other content on its line stays on
+  that line's row. The default is unchanged.
+
 ## [v0.4.4] - 2026-12-07
 
 ### Added

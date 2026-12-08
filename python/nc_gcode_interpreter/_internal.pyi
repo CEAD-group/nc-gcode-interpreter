@@ -43,6 +43,7 @@ def nc_to_rows(
     allow_undefined_variables: bool = False,
     input_is_path: bool = False,
     flatten_tolerance: float | None = None,
+    comment_rows: bool = True,
 ) -> Iterator[tuple[Any, ...]]:
     """Interpret an NC program lazily into ``(line_no, row[, variables])`` tuples."""
 
@@ -73,6 +74,7 @@ def nc_to_batches(
     include_frame_events: bool = False,
     include_undeclared_names: bool = False,
     allow_undeclared_assignments: bool = True,
+    comment_rows: bool = True,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 
