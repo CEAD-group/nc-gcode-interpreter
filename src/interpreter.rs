@@ -208,6 +208,36 @@ pub fn nc_to_row_stream(
     flatten_tolerance: Option<f64>,
     sender: std::sync::mpsc::SyncSender<Row>,
 ) -> Result<state::State, ParsingError> {
+    nc_to_row_stream_with_comment_rows(
+        input,
+        inputs,
+        axis_identifiers,
+        extra_axes,
+        iteration_limit,
+        axis_index_map,
+        allow_undefined_variables,
+        flatten_tolerance,
+        true,
+        sender,
+    )
+}
+
+/// As [`nc_to_row_stream`]; with `comment_rows` false a line that holds only
+/// a comment gives no row, as a blank line does.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // used by the python-feature bindings, not the bin
+pub fn nc_to_row_stream_with_comment_rows(
+    input: impl Into<SourceText>,
+    inputs: Option<&StartInputs>,
+    axis_identifiers: Option<Vec<String>>,
+    extra_axes: Option<Vec<String>>,
+    iteration_limit: usize,
+    axis_index_map: Option<HashMap<String, usize>>,
+    allow_undefined_variables: bool,
+    flatten_tolerance: Option<f64>,
+    comment_rows: bool,
+    sender: std::sync::mpsc::SyncSender<Row>,
+) -> Result<state::State, ParsingError> {
     let mut state = build_state(
         axis_identifiers,
         extra_axes,
@@ -215,6 +245,7 @@ pub fn nc_to_row_stream(
         axis_index_map,
         allow_undefined_variables,
     );
+    state.ext.omit_comment_rows = !comment_rows;
     let seed = apply_inputs(inputs, &mut state)?;
     let mut output = OutputRows::stream(sender);
     output.seed_first_row(seed);

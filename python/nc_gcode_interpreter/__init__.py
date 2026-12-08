@@ -137,6 +137,7 @@ def nc_to_dataframe(
     include_frame: bool = False,
     work_offsets: dict[str, list[float]] | None = None,
     allow_undeclared_assignments: bool = True,
+    comment_rows: bool = True,
 ) -> tuple[pl.DataFrame, dict]:
     """
     Parses Sinumerik-flavored NC G-code and converts it into a Polars DataFrame along with the final state.
@@ -250,6 +251,14 @@ def nc_to_dataframe(
         the end first, so the error's ``undeclared_names`` attribute lists
         every such name with its first use and its use counts. Default True:
         the value is stored as a new variable, as before.
+    comment_rows: bool, optional
+        If False, a line that holds only a comment gives no row, as a blank
+        line does, also inside loops and subprograms. The rows are then those
+        of the same program with every such line left empty, so inserting or
+        removing one does not shift the other rows. A comment after other
+        content (``X1 ; text``, ``N10 ; text``, ``LABEL: ; text``, or after a
+        structure head such as ``WHILE ... ; text``) stays on its row.
+        Default True: such a line gives a row with only ``comment`` set.
 
     Returns:
     --------
@@ -314,6 +323,7 @@ def nc_to_dataframe(
         include_frame=include_frame,
         work_offsets=work_offsets,
         allow_undeclared_assignments=allow_undeclared_assignments,
+        comment_rows=comment_rows,
     )
     # pl.DataFrame wraps each Arrow record batch via __arrow_c_array__ (polars
     # >= 1.3), no pyarrow needed. Exhaust the iterator before reading .state.
@@ -618,6 +628,7 @@ def nc_to_rows(
     axis_index_map: dict[str, int] | None = None,
     allow_undefined_variables: bool = False,
     flatten_tolerance: float | None = None,
+    comment_rows: bool = True,
 ):
     """Interpret an NC program lazily, yielding one row at a time.
 
@@ -650,7 +661,7 @@ def nc_to_rows(
     promptly instead of finishing the rest of the program. There is no
     separate ``.cancel()``/``.close()`` - drop is the whole mechanism.
 
-    ``definitions``, ``variables`` and ``start`` work as in
+    ``definitions``, ``variables``, ``start`` and ``comment_rows`` work as in
     :func:`nc_to_dataframe`.
 
     Errors raise ``ValueError`` from ``next()`` when reached. After the
@@ -684,6 +695,7 @@ def nc_to_rows(
         allow_undefined_variables,
         input_is_path,
         flatten_tolerance,
+        comment_rows,
     )
 
 
@@ -797,6 +809,7 @@ def nc_to_batches(
     include_frame_events: bool = False,
     include_undeclared_names: bool = False,
     allow_undeclared_assignments: bool = True,
+    comment_rows: bool = True,
 ) -> _BatchIterator:
     """Interpret an NC program into a stream of columnar polars DataFrames.
 
@@ -818,7 +831,7 @@ def nc_to_batches(
     ``work_offsets`` its translation and rotation are the programmable frame
     relative to the selected offset, while the ``frame_*`` columns hold the
     offset times the programmable frame.
-    ``definitions``, ``variables`` and ``start`` work as in
+    ``definitions``, ``variables``, ``start`` and ``comment_rows`` work as in
     :func:`nc_to_dataframe`.
 
     Like :func:`nc_to_rows`, this runs on a background thread behind a
@@ -897,5 +910,6 @@ def nc_to_batches(
         include_frame_events=include_frame_events,
         include_undeclared_names=include_undeclared_names,
         allow_undeclared_assignments=allow_undeclared_assignments,
+        comment_rows=comment_rows,
     )
     return _BatchIterator(inner, work_offsets is not None)

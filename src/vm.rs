@@ -308,6 +308,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     reject_second_call(&block, state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
+    let omit_comment = state.ext.omit_comment_rows && super::is_comment_line(&block);
 
     // Mirror `interpret_block`: process EVERY item, letting the control-flow
     // signal accumulate (last write wins, like `flow = interpret_control(...)`),
@@ -328,6 +329,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
             Rule::label_def => {}
             Rule::definition => interpret_definition(item, output, state)?,
             Rule::frame_op => interpret_frame_op(item, state)?,
+            Rule::comment if omit_comment => {}
             Rule::comment => {
                 let last = output.last_mut().expect("row started");
                 last.insert("comment", Value::Str(item.as_str().to_string()));
@@ -670,5 +672,28 @@ mod resume_tests {
         let resumed = r_out.finish().expect("finish");
 
         assert_eq!(format!("{reference:?}"), format!("{resumed:?}"));
+    }
+
+    #[test]
+    fn omitted_comment_lines_run_as_blank_lines() {
+        let template = "R1=0\n{c}\nWHILE R1<3 ; head\n{c}\nX=R1\n{c}\nR1=R1+1\nENDWHILE\n{c}\nM30\n{c}\n";
+        let run = |program: &str, omit: bool| {
+            let blocks = parse_blocks(program);
+            let mut state = fresh_state(program);
+            state.ext.omit_comment_rows = omit;
+            let mut out = Output::collect();
+            let mut vm = Vm::new(blocks, &mut state);
+            vm.step_until(&mut out, &mut state, None).expect("run");
+            out.finish().expect("finish")
+        };
+        let commented = template.replace("{c}", "; note");
+        let blank = template.replace("{c}", "");
+        let omitted = run(&commented, true);
+        assert_eq!(format!("{omitted:?}"), format!("{:?}", run(&blank, true)));
+        assert_eq!(format!("{omitted:?}"), format!("{:?}", run(&blank, false)));
+        // The head's trailing comment keeps its row on every iteration.
+        let heads = omitted.iter().filter(|row| row.cells.get("comment").is_some()).count();
+        assert_eq!(heads, 3);
+        assert!(run(&commented, false).len() > omitted.len());
     }
 }

@@ -111,6 +111,8 @@ struct DecodedLine<'a> {
     words: Range<usize>,
     /// The line defines a jump label (recorded in the target index only).
     has_content: bool,
+    /// The line holds only a comment.
+    comment_only: bool,
 }
 
 enum LineExec<'a, 'i> {
@@ -639,7 +641,7 @@ fn execute_decoded(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
-    if !line.has_content {
+    if !line.has_content || (line.comment_only && state.ext.omit_comment_rows) {
         return Ok(BlockFlow::Continue);
     }
     output.start_row(line.line_no)?;
@@ -1416,6 +1418,7 @@ fn decode_line_inner<'a>(
         comment,
         words: words_start..arena.len(),
         has_content: row_content,
+        comment_only: comment.is_some() && n.is_none() && label.is_none() && !has_words,
     };
     DecodeResult::Trivial(decoded, label)
 }
@@ -1977,6 +1980,78 @@ M30
             let program = format!("G0 X0\n{line}");
             assert_paths_agree(&program, true);
             assert_paths_agree(&program, false);
+        }
+    }
+
+    fn run_comment_rows(program: &str, stage1: bool, omit_comment_rows: bool) -> Table {
+        std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+        let extensions = crate::subprogram::Extensions {
+            omit_comment_rows,
+            ..Default::default()
+        };
+        let result = crate::interpreter::nc_to_table_with(
+            program, None, None, None, 10_000, false, None, false, None, extensions,
+        );
+        std::env::remove_var("NC_STAGE1");
+        result.map_err(|e| e.to_string()).expect("program runs").0
+    }
+
+    fn comment_texts(table: &Table) -> Vec<String> {
+        match table.columns.iter().find(|(name, _)| name == "comment") {
+            None => Vec::new(),
+            Some((_, Column::Str(values))) => values.iter().flatten().cloned().collect(),
+            Some((_, Column::Dict(values))) => values.iter().flatten().map(str::to_string).collect(),
+            Some((_, other)) => panic!("comment is not a string column: {other:?}"),
+        }
+    }
+
+    /// `{c}` marks a whole line: with comment rows omitted, the program with a
+    /// comment there gives the rows of the program with an empty line there.
+    #[test]
+    fn omitted_comment_lines_give_the_rows_of_blank_lines() {
+        let templates = [
+            "{c}\nG1 X0 F1000\nX1 ; trailing\n",
+            "G1 X0 F1000\n{c}\nX1\n{c}\n   {c}\nX2\n",
+            "R1=0\nWHILE R1<3\n{c}\nX=R1\n{c}\nR1=R1+1\nENDWHILE\nM30\n",
+            "FOR R2=1 TO 2\n{c}\nIF R2==1\n{c}\nX=R2\nELSE\n{c}\nY=R2\nENDIF\nENDFOR\n",
+            "DEF REAL Q=5\n{c}\nR1=2\n{c}\nG1 X=Q+R1 F100\n{c}\nQ=7\n{c}\nX=Q\n",
+            "N10 G1 X1 F100\n{c}\nGOTOF SKIP\n{c}\nX5\nSKIP:\n{c}\nX2\n",
+            "G1 X0 F100\n{c}\nTRANS X10\n{c}\nX1\nM30\n{c}\n",
+        ];
+        let _guard = env_lock();
+        for template in templates {
+            let commented = template.replace("{c}", "; note");
+            let blank = template.replace("{c}", "");
+            for stage1 in [true, false] {
+                let omitted = run_comment_rows(&commented, stage1, true);
+                assert_eq!(
+                    sorted_columns(&omitted),
+                    sorted_columns(&run_comment_rows(&blank, stage1, false)),
+                    "stage1={stage1}, program:\n{commented}"
+                );
+                assert!(!comment_texts(&omitted).contains(&"; note".to_string()));
+                let kept = run_comment_rows(&commented, stage1, false);
+                assert!(kept.height() > omitted.height(), "default keeps the comment rows");
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_comments_keep_their_rows() {
+        let program = "G1 X0 F100 ; a\nN10 ; b\nLB: ; c\nDEF REAL Q=1 ; d\nR1=0\nWHILE R1<1 ; e\nR1=R1+1\nENDWHILE\nIF R1==1 ; f\nX2\nENDIF\n; g\n";
+        let _guard = env_lock();
+        for stage1 in [true, false] {
+            let expected: Vec<String> = ["a", "b", "c", "d", "e", "f"]
+                .iter()
+                .map(|c| format!("; {c}"))
+                .collect();
+            assert_eq!(comment_texts(&run_comment_rows(program, stage1, true)), expected);
+            let mut with_standalone = expected.clone();
+            with_standalone.push("; g".to_string());
+            assert_eq!(
+                comment_texts(&run_comment_rows(program, stage1, false)),
+                with_standalone
+            );
         }
     }
 }

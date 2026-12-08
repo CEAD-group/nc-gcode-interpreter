@@ -4372,6 +4372,19 @@ fn begin_offset_block(
     )
 }
 
+/// Whether `block` is a line that holds only a comment. A comment after a
+/// structure head (`WHILE ... ; text`) parses as a block of its own, but its
+/// line starts with the head, so it is a trailing comment.
+pub(crate) fn is_comment_line(block: &Pair<Rule>) -> bool {
+    let mut items = block.clone().into_inner();
+    match (items.next(), items.next()) {
+        (Some(item), None) if item.as_rule() == Rule::comment => {
+            item.as_span().start_pos().line_of().trim_start().starts_with(';')
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn interpret_block(
     element: Pair<Rule>,
     output: &mut Output,
@@ -4384,6 +4397,7 @@ pub(crate) fn interpret_block(
             reject_second_call(&element, state)?;
             let suppressed = begin_offset_block(&element, state, line_no)?;
             output.start_row(line_no)?;
+            let omit_comment = state.ext.omit_comment_rows && is_comment_line(&element);
 
             let mut flow = BlockFlow::Continue;
             let mut had_statements = false;
@@ -4406,6 +4420,7 @@ pub(crate) fn interpret_block(
                     // runs; reached in sequence the header does nothing.
                     Rule::proc_header => reject_unbound_parameters(&item, state)?,
                     Rule::extern_decl | Rule::redef_decl => {}
+                    Rule::comment if omit_comment => {}
                     Rule::comment => {
                         let last = output.last_mut().expect("Output vector should not be empty");
                         last.insert("comment", Value::Str(item.as_str().to_string()));

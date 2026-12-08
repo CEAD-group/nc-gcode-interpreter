@@ -68,7 +68,7 @@ mod python_bindings {
     use std::sync::{mpsc, Mutex};
 
     use crate::errors::ErrorLocation;
-    use crate::interpreter::{nc_to_batch_stream_with, nc_to_row_stream, SourceText};
+    use crate::interpreter::{nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows, SourceText};
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
     use crate::start::{StartInputs, StartState, VariableValue};
     use crate::state::FinalState;
@@ -464,6 +464,7 @@ mod python_bindings {
         axis_index_map: Option<HashMap<String, usize>>,
         allow_undefined_variables: bool,
         flatten_tolerance: Option<f64>,
+        comment_rows: bool,
     ) -> PyResult<(
         mpsc::Receiver<Row>,
         mpsc::Receiver<Result<FinalState, ErrInfo>>,
@@ -475,7 +476,7 @@ mod python_bindings {
         let handle = std::thread::Builder::new()
             .name("nc-interpreter".to_string())
             .spawn(move || {
-                let outcome = nc_to_row_stream(
+                let outcome = nc_to_row_stream_with_comment_rows(
                     input,
                     Some(&inputs),
                     axis_identifiers,
@@ -484,6 +485,7 @@ mod python_bindings {
                     axis_index_map,
                     allow_undefined_variables,
                     flatten_tolerance,
+                    comment_rows,
                     row_sender,
                 );
                 let message = match outcome {
@@ -527,6 +529,7 @@ mod python_bindings {
         include_frame_events: bool,
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
+        comment_rows: bool,
     ) -> PyResult<(
         mpsc::Receiver<WorkerMessage>,
         mpsc::Receiver<Result<FinalState, ErrInfo>>,
@@ -582,6 +585,7 @@ mod python_bindings {
             include_frame_events,
             include_undeclared_names,
             reject_undeclared_assignments: !allow_undeclared_assignments,
+            omit_comment_rows: !comment_rows,
         };
         if let Some(name) = extensions.duplicate_subprogram() {
             return Err(PyErr::new::<PyValueError, _>(format!(
@@ -939,7 +943,7 @@ mod python_bindings {
     /// worker thread. Rows are forward-filled like the batch DataFrame
     /// unless `forward_fill` is false.
     #[pyfunction]
-    #[pyo3(signature = (input, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, forward_fill = true, include_variables = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None))]
+    #[pyo3(signature = (input, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, forward_fill = true, include_variables = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, comment_rows = true))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_rows(
         input: PyBackedStr,
@@ -955,6 +959,7 @@ mod python_bindings {
         allow_undefined_variables: bool,
         input_is_path: bool,
         flatten_tolerance: Option<f64>,
+        comment_rows: bool,
     ) -> PyResult<NcRowIterator> {
         // When `input_is_path` is set, `input` is a filesystem path: read the
         // program here, before the worker spawns, so a missing file surfaces
@@ -971,6 +976,7 @@ mod python_bindings {
             axis_index_map,
             allow_undefined_variables,
             flatten_tolerance,
+            comment_rows,
         )?;
 
         Ok(NcRowIterator {
@@ -1221,7 +1227,7 @@ mod python_bindings {
     /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
     /// `nc_to_dataframe`.
     #[pyfunction]
-    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true))]
+    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true, comment_rows = true))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_batches(
         input: PyBackedStr,
@@ -1250,6 +1256,7 @@ mod python_bindings {
         include_frame_events: bool,
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
+        comment_rows: bool,
         py: Python<'_>,
     ) -> PyResult<NcBatchIterator> {
         // The provider declares the variable names it serves.
@@ -1287,6 +1294,7 @@ mod python_bindings {
             include_frame_events,
             include_undeclared_names,
             allow_undeclared_assignments,
+            comment_rows,
         )?;
 
         Ok(NcBatchIterator {
