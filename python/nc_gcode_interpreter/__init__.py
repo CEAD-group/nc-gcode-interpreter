@@ -113,6 +113,15 @@ def _definition_texts(
     return texts
 
 
+def _names(names: "Iterable[str] | None", parameter: str) -> list[str] | None:
+    """A list of names; a single str would be read as its letters."""
+    if names is None:
+        return None
+    if isinstance(names, str):
+        raise TypeError(f"{parameter} must be a list of names, not a single string")
+    return list(names)
+
+
 _FRAME_COLUMNS = frozenset(
     [f"frame_r{row}{column}" for row in (1, 2, 3) for column in (1, 2, 3)] + ["frame_tx", "frame_ty", "frame_tz"]
 )
@@ -329,7 +338,7 @@ def nc_to_dataframe(
         _subprogram_texts(subprograms),
         external_variables,
         None if m_function_subprograms is None else dict(m_function_subprograms),
-        None if required_subprograms is None else list(required_subprograms),
+        _names(required_subprograms, "required_subprograms"),
         stop_on_setal,
         # No row is read before the run ends, so a provider call need not wait for one.
         defer_rows=True,
@@ -926,7 +935,7 @@ def nc_to_batches(
         _subprogram_texts(subprograms),
         external_variables,
         None if m_function_subprograms is None else dict(m_function_subprograms),
-        None if required_subprograms is None else list(required_subprograms),
+        _names(required_subprograms, "required_subprograms"),
         stop_on_setal,
         include_frame=include_frame,
         work_offsets=work_offsets,
@@ -1070,7 +1079,8 @@ class SourceMap:
         One chunk per worker thread is mapped ahead, so besides the batch it
         yields the iterator holds up to that many chunks, not the whole map.
         The iterator serves one consumer: a second thread that asks for a
-        batch while one is being mapped gets a ``RuntimeError``.
+        batch while one is being mapped gets ``ValueError: generator already
+        executing``.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
@@ -1117,7 +1127,7 @@ def nc_source_map(
     """
     program, input_is_path = _normalize_input(input)
     served: Iterable[str] | None
-    if external_variables is None or isinstance(external_variables, Iterable):
+    if external_variables is None or isinstance(external_variables, (str, Iterable)):
         served = external_variables
     else:
         served = external_variables.names
@@ -1127,8 +1137,8 @@ def nc_source_map(
             _subprogram_texts(subprograms),
             lines,
             input_is_path,
-            None if required_subprograms is None else list(required_subprograms),
+            _names(required_subprograms, "required_subprograms"),
             None if m_function_subprograms is None else dict(m_function_subprograms),
-            None if served is None else list(served),
+            _names(served, "external_variables"),
         )
     )

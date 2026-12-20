@@ -225,6 +225,14 @@ REFUSED_AS_WRITTEN = [
     "WHILE FOO(1)>2",
     "$AA_IW[X]=1",
     "R1=CTRANS(X,1)",
+    '$P_X[1]="c"',
+    "DEF STRING[5] STR1=1",
+    'DEF REAL VAR1="x"',
+    'FOR R1="a" TO 2',
+    'R1=1+"abc"',
+    'R1=("a")+1',
+    'R1=SIN("a")',
+    "R1=WW[1,2,3,4]",
 ]
 
 
@@ -258,6 +266,10 @@ REFUSED_FOR_THE_NAMES_OF_THE_RUN = [
     ("FOR PLC_VALUE=1 TO 2", {"external_variables": Served()}),
     ("PLC_VALUE=IC(1)", {"external_variables": Served()}),
     ("R1=FGREF[X]", {"external_variables": Served()}),
+    ("DEF REAL PLC_VALUE", {"external_variables": Served()}),
+    ("DEF REAL VAR1, PLC_VALUE", {"external_variables": Served()}),
+    ('PLC_VALUE="s"', {"external_variables": Served()}),
+    ('PLC_VALUE[1]="c"', {"external_variables": Served()}),
 ]
 
 
@@ -272,6 +284,81 @@ def test_the_map_takes_the_names_of_the_run(line, names, stage1, monkeypatch):
     assert excinfo.value.line == 1
     details = str(excinfo.value).split("Details: ", 1)[1]
     assert " ".join(details.split()) == diagnostic
+
+
+STRING_CALLS = {
+    'FOO("abc",1)': "PROC FOO(STRING[10] S1, REAL A1)\nM17\n",
+    'FOO("a","b")': "PROC FOO(STRING[5] S1, STRING[5] S2)\nM17\n",
+    'FOO(1,"a",2)': "PROC FOO(REAL A1, STRING[5] S1, REAL A2)\nM17\n",
+    'PCALL FOO("abc",1)': "PROC FOO(STRING[10] S1, REAL A1)\nM17\n",
+    'FOO("a,,b",1)': "PROC FOO(STRING[10] S1, REAL A1)\nM17\n",
+}
+
+WRITTEN_OUT_AS_THEY_ARE = [
+    'MSG("a"<<AXNAME("X"))',
+    'MSG("a"<<TOUPPER("x"))',
+    'BAR(GETT("T",1))',
+    'CYCLE800(1,"TC1",0,57,0,0,0,ITOR(1))',
+    'WRITE(R1,"f",ITOR(3))',
+    'MSG("v"<<R1<<SIN(1,2))',
+    "BAR(FGREF[X])",
+    "MSG(WW[1,2,3,4])",
+    "CYCLE(1,,3)",
+]
+
+
+@pytest.mark.parametrize("line", [*STRING_CALLS, *WRITTEN_OUT_AS_THEY_ARE])
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_arguments_the_run_does_not_evaluate_are_not_checked(line, stage1, monkeypatch):
+    # A string argument is no omitted one, and a call that is written to the output keeps its text.
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    subprograms = {"FOO": STRING_CALLS[line]} if line in STRING_CALLS else None
+    assert nc_source_map(line, subprograms=subprograms).blocks["diagnostic"][0] is None
+    df, _ = nc_to_dataframe(line, subprograms=subprograms)
+    assert df["non_returning_function_call"][0] == line.removeprefix("PCALL ")
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [
+        ("R1=SIN(,1)", "SIN does not take omitted arguments"),
+        ("FGROUP(,X)", "FGROUP does not take omitted arguments"),
+        ("PRESETON(X,,1)", "PRESETON does not take omitted arguments"),
+    ],
+)
+def test_an_omitted_argument_is_refused_where_the_run_reads_by_position(line, message):
+    assert nc_source_map(line).blocks["diagnostic"][0] == message
+    with pytest.raises(NcError, match=message):
+        nc_to_dataframe(line)
+
+
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_block_address_is_no_variable_name(stage1, monkeypatch):
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    diagnostic = nc_source_map("DEF REAL PW").blocks["diagnostic"][0]
+    assert diagnostic.startswith("Cannot define a variable named 'PW'")
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe("DEF REAL PW")
+    assert excinfo.value.kind == "reserved_name_used_as_variable"
+    assert diagnostic in " ".join(str(excinfo.value).split())
+
+
+def test_a_single_name_is_not_a_list_of_names():
+    with pytest.raises(TypeError, match="external_variables must be a list of names"):
+        nc_source_map("X1\n", external_variables="EXT")
+    with pytest.raises(TypeError, match="required_subprograms must be a list of names"):
+        nc_source_map("X1\n", required_subprograms="TC")
+    with pytest.raises(TypeError, match="required_subprograms must be a list of names"):
+        nc_to_dataframe("X1\n", required_subprograms="TC")
+
+
+def test_too_many_indices_are_refused_on_their_line():
+    program = "X1\nR1=WW[1,2,3,4]\n"
+    with pytest.raises(NcError, match="Invalid number of indices for variable array") as excinfo:
+        nc_to_dataframe(program)
+    assert excinfo.value.line == 2
+    assert excinfo.value.kind == "parse_context"
+    assert nc_source_map(program).blocks["diagnostic"][1] == "Invalid number of indices for variable array"
 
 
 def test_names_the_run_serves_are_not_refused():
@@ -653,12 +740,16 @@ def test_a_subprogram_needs_a_name():
         nc_to_dataframe("X1\n", subprograms={"": "M17\n"})
 
 
-def test_a_batch_iterator_serves_one_thread_at_a_time():
+@pytest.mark.parametrize("public", [True, False])
+def test_a_batch_iterator_serves_one_thread_at_a_time(public):
     import threading
+    import time
 
     program = "".join(f"N{i} G1 X{i} Y{i} F100 ; c\n" for i in range(200_000))
     smap = nc_source_map(program)
-    iterator = smap._source.batches(2_000)
+    # The public generator refuses a second thread itself; the cursor under it has its own guard.
+    iterator = smap.iter_batches(2_000) if public else smap._source.batches(2_000)
+    busy, wording = (ValueError, "already executing") if public else (RuntimeError, "borrowed")
     blocks, errors = [], []
 
     def consume():
@@ -667,11 +758,15 @@ def test_a_batch_iterator_serves_one_thread_at_a_time():
                 batch = next(iterator)
             except StopIteration:
                 return
-            except RuntimeError as error:
-                # Another thread is mapping: the cursor is exclusive.
+            except busy as error:
+                # Another thread is mapping: the iterator is exclusive.
                 errors.append(error)
+                time.sleep(0.001)
                 continue
-            blocks.append(sum(pl.DataFrame(b).height for b, _ in batch))
+            if public:
+                blocks.append(batch[0].height)
+            else:
+                blocks.append(sum(pl.DataFrame(b).height for b, _ in batch))
 
     threads = [threading.Thread(target=consume, daemon=True) for _ in range(4)]
     for thread in threads:
@@ -680,4 +775,4 @@ def test_a_batch_iterator_serves_one_thread_at_a_time():
         thread.join(timeout=120)
     assert not any(thread.is_alive() for thread in threads), "the iterator deadlocked"
     assert sum(blocks) == 200_000
-    assert all("borrowed" in str(error) for error in errors)
+    assert all(wording in str(error) for error in errors)
