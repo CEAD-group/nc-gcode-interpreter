@@ -57,7 +57,7 @@ M31 ; end of program
 
 ### CLI Usage
 ```bash
-$ cargo run -- --help
+$ cargo run --features cli -- --help
 A G-code interpreter
 
 Usage: nc-gcode-interpreter [OPTIONS] <input>
@@ -76,7 +76,7 @@ Options:
   -h, --help                           Print help
   -V, --version                        Print version
 
-$ cargo run -- Example.MPF
+$ cargo run --features cli -- Example.MPF
 ```
 
 ```csv
@@ -206,6 +206,7 @@ dataframe_to_nc(df, Path('Example_out.MPF').open('w'))"
 ```
 
 ```bash
+cargo build --release --features cli
 target/release/nc-gcode-interpreter --help
 A G-code interpreter
 

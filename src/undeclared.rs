@@ -310,7 +310,6 @@ impl UndeclaredNames {
     }
 
     /// Render the summary as an output [`Table`], one row per name.
-    #[allow(dead_code)] // used by the python-feature bindings, not the bin
     pub fn to_table(&self) -> Table {
         let text = |get: fn(&UndeclaredName) -> Option<String>| Column::Str(self.names.iter().map(get).collect());
         let int = |get: fn(&UndeclaredName) -> i64| Column::Int(self.names.iter().map(|n| Some(get(n))).collect());

@@ -35,7 +35,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 #[cfg(feature = "bench-experiments")]
-#[allow(dead_code)] // The CLI also compiles this private module; helpers are used via the library.
 pub mod experiments;
 
 /// Below this many bytes the parallel decode's thread hand-off and per-chunk

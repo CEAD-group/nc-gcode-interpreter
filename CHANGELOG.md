@@ -4,6 +4,26 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Changed
+
+- The CLI binary is behind the cargo feature `cli` and uses the library crate
+  instead of compiling every module a second time. `clap` and `serde_json`
+  are optional dependencies of that feature, so the library no longer depends
+  on them. The binary is still called `nc-gcode-interpreter` and behaves as
+  before, but a plain `cargo build` now builds the library only: build the CLI
+  with `cargo build --release --features cli` and run all Rust tests with
+  `cargo test --features cli`. The `cli` and `python` features cannot be
+  combined.
+- The Rust library has a `VERSION` constant at the crate root.
+
+### Removed
+
+- The Rust functions `interpreter::nc_to_batch_stream` and
+  `OutputRows::batch_stream`, which had no callers. Use the
+  `_with_line_numbers` variants.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added
