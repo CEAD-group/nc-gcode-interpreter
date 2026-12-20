@@ -6,6 +6,21 @@ single_line         =  { SOI ~ block ~ EOI }
 // producing a block, so the pairs are exactly the grammar-bound lines in
 // order, at their whole-file positions. The buffer always ends in a newline.
 sparse_lines        =  { SOI ~ newline* ~ (block ~ newline+)* ~ EOI }
+// Entry point of the source map (#163): one line on its own. Structure heads
+// and closers stand alone on their line (#84), so the map reads them as line
+// kinds; every other line is a block. The interpreter refuses a skip marker.
+source_line         =  { SOI ~ skip_marker? ~ ((structure_line ~ EOI) | (block ~ EOI)) }
+skip_marker         = @{ "/" ~ ASCII_DIGIT? }
+structure_line      =  { block_number_set? ~ (if_head | while_head | for_head | until_line | structure_word) ~ comment? }
+if_head             =  { block_if_kw ~ condition }
+while_head          =  { while_kw ~ condition }
+for_head            =  { for_kw ~ assignment ~ to_kw ~ expression }
+until_line          =  { until_kw ~ condition }
+structure_word      = @{ (^"ENDWHILE" | ^"ENDFOR" | ^"ENDLOOP" | ^"ENDIF" | ^"ELSE" | ^"LOOP" | ^"REPEAT") ~ !(ASCII_ALPHANUMERIC | "_") }
+while_kw            = @{ ^"WHILE" ~ !(ASCII_ALPHANUMERIC | "_") }
+for_kw              = @{ ^"FOR" ~ !(ASCII_ALPHANUMERIC | "_") }
+to_kw               = @{ ^"TO" ~ !(ASCII_ALPHANUMERIC | "_") }
+until_kw            = @{ ^"UNTIL" ~ !(ASCII_ALPHANUMERIC | "_") }
 blocks              =  { block ~ (newline ~ block)* }
 newline             = _{ "\n" | "\r\n" }
 WHITESPACE          = _{ " " | "\t" }

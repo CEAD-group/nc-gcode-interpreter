@@ -1990,6 +1990,149 @@ M30
         }
     }
 
+    /// A word as both sides report it: kind, upper-cased text, byte range
+    /// (None where the decoder holds a normalized key, not a slice) and G group.
+    type Compared = (
+        &'static str,
+        String,
+        Option<std::ops::Range<usize>>,
+        Option<&'static str>,
+    );
+
+    /// The words the decoder claims for `line`, in the source map's terms.
+    fn decoder_words(line: &str) -> Option<Vec<Compared>> {
+        let at = |part: &str| -> Compared {
+            let range = (part.as_ptr() as usize)
+                .checked_sub(line.as_ptr() as usize)
+                .filter(|start| start + part.len() <= line.len())
+                .map(|start| start..start + part.len());
+            ("", part.to_uppercase(), range, None)
+        };
+        let with = |kind: &'static str, group: Option<&'static str>, part: &str| {
+            let (_, text, range, _) = at(part);
+            (kind, text, range, group)
+        };
+        let mut arena = Vec::new();
+        let super::DecodeResult::Trivial(decoded, label) = super::decode_line(line, 1, &mut arena) else {
+            return None;
+        };
+        let mut words = Vec::new();
+        if let Some(n) = decoded.n {
+            words.push(with("block_number", None, n));
+        }
+        if let Some(label) = label {
+            words.push(("label", label, None, None));
+        }
+        for word in &arena[decoded.words.clone()] {
+            words.push(match *word {
+                super::Word::Assign(key, _) | super::Word::AssignDynamic { key, .. } => with("assign", None, key),
+                super::Word::GCommand(group, written) => with("g_command", Some(group), written),
+                super::Word::MCode(code) => with("m_code", None, code),
+                super::Word::Call { refused: true, .. } => return Some(vec![("refused", String::new(), None, None)]),
+                super::Word::Call { value, .. } => with("call", None, value.trim()),
+            });
+        }
+        if let Some(comment) = decoded.comment {
+            words.push(with("comment", None, comment));
+        }
+        Some(words)
+    }
+
+    /// The top-level words of the source map in the shape of [`decoder_words`].
+    fn map_words(line: &str) -> Vec<Compared> {
+        let mapped = crate::source_map::map_line(line);
+        if mapped.kind == "unparsed" {
+            return vec![("refused", String::new(), None, None)];
+        }
+        let text = |range: &std::ops::Range<usize>| line[range.clone()].to_uppercase();
+        mapped
+            .words
+            .iter()
+            .filter(|w| w.parent.is_none())
+            .map(|w| {
+                let (kind, range) = match w.kind {
+                    "block_number" => ("block_number", w.value.clone().expect("digits")),
+                    "label" => ("label", w.name.clone().expect("name")),
+                    "address" | "assignment" => ("assign", w.name.clone().expect("name")),
+                    other => (other, w.span.clone()),
+                };
+                (kind, text(&range), Some(range), w.group)
+            })
+            .collect()
+    }
+
+    fn assert_decoder_matches_map(line: &str) {
+        let Some(decoded) = decoder_words(line) else { return };
+        let mapped = map_words(line);
+        let strip = |words: &[Compared]| -> Vec<(&'static str, String, Option<&'static str>)> {
+            words.iter().map(|(k, t, _, g)| (*k, t.clone(), *g)).collect()
+        };
+        assert_eq!(
+            strip(&decoded),
+            strip(&mapped),
+            "decoder and source map disagree on {line:?}"
+        );
+        for (d, m) in decoded.iter().zip(&mapped) {
+            if d.2.is_some() {
+                assert_eq!(
+                    d.2, m.2,
+                    "decoder and source map place {:?} differently in {line:?}",
+                    d.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_lines_match_the_source_map() {
+        // #163: every line the decoder claims has the words the map reports, at the same bytes.
+        for line in [
+            "N38 X-45.414 Y-8.835 Z49. A=0.0 ELX=3083.63 ; comment",
+            "E=IC(E_MULTIPLIER*0.02166) F=(F_MULTI*1314)",
+            "N10 G01 X1 M03 ; Ø 12 mm",
+            "G1 X1 BSPLINE",
+            "N53 MATERIAL_UPDATE\t;tab",
+            "LBL1: X1",
+            "N10 ; only a comment",
+            "x100 g1 m3",
+            "SETAL(67037)",
+            "X = 10",
+        ] {
+            assert!(decoder_words(line).is_some(), "{line:?} should be decoded");
+            assert_decoder_matches_map(line);
+        }
+        let tokens = [
+            "N10", "N", "10", "X5", "X", "Y1", "=", "5", "-3", "2.5", ".5", "AND", "OR", "TRANS", "DEF", "IC(2)",
+            "(3*R1)", "(", ")", "*", "LBL:", ";c", ";Ø", "G1", "M3", "R1", "_V", "E", "F100", "IF", "GOTOF", "T",
+            "\"s\"", "x5", "n10", "G01", "g003", "M03", "+.5", "1.", "BSPLINE", "CALLED", "N10G55", "P2", "\t",
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let mut claimed = 0;
+        for _ in 0..20_000 {
+            let mut line = String::new();
+            for _ in 0..1 + next(6) {
+                line.push_str(tokens[next(tokens.len())]);
+                if next(3) != 0 {
+                    line.push(' ');
+                }
+            }
+            if decoder_words(&line).is_some() {
+                claimed += 1;
+                assert_decoder_matches_map(&line);
+            }
+        }
+        assert!(
+            claimed > 1_000,
+            "the soup should exercise the decoder, claimed {claimed}"
+        );
+    }
+
     fn run_comment_rows(program: &str, stage1: bool, omit_comment_rows: bool) -> Table {
         std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
         let extensions = crate::subprogram::Extensions {

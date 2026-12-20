@@ -6,7 +6,30 @@ released to PyPI.
 
 ## [Unreleased]
 
+### Added
+
+- `nc_source_map(program, subprograms=None, lines=None)` (#163) parses a
+  program without executing it and returns a `SourceMap` with two polars
+  tables. `blocks` has one row per line of the main program and of each
+  subprogram (`block_id`, `source`, `line`, `start`, `end`, `next`, `kind`,
+  `diagnostic`). `words` has one row per word (`block_id`, `word`, `parent`,
+  `kind`, `address`, `group`, and `start`/`end`, `name_*`, `index_*` and
+  `value_*` ranges). Ranges are half-open UTF-8 byte offsets into the
+  unchanged text; a value range covers the whole expression, spaces
+  included (`JERKLIM[RA1]=100 + 50`). Comments, strings inside calls,
+  labels, jump targets, frame arguments and lines that never run are all
+  mapped. A line that does not parse, or that the interpreter refuses as
+  written (#140), keeps its range with kind `unparsed` and a diagnostic.
+  `words_in`, `block_at` and `iter_batches` query the tables; `lines=`
+  maps a region of the main program with the ids a full map gives it.
+- `include_block_ids=True` on `nc_to_batches` and `nc_to_dataframe` adds a
+  `block_id` column with the source-map id of each row's line, the line of
+  the innermost subprogram for a row produced inside a call.
+
 ### Changed
+
+- A block with a skip marker (`/`, `/1`) is still refused, now with an
+  error that names the skip marker instead of "expected a G code".
 
 - A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
   `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused

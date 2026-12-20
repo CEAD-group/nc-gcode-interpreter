@@ -75,6 +75,7 @@ def nc_to_batches(
     include_undeclared_names: bool = False,
     allow_undeclared_assignments: bool = True,
     comment_rows: bool = True,
+    include_block_ids: bool = False,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 
@@ -92,3 +93,11 @@ def nc_to_batches(
     """
 
 __all__ = ["nc_to_batches", "nc_to_rows"]
+
+def nc_source_map(
+    input: str,
+    subprograms: dict[str, str] | None = None,
+    lines: tuple[int, int] | None = None,
+    input_is_path: bool = False,
+) -> tuple[Any, Any]:
+    """The source map of a program: ``(blocks, words)`` as Arrow batches."""

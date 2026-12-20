@@ -831,6 +831,20 @@ impl OutputRows {
         }
     }
 
+    /// Number the rows' `block_id` column by `index` (batch output only).
+    pub(crate) fn set_block_index(&mut self, index: crate::source_map::BlockIndex) {
+        let index = std::sync::Arc::new(index);
+        match &mut self.sink {
+            RowSink::Batch(sink) => sink.builder.set_block_index(index),
+            RowSink::SharedBatch(sink) => sink
+                .lock()
+                .expect("batch sink mutex poisoned")
+                .builder
+                .set_block_index(index),
+            _ => {}
+        }
+    }
+
     /// Set or clear the subprogram stamp for the rows started from here on,
     /// returning the previous one.
     pub(crate) fn set_call_context(&mut self, context: Option<(usize, String)>) -> Option<(usize, String)> {
@@ -1598,6 +1612,10 @@ pub const FRAME_COLUMNS: [&str; 12] = [
 /// the batch/dataframe `include_line_numbers` flag (default off).
 pub const LINE_NO_COLUMN: &str = "line_no";
 
+/// Column with the source-map id of each row's line (#163): the main-program
+/// line, or the line of the innermost subprogram for a row inside a call.
+pub const BLOCK_ID_COLUMN: &str = "block_id";
+
 /// Canonical output-column order over the set of columns present so far:
 /// N, modal then non-modal G-group columns, the fixed axis columns, any
 /// remaining value columns (e.g. user extra axes) in alphabetical order, the
@@ -1685,6 +1703,8 @@ pub struct BatchBuilder {
     disable_forward_fill: bool,
     /// Prepend the `line_no` source-line column to every batch (opt-in).
     emit_line_no: bool,
+    /// Prepend the `block_id` column, numbered by this index (opt-in).
+    block_index: Option<std::sync::Arc<crate::source_map::BlockIndex>>,
     /// Columns seen in any batch so far, in canonical order. Grows monotonically
     /// so a column, once emitted, stays in every later batch (forward-filled or
     /// null), which is what lets the batches concatenate back to the whole
@@ -1703,6 +1723,7 @@ impl BatchBuilder {
         BatchBuilder {
             disable_forward_fill,
             emit_line_no: false,
+            block_index: None,
             columns: Vec::new(),
             fill: FxMap::default(),
             slots: FxMap::default(),
@@ -1715,6 +1736,20 @@ impl BatchBuilder {
     pub fn with_line_numbers(mut self, emit_line_no: bool) -> Self {
         self.emit_line_no = emit_line_no;
         self
+    }
+
+    /// Opt into the `block_id` column, numbered by `index`.
+    pub(crate) fn set_block_index(&mut self, index: std::sync::Arc<crate::source_map::BlockIndex>) {
+        self.block_index = Some(index);
+    }
+
+    /// The block id of a kept row: its subprogram line inside a call, else its main-program line.
+    fn block_id(index: &crate::source_map::BlockIndex, line_no: usize, cells: &CellMap) -> Option<i64> {
+        let id = match (cells.get(SUBPROGRAM_COLUMN), cells.get(SUBPROGRAM_LINE_COLUMN)) {
+            (Some(Value::Str(path)), Some(Value::Float(line))) => index.subprogram_block(path, *line as usize),
+            _ => index.main_block(line_no),
+        };
+        id.map(i64::from)
     }
 
     /// Build the [`Table`] for one batch of rows, updating the carried
@@ -1751,6 +1786,12 @@ impl BatchBuilder {
 
     fn build(&mut self, mut kept: Vec<(usize, BatchCells)>) -> Table {
         let height = kept.len();
+        // Read before the cells are moved out below.
+        let block_ids: Option<Vec<Option<i64>>> = self.block_index.as_ref().map(|index| {
+            kept.iter()
+                .map(|(line_no, cells)| Self::block_id(index, *line_no, cells.map()))
+                .collect()
+        });
         // One typed builder per known column, each pre-filled with `height`
         // nulls. A column first seen in this batch gets a builder appended and
         // is moved to its canonical place after the pass.
@@ -1797,11 +1838,14 @@ impl BatchBuilder {
         // value per kept row, never null and never forward-filled. It is not a
         // cell key, so it stays out of `self.columns` / `canonical_order` and is
         // simply prepended. Default off keeps the output schema unchanged.
-        let extra = usize::from(self.emit_line_no);
+        let extra = usize::from(self.emit_line_no) + usize::from(block_ids.is_some());
         let mut columns: Vec<(String, Column)> = Vec::with_capacity(self.columns.len() + extra);
         if self.emit_line_no {
             let line_no_column = Column::Int(kept.iter().map(|&(line_no, _)| Some(line_no as i64)).collect());
             columns.push((LINE_NO_COLUMN.to_string(), line_no_column));
+        }
+        if let Some(block_ids) = block_ids {
+            columns.push((BLOCK_ID_COLUMN.to_string(), Column::Int(block_ids)));
         }
         for (&name, builder) in self.columns.iter().zip(builders) {
             let mut column = builder.into_column();
@@ -1827,6 +1871,13 @@ enum BatchCells<'a> {
 }
 
 impl BatchCells<'_> {
+    fn map(&self) -> &CellMap {
+        match self {
+            BatchCells::Shared(cells) => cells,
+            BatchCells::Owned(cells) => cells,
+        }
+    }
+
     fn for_each(&mut self, mut f: impl FnMut(&'static str, Value)) {
         match self {
             BatchCells::Shared(cells) => cells.iter().for_each(|(&key, value)| f(key, value.clone())),

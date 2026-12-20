@@ -386,6 +386,11 @@ pub fn nc_to_batch_stream_with(
             format!("more than one entry for {name} (names are not case-sensitive)"),
         ));
     }
+    let source: SourceText = input.into();
+    let block_index = extensions.include_block_ids.then(|| {
+        let subprograms = extensions.subprograms.iter().map(|(n, t)| (n.as_str(), t.as_str()));
+        crate::source_map::BlockIndex::new(source.as_str(), subprograms).0
+    });
     let defer_rows = extensions.defer_rows;
     let reject_undeclared = extensions.reject_undeclared_assignments;
     let list_undeclared = extensions.include_undeclared_names || reject_undeclared;
@@ -404,12 +409,14 @@ pub fn nc_to_batch_stream_with(
         events_sender,
         emit_line_no,
     );
+    if let Some(index) = block_index {
+        output.set_block_index(index);
+    }
     if state.ext.has_external() && !defer_rows {
         state.ext.flush = output.share_batch_sink();
     }
     output.seed_first_row(seed);
     install_flattener(&mut output, &state, flatten_tolerance)?;
-    let source: SourceText = input.into();
     output.set_source(source.clone(), state.is_axis("F"));
     interpret_source(source, &mut state, &mut output)?;
     output.finish_into(&mut state)?;
@@ -495,8 +502,16 @@ pub(crate) fn interpret_source(
 /// mapped to user-facing phrasing and deduplicated (all sixty G-group rules
 /// collapse into one "a G code" entry) instead of leaking grammar-internal
 /// rule names like `gg08_work_offset`.
+/// Why a block with a skip marker is refused (#163): the program text does
+/// not say which skip levels the operator activates (manual 3.2.2.5).
+pub(crate) const SKIP_MARKER_MESSAGE: &str = "a block skip marker (/ or /n) is not supported: whether the block runs \
+     depends on the skip levels the operator activates (manual 3.2.2.5)";
+
 pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
     use pest::error::ErrorVariant;
+    if error.line().trim_start_matches([' ', '\t']).starts_with('/') {
+        return SKIP_MARKER_MESSAGE.to_string();
+    }
     // `X1 ELSE X2` fails deep inside the statement rules ("expected a
     // number" for the E of ELSE); the misplaced keyword is the real cause.
     if let Some((keyword, _)) = crate::structure_scan::misplaced_structure_keyword(error.line()) {

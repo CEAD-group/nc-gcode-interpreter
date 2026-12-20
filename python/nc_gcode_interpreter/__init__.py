@@ -10,6 +10,7 @@ from ._internal import (
     NcError,
     __doc__,  # noqa: F401
 )
+from ._internal import nc_source_map as _nc_source_map
 from ._internal import nc_to_batches as _nc_to_batches
 from ._internal import nc_to_rows as _nc_to_rows
 
@@ -22,7 +23,9 @@ class TextFileLike(Protocol):
 __all__ = [
     "G_GROUP_DTYPES",
     "NcError",
+    "SourceMap",
     "dataframe_to_nc",
+    "nc_source_map",
     "nc_to_batches",
     "nc_to_dataframe",
     "nc_to_rows",
@@ -138,6 +141,7 @@ def nc_to_dataframe(
     work_offsets: dict[str, list[float]] | None = None,
     allow_undeclared_assignments: bool = True,
     comment_rows: bool = True,
+    include_block_ids: bool = False,
 ) -> tuple[pl.DataFrame, dict]:
     """
     Parses Sinumerik-flavored NC G-code and converts it into a Polars DataFrame along with the final state.
@@ -259,6 +263,12 @@ def nc_to_dataframe(
         content (``X1 ; text``, ``N10 ; text``, ``LABEL: ; text``, or after a
         structure head such as ``WHILE ... ; text``) stays on its row.
         Default True: such a line gives a row with only ``comment`` set.
+    include_block_ids: bool, optional
+        If True, the frame gains a ``block_id`` (UInt32) column: the
+        :func:`nc_source_map` id of the line each row came from, the line in
+        the innermost subprogram for a row produced inside a call. Join it
+        with :attr:`SourceMap.blocks` to find a row's source range. Default
+        False.
 
     Returns:
     --------
@@ -324,6 +334,7 @@ def nc_to_dataframe(
         work_offsets=work_offsets,
         allow_undeclared_assignments=allow_undeclared_assignments,
         comment_rows=comment_rows,
+        include_block_ids=include_block_ids,
     )
     # pl.DataFrame wraps each Arrow record batch via __arrow_c_array__ (polars
     # >= 1.3), no pyarrow needed. Exhaust the iterator before reading .state.
@@ -427,6 +438,9 @@ def _batch_frame(batch: Any, xyz_in_g500: bool) -> pl.DataFrame:
     """
     frame = pl.DataFrame(batch)
     columns: list[pl.Series | pl.Expr] = [_G_GROUP_CATEGORIES[name].gather(frame[name]) for name in frame.columns if name in _G_GROUP_CATEGORIES]
+    if "block_id" in frame.columns:
+        # The source map's id type, so the two join without a cast.
+        columns.append(pl.col("block_id").cast(pl.UInt32))
     if xyz_in_g500:
         columns.append(pl.lit(True).alias("xyz_in_g500"))
     return frame.with_columns(columns) if columns else frame
@@ -810,6 +824,7 @@ def nc_to_batches(
     include_undeclared_names: bool = False,
     allow_undeclared_assignments: bool = True,
     comment_rows: bool = True,
+    include_block_ids: bool = False,
 ) -> _BatchIterator:
     """Interpret an NC program into a stream of columnar polars DataFrames.
 
@@ -868,6 +883,11 @@ def nc_to_batches(
     statement that leaves the frame as it was gives no event. The last event
     with ``row_idx <= k`` holds the frame of output row ``k``.
 
+    With ``include_block_ids=True`` every batch gains a ``block_id`` (UInt32)
+    column after ``line_no``: the :func:`nc_source_map` id of the line each
+    row came from, the line in the innermost subprogram for a row produced
+    inside a call. Pass the same ``subprograms`` to both functions.
+
     With ``include_undeclared_names=True`` the iterator exposes
     ``undeclared_names`` once exhausted: one row per name the program assigns
     without a declaration (see ``allow_undeclared_assignments`` of
@@ -911,5 +931,123 @@ def nc_to_batches(
         include_undeclared_names=include_undeclared_names,
         allow_undeclared_assignments=allow_undeclared_assignments,
         comment_rows=comment_rows,
+        include_block_ids=include_block_ids,
     )
     return _BatchIterator(inner, work_offsets is not None)
+
+
+_WORD_KINDS = pl.Enum(
+    [
+        "skip",
+        "block_number",
+        "label",
+        "g_command",
+        "m_code",
+        "address",
+        "assignment",
+        "call",
+        "frame",
+        "definition",
+        "declaration",
+        "control",
+        "jump",
+        "jump_target",
+        "string",
+        "comment",
+    ]
+)
+_BLOCK_KINDS = pl.Enum(["statement", "comment", "blank", "structure", "definition", "proc", "unparsed"])
+
+
+def _kind_values(kinds: pl.Enum) -> pl.Series:
+    return pl.Series(kinds.categories.to_list(), dtype=kinds)
+
+
+class SourceMap:
+    """The byte ranges of every block and word of a program, from :func:`nc_source_map`.
+
+    ``blocks`` has one row per line of every source: ``block_id``,
+    ``source`` (``""`` for the main program, else the subprogram name as
+    passed), ``line`` (1-based within its source), ``start`` and ``end``
+    (the line without its terminator), ``next`` (the start of the following
+    line), ``kind`` and ``diagnostic``. ``words`` has one row per word:
+    ``block_id``, ``word`` (index within the block), ``parent`` (the
+    enclosing word, for a string in a call, an argument of a frame
+    instruction or a jump target), ``kind``, ``address`` (the name as
+    written), ``group`` (the G group of a G word), ``start`` and ``end``, and
+    the ``name``, ``index`` and ``value`` ranges (null when the word has no
+    such part). Every range is a half-open UTF-8 byte range over the
+    unchanged source text.
+    """
+
+    def __init__(self, blocks: pl.DataFrame, words: pl.DataFrame) -> None:
+        # Rust sends each kind as its index into the Enum's categories.
+        self.blocks = blocks.with_columns(_kind_values(_BLOCK_KINDS).gather(blocks["kind"]).alias("kind"))
+        self.words = words.with_columns(_kind_values(_WORD_KINDS).gather(words["kind"]).alias("kind"))
+
+    def _source_blocks(self, source: str) -> pl.DataFrame:
+        return self.blocks.filter(pl.col("source") == source)
+
+    def words_in(self, start: int, end: int, source: str = "") -> pl.DataFrame:
+        """The words of ``source`` that overlap the byte range ``start..end``.
+
+        An empty range (``start == end``) selects the words that contain
+        ``start``.
+        """
+        blocks = self._source_blocks(source)
+        first = int(blocks["next"].search_sorted(start, side="right"))
+        last = int(blocks["start"].search_sorted(max(end, start + 1), side="left"))
+        if first >= last:
+            return self.words.clear()
+        ids = blocks["block_id"]
+        low = int(self.words["block_id"].search_sorted(ids[first], side="left"))
+        high = int(self.words["block_id"].search_sorted(ids[last - 1], side="right"))
+        hi = max(end, start + 1)
+        return self.words.slice(low, high - low).filter((pl.col("start") < hi) & (pl.col("end") > start))
+
+    def block_at(self, byte: int, source: str = "") -> dict | None:
+        """The block whose ``start..next`` contains ``byte``, as a dict, or None."""
+        blocks = self._source_blocks(source)
+        index = int(blocks["next"].search_sorted(byte, side="right"))
+        if index >= blocks.height or blocks["start"][index] > byte:
+            return None
+        return blocks.row(index, named=True)
+
+    def iter_batches(self, batch_size: int = 100_000) -> "Iterator[tuple[pl.DataFrame, pl.DataFrame]]":
+        """``(blocks, words)`` for at most ``batch_size`` blocks at a time, in block order."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        word_ids = self.words["block_id"]
+        for offset in range(0, self.blocks.height, batch_size):
+            blocks = self.blocks.slice(offset, batch_size)
+            low = int(word_ids.search_sorted(blocks["block_id"][0], side="left"))
+            high = int(word_ids.search_sorted(blocks["block_id"][-1], side="right"))
+            yield blocks, self.words.slice(low, high - low)
+
+
+def nc_source_map(
+    input: "TextFileLike | str | os.PathLike",
+    subprograms: "Mapping[str, str] | None" = None,
+    lines: tuple[int, int] | None = None,
+) -> SourceMap:
+    """Parse a program without executing it and return its :class:`SourceMap`.
+
+    Every line of the main program and of each subprogram in ``subprograms``
+    is mapped, including lines that never run. A line that does not parse,
+    or that the interpreter refuses as written (a block without spaces
+    between its words, #140), keeps its range with kind ``unparsed`` and the
+    reason in ``diagnostic``. A block with a skip marker (``/``) is mapped
+    with a ``skip`` word and a diagnostic, because the interpreter refuses it.
+
+    ``block_id`` numbers the main program's lines first, then each
+    subprogram's lines, by upper-cased name; :func:`nc_to_batches` with
+    ``include_block_ids=True`` and the same ``subprograms`` puts the same ids
+    on its rows. An edit to the main program shifts the ids of every
+    subprogram, so ``source`` and ``line`` are the key that survives an edit.
+
+    With ``lines=(first, last)`` (1-based, inclusive) only those lines of the
+    main program are mapped, with the ids a full map gives them.
+    """
+    program, input_is_path = _normalize_input(input)
+    blocks, words = _nc_source_map(program, _subprogram_texts(subprograms), lines, input_is_path)
+    return SourceMap(pl.DataFrame(blocks), pl.DataFrame(words))

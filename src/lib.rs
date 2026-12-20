@@ -11,6 +11,7 @@ pub mod interpreter;
 mod line_driver;
 mod modal_groups;
 pub mod output;
+pub mod source_map;
 pub mod start;
 mod state;
 mod structure_scan;
@@ -530,6 +531,7 @@ mod python_bindings {
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
         comment_rows: bool,
+        include_block_ids: bool,
     ) -> PyResult<(
         mpsc::Receiver<WorkerMessage>,
         mpsc::Receiver<Result<FinalState, ErrInfo>>,
@@ -586,6 +588,7 @@ mod python_bindings {
             include_undeclared_names,
             reject_undeclared_assignments: !allow_undeclared_assignments,
             omit_comment_rows: !comment_rows,
+            include_block_ids,
         };
         if let Some(name) = extensions.duplicate_subprogram() {
             return Err(PyErr::new::<PyValueError, _>(format!(
@@ -1226,8 +1229,96 @@ mod python_bindings {
     /// covering up to `batch_size` output rows and built column-wise on a worker
     /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
     /// `nc_to_dataframe`.
+    /// One table as an [`ArrowBatch`]: each `(name, array)` a nullable column.
+    fn arrow_table(columns: Vec<(&str, arrow_array::ArrayRef)>) -> PyResult<ArrowBatch> {
+        use arrow_array::{Array, RecordBatch, StructArray};
+        use arrow_schema::{Field, Schema};
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+            .collect();
+        let arrays = columns.into_iter().map(|(_, array)| array).collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+            .map_err(|e| PyErr::new::<PyValueError, _>(format!("Arrow batch build failed: {}", e)))?;
+        Ok(ArrowBatch {
+            data: StructArray::from(batch).into_data(),
+        })
+    }
+
+    /// The source map of a program (#163): `(blocks, words)` as Arrow
+    /// batches. See `nc_source_map` in the Python package.
     #[pyfunction]
-    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true, comment_rows = true))]
+    #[pyo3(signature = (input, subprograms = None, lines = None, input_is_path = false))]
+    fn nc_source_map(
+        input: PyBackedStr,
+        subprograms: Option<HashMap<String, String>>,
+        lines: Option<(usize, usize)>,
+        input_is_path: bool,
+        py: Python<'_>,
+    ) -> PyResult<(ArrowBatch, ArrowBatch)> {
+        use arrow_array::builder::LargeStringBuilder;
+        use arrow_array::{ArrayRef, StringArray, UInt32Array, UInt64Array, UInt8Array};
+        let text: String = if input_is_path {
+            std::fs::read_to_string(&*input)
+                .map_err(|e| PyErr::new::<PyValueError, _>(format!("Error reading input file '{}': {}", input, e)))?
+        } else {
+            input.to_string()
+        };
+        let mut subprograms: Vec<(String, String)> = subprograms.unwrap_or_default().into_iter().collect();
+        subprograms.sort();
+        let names: std::collections::HashSet<String> = subprograms.iter().map(|(n, _)| n.to_uppercase()).collect();
+        if names.len() != subprograms.len() {
+            return Err(PyErr::new::<PyValueError, _>(
+                "subprograms has more than one entry for a name (names are not case-sensitive)",
+            ));
+        }
+        let map = py.detach(move || crate::source_map::source_map(&text, &subprograms, lines));
+        let (sources, b, w) = (map.sources, map.blocks, map.words);
+        let u8s = |v: Vec<u8>| -> ArrayRef { Arc::new(UInt8Array::from(v)) };
+        let u32s = |v: Vec<u32>| -> ArrayRef { Arc::new(UInt32Array::from(v)) };
+        let u64s = |v: Vec<u64>| -> ArrayRef { Arc::new(UInt64Array::from(v)) };
+        let opt_u64s = |v: Vec<Option<u64>>| -> ArrayRef { Arc::new(UInt64Array::from(v)) };
+        let source_names = StringArray::from_iter_values(b.source.iter().map(|&i| sources[i as usize].as_str()));
+        let mut address = LargeStringBuilder::with_capacity(w.address.valid.len(), w.address.values.len());
+        for (index, valid) in w.address.valid.iter().enumerate() {
+            let (start, end) = (w.address.offsets[index] as usize, w.address.offsets[index + 1] as usize);
+            match valid {
+                true => address.append_value(&w.address.values[start..end]),
+                false => address.append_null(),
+            }
+        }
+        let address = address.finish();
+        let blocks = arrow_table(vec![
+            ("block_id", u32s(b.block_id)),
+            ("source", Arc::new(source_names) as ArrayRef),
+            ("line", u32s(b.line)),
+            ("start", u64s(b.start)),
+            ("end", u64s(b.end)),
+            ("next", u64s(b.next)),
+            ("kind", u8s(b.kind)),
+            ("diagnostic", Arc::new(StringArray::from(b.diagnostic)) as ArrayRef),
+        ])?;
+        let words = arrow_table(vec![
+            ("block_id", u32s(w.block_id)),
+            ("word", u32s(w.word)),
+            ("parent", Arc::new(UInt32Array::from(w.parent)) as ArrayRef),
+            ("kind", u8s(w.kind)),
+            ("address", Arc::new(address) as ArrayRef),
+            ("group", Arc::new(StringArray::from(w.group)) as ArrayRef),
+            ("start", u64s(w.start)),
+            ("end", u64s(w.end)),
+            ("name_start", opt_u64s(w.name_start)),
+            ("name_end", opt_u64s(w.name_end)),
+            ("index_start", opt_u64s(w.index_start)),
+            ("index_end", opt_u64s(w.index_end)),
+            ("value_start", opt_u64s(w.value_start)),
+            ("value_end", opt_u64s(w.value_end)),
+        ])?;
+        Ok((blocks, words))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true, comment_rows = true, include_block_ids = false))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_batches(
         input: PyBackedStr,
@@ -1257,6 +1348,7 @@ mod python_bindings {
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
         comment_rows: bool,
+        include_block_ids: bool,
         py: Python<'_>,
     ) -> PyResult<NcBatchIterator> {
         // The provider declares the variable names it serves.
@@ -1295,6 +1387,7 @@ mod python_bindings {
             include_undeclared_names,
             allow_undeclared_assignments,
             comment_rows,
+            include_block_ids,
         )?;
 
         Ok(NcBatchIterator {
@@ -1319,6 +1412,7 @@ mod python_bindings {
     pub fn nc_gcode_interpreter(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(nc_to_rows, m)?)?;
         m.add_function(wrap_pyfunction!(nc_to_batches, m)?)?;
+        m.add_function(wrap_pyfunction!(nc_source_map, m)?)?;
         m.add_class::<NcRowIterator>()?;
         m.add_class::<NcBatchIterator>()?;
         m.add("NcError", m.py().get_type::<NcError>())?;

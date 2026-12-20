@@ -14,6 +14,8 @@ mod interpreter;
 mod line_driver;
 mod modal_groups;
 mod output;
+#[allow(dead_code)] // The CLI uses only the block index; the map is a library entry point.
+mod source_map;
 mod start;
 mod state;
 mod structure_scan;

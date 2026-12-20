@@ -103,6 +103,8 @@ pub struct Extensions {
     pub reject_undeclared_assignments: bool,
     /// A line holding only a comment gives no row, as a blank line does.
     pub omit_comment_rows: bool,
+    /// Put the source-map `block_id` of each row's line on the rows (#163).
+    pub include_block_ids: bool,
 }
 
 /// A subprogram text with its line-start table, shared across calls.
