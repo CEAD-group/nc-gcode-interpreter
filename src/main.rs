@@ -6,6 +6,7 @@ use clap::{Arg, ArgAction, Command};
 use std::collections::HashMap;
 use std::io::{self};
 
+mod axis_settings;
 mod errors;
 mod flatten;
 mod frame;
@@ -21,6 +22,7 @@ mod subprogram;
 mod types;
 mod undeclared;
 
+use axis_settings::AxisSetting;
 use interpreter::nc_to_table;
 use serde_json::Value as Json;
 use start::{StartInputs, StartState, VariableValue};
@@ -242,6 +244,10 @@ fn string_map(value: &Json, field: &str) -> Result<Vec<(String, String)>, String
 fn start_state(map: &serde_json::Map<String, Json>) -> Result<StartState, String> {
     let mut start = StartState::default();
     for (key, value) in map {
+        if let Some(setting) = AxisSetting::from_state_key(key) {
+            start.axis_settings[setting] = number_map(value, key)?;
+            continue;
+        }
         match key.as_str() {
             "axes" => start.axes = number_map(value, key)?,
             "translation" => start.translation = number_map(value, key)?,
@@ -273,7 +279,6 @@ fn start_state(map: &serde_json::Map<String, Json>) -> Result<StartState, String
                     _ => return Err("start['fgroup'] must be a string".to_string()),
                 }
             }
-            "fgref" => start.fgref = number_map(value, key)?,
             "rotation" => {
                 let rows = value.as_array().filter(|rows| rows.len() == 3).ok_or("start['rotation'] must be a 3x3 list")?;
                 let mut rotation = [[0.0; 3]; 3];
@@ -287,7 +292,8 @@ fn start_state(map: &serde_json::Map<String, Json>) -> Result<StartState, String
             }
             other => {
                 return Err(format!(
-                    "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
+                    "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, {})",
+                    axis_settings::state_keys()
                 ))
             }
         }

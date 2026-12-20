@@ -111,15 +111,35 @@ To fix this, ensure that each block contains at most one M command.
         line_no: usize,
         preview: String,
     },
+    #[error(
+        r#"
+Value out of range on line {line_no}
+----------------------------------------
+Line: {preview}
+
+Details: {name} is {value}; {expected}.
+"#
+    )]
+    ValueOutOfRange {
+        line_no: usize,
+        preview: String,
+        /// The programmed word, e.g. `JERKLIM[X]`.
+        name: String,
+        value: f64,
+        /// The rule the value breaks, e.g. "the percentage must be a whole number from 1 to 200".
+        expected: String,
+    },
     #[error("Cannot define a variable named '{name}', as it conflicts with an axis name")]
     AxisUsedAsVariable {
         name: String,
         line_no: usize,
         preview: String,
     },
-    #[error("Cannot define a variable named '{name}', as it is a reserved block address (spline PW/SD/PL)")]
+    #[error("Cannot define a variable named '{name}', as it {reason}")]
     ReservedNameUsedAsVariable {
         name: String,
+        /// Completes "as it ...", e.g. "is a reserved block address (spline PW/SD/PL)".
+        reason: String,
         line_no: usize,
         preview: String,
     },
@@ -353,6 +373,7 @@ impl ParsingError {
             // Semantic/validation errors: the offending block is known at raise
             // time, so they anchor to a line (no column) like the others above.
             | Self::UnexpectedAxis { line_no, preview, .. }
+            | Self::ValueOutOfRange { line_no, preview, .. }
             | Self::AxisUsedAsVariable { line_no, preview, .. }
             | Self::ReservedNameUsedAsVariable { line_no, preview, .. } => some(*line_no, None, None, Some(preview)),
             Self::ParseError { .. }
@@ -413,6 +434,7 @@ impl ParsingError {
             Self::StreamClosed => "stream_closed",
             Self::TooManyMCommands { .. } => "too_many_m_commands",
             Self::UnexpectedAxis { .. } => "unexpected_axis",
+            Self::ValueOutOfRange { .. } => "value_out_of_range",
             Self::AxisUsedAsVariable { .. } => "axis_used_as_variable",
             Self::ReservedNameUsedAsVariable { .. } => "reserved_name_used_as_variable",
             Self::MissingAxisMapping { .. } => "missing_axis_mapping",
@@ -559,6 +581,16 @@ mod tests {
                 "too_many_m_commands",
             ),
             (
+                ParsingError::ValueOutOfRange {
+                    line_no: 1,
+                    preview: s(),
+                    name: s(),
+                    value: 0.0,
+                    expected: s(),
+                },
+                "value_out_of_range",
+            ),
+            (
                 ParsingError::UnexpectedAxis {
                     axis: s(),
                     axes: s(),
@@ -578,6 +610,7 @@ mod tests {
             (
                 ParsingError::ReservedNameUsedAsVariable {
                     name: s(),
+                    reason: s(),
                     line_no: 1,
                     preview: s(),
                 },

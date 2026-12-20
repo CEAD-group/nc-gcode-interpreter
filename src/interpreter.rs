@@ -136,6 +136,7 @@ pub fn nc_to_table_with(
 
 /// Apply `definitions`, `variables` and `start`, returning the first-row seed.
 fn apply_inputs(inputs: Option<&StartInputs>, state: &mut State) -> Result<crate::start::Seed, ParsingError> {
+    state.ext.check_subprogram_names()?;
     match inputs {
         Some(inputs) => inputs.apply(state),
         None => Ok(Vec::new()),
@@ -500,6 +501,13 @@ pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
     }
     match &error.variant {
         ErrorVariant::ParsingError { positives, .. } if !positives.is_empty() => {
+            // Every block may end in a synchronized action, which is refused: not worth offering.
+            let positives: Vec<Rule> = positives
+                .iter()
+                .copied()
+                .filter(|rule| !matches!(rule, Rule::synchronized_action | Rule::sync_action_kw))
+                .collect();
+            let positives = &positives[..];
             if let Some(message) = describe_structure_head_text(error, positives) {
                 return message;
             }
@@ -867,6 +875,7 @@ mod interpret_speed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::axis_settings::AxisSetting;
     use crate::output::Column;
 
     fn interpret(input: &str) -> Table {
@@ -1059,6 +1068,292 @@ mod tests {
             matches!(err, ParsingError::UnexpectedAxis { ref axis, .. } if axis == "Q7"),
             "{err:?}"
         );
+    }
+
+    fn run_plain(src: &str) -> Result<(Table, State), ParsingError> {
+        nc_to_table(src, None, None, None, 10000, false, None, true, None)
+    }
+
+    /// ACC, JERKLIM and VELOLIM are modal per axis like FGREF (#168): one
+    /// forward-filled column per command and axis, never a variable.
+    #[test]
+    fn dynamics_overrides_are_modal_per_axis() {
+        let (table, state) = run_plain(
+            "X0
+JERKLIM[X]=150
+X1
+acc[ra1]=R1*2+80 VELOLIM[Y]=50
+JERKLIM[X]=R1+1
+X2
+",
+        )
+        .unwrap();
+        assert_eq!(
+            floats(&table, "JERKLIM[X]"),
+            &[None, Some(150.0), Some(150.0), Some(150.0), Some(1.0), Some(1.0)]
+        );
+        assert_eq!(
+            floats(&table, "ACC[RA1]")[2..],
+            [None, Some(80.0), Some(80.0), Some(80.0)]
+        );
+        assert_eq!(floats(&table, "VELOLIM[Y]")[3..], [Some(50.0), Some(50.0), Some(50.0)]);
+        assert!(!state
+            .symbol_table
+            .keys()
+            .any(|k| k.starts_with("ACC") || k.starts_with("JERKLIM") || k.starts_with("VELOLIM")));
+        let settings = &state.axis_settings;
+        assert_eq!(settings[AxisSetting::Acc], vec![("RA1".to_string(), 80.0)]);
+        assert_eq!(settings[AxisSetting::Jerklim], vec![("X".to_string(), 1.0)]);
+        assert_eq!(settings[AxisSetting::Velolim], vec![("Y".to_string(), 50.0)]);
+        assert!(settings[AxisSetting::Fgref].is_empty());
+        let names = column_names(&table);
+        let at = names.iter().position(|n| *n == "ACC[RA1]").unwrap();
+        assert_eq!(names[at..at + 3], ["ACC[RA1]", "JERKLIM[X]", "VELOLIM[Y]"]);
+        // A program that sets none of them gets no such column.
+        let (table, _) = run_plain("X0\nFGREF[A]=1\n").unwrap();
+        assert_eq!(column_names(&table), ["X", "FGREF[A]"]);
+    }
+
+    /// An axis_index_map entry does not turn the overrides into indexed variables.
+    #[test]
+    fn dynamics_overrides_ignore_axis_index_map() {
+        let map = HashMap::from([("X".to_string(), 1)]);
+        let (table, state) = nc_to_table(
+            "JERKLIM[X]=150 ACC[X]=80 VELOLIM[X]=50\nX1\n",
+            None,
+            None,
+            None,
+            10000,
+            false,
+            Some(map),
+            false,
+            None,
+        )
+        .expect("program should interpret");
+        for (column, value) in [("JERKLIM[X]", 150.0), ("ACC[X]", 80.0), ("VELOLIM[X]", 50.0)] {
+            assert_eq!(floats(&table, column), &[Some(value), Some(value)]);
+        }
+        assert!(!state.symbol_table.keys().any(|k| k.ends_with("[1]")));
+    }
+
+    #[test]
+    fn dynamics_overrides_check_their_range() {
+        for ok in [
+            "ACC[X]=1",
+            "ACC[X]=200",
+            "JERKLIM[X]=1",
+            "JERKLIM[X]=200",
+            "VELOLIM[X]=1",
+            "VELOLIM[X]=100",
+        ] {
+            run_plain(ok).unwrap_or_else(|err| panic!("{ok}: {err}"));
+        }
+        for (bad, max) in [
+            ("ACC[X]=0", 200),
+            ("ACC[X]=201", 200),
+            ("JERKLIM[X]=0.5", 200),
+            ("JERKLIM[X]=R1+201", 200),
+            ("VELOLIM[X]=0", 100),
+            ("VELOLIM[X]=101", 100),
+            ("ACC[X]=-50", 200),
+            // A fraction is refused, not rounded: the manual does not settle the conversion.
+            ("ACC[X]=50.5", 200),
+            ("JERKLIM[X]=99.9", 200),
+            ("VELOLIM[X]=R1+10.25", 100),
+            ("ACC[X]=100/3", 200),
+        ] {
+            let err = run_plain(&format!("X1\n{bad}\n")).expect_err(bad);
+            let expected = format!("the percentage must be a whole number from 1 to {max}");
+            assert!(
+                matches!(&err, ParsingError::ValueOutOfRange { expected: rule, .. } if *rule == expected),
+                "{bad}: {err:?}"
+            );
+            assert_eq!(err.kind(), "value_out_of_range");
+            assert_eq!(err.location().unwrap().line, 2, "{bad}");
+        }
+        // A whole number written or computed as a REAL is accepted.
+        let (table, _) = run_plain("ACC[X]=50.0 JERKLIM[X]=0.5*100\nX1").unwrap();
+        assert_eq!(floats(&table, "ACC[X]"), &[Some(50.0), Some(50.0)]);
+        assert_eq!(floats(&table, "JERKLIM[X]"), &[Some(50.0), Some(50.0)]);
+        // Rounding noise of the computation is not a fraction; the whole number is stored.
+        let (table, state) = run_plain("R1=0.07\nACC[X]=1.1*100 VELOLIM[X]=0.29*100 JERKLIM[X]=R1*100\nX1").unwrap();
+        for (column, value) in [("ACC[X]", 110.0), ("VELOLIM[X]", 29.0), ("JERKLIM[X]", 7.0)] {
+            assert_eq!(floats(&table, column).last(), Some(&Some(value)), "{column}");
+        }
+        assert_eq!(state.axis_settings[AxisSetting::Jerklim], vec![("X".to_string(), 7.0)]);
+        // FGREF takes any radius of 0 or more.
+        run_plain("FGREF[A]=1000 FGREF[B]=0 FGREF[C]=0.001").unwrap();
+        let err = run_plain("X1\nFGREF[A]=-0.5").unwrap_err();
+        assert_eq!((err.kind(), err.location().unwrap().line), ("value_out_of_range", 2));
+    }
+
+    #[test]
+    fn dynamics_overrides_reject_other_forms() {
+        let kind_of = |src: &str| {
+            let err = run_plain(src).expect_err(src);
+            assert_eq!(err.location().map(|at| at.line), Some(1), "{src}: {err}");
+            err.kind()
+        };
+        for src in [
+            "ACC[Q7]=50",
+            "JERKLIM[F]=50",
+            "VELOLIM[N]=50",
+            "ACC[1]=50",
+            "ACC[X,Y]=50",
+            "FGREF[T]=5",
+        ] {
+            assert_eq!(kind_of(src), "unexpected_axis", "{src}");
+        }
+        // The message lists the channel axes only, not the addresses N, F, S, D and T.
+        let message = run_plain("ACC[Q7]=50").unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "Unexpected axis 'Q7'. Valid axes are: X, Y, Z, A, B, C, E, U, V, RA1, RA2, RA3, RA4, RA5, RA6"
+        );
+        for src in [
+            // Coupling variants (manual 4.14.2.2).
+            "ACCLIMA[X]=50",
+            "JERKLIMA[X]=50",
+            "velolima[X]=50",
+            "R1=ACCLIMA[X]",
+            // Spindles, for the commands with a spindle form and for those without.
+            "ACC[SPI(1)]=50",
+            "ACC[S1]=50",
+            "ACC[S]=50",
+            "VELOLIM[S]=50",
+            "VELOLIM[SPI(2)]=50",
+            "JERKLIM[S]=50",
+            "JERKLIM[S1]=50",
+            "JERKLIM[SPI(1)]=50",
+            "FGREF[S1]=5",
+            // A command without its axis index is no variable, written or read.
+            "R1=ACC",
+            "X=JERKLIM+1",
+            "IF VELOLIMA==1 GOTOF END",
+            "R1=FGREF",
+            "ACC=50",
+            "JERKLIM=IC(5)",
+            "VELOLIMA=50",
+            "FGREF=\"A\"",
+            // Reads.
+            "R1=JERKLIM[X]",
+            "R1=ACC[X]+1",
+            "X=VELOLIM[X]",
+            // Array forms.
+            "ACC[X]=SET(50,60)",
+            "JERKLIM[X]=REP(50)",
+        ] {
+            assert_eq!(kind_of(src), "unsupported_statement", "{src}");
+        }
+        // The spindle form with parentheses is no statement of the grammar.
+        assert_eq!(kind_of("ACC(S1)=50"), "parse_context");
+        let message = run_plain("JERKLIM[S1]=50").unwrap_err().to_string();
+        assert!(message.contains("JERKLIM has no spindle form"), "{message}");
+        let message = run_plain("ACC[S]=50").unwrap_err().to_string();
+        assert!(
+            message.contains("Spindles are not modelled. Only ACC[<axis>]"),
+            "{message}"
+        );
+    }
+
+    /// A configured channel axis wins over the spindle reading of its name.
+    #[test]
+    fn dynamics_overrides_take_a_configured_axis_named_like_a_spindle() {
+        let axes = ["X", "Q", "S1", "F", "N"].map(String::from).to_vec();
+        let run = |src: &str| nc_to_table(src, None, Some(axes.clone()), None, 10000, false, None, true, None);
+        let (table, state) = run("ACC[S1]=5 JERKLIM[S1]=6 VELOLIM[s1]=7 FGREF[S1]=8\nX1").unwrap();
+        for (column, value) in [
+            ("ACC[S1]", 5.0),
+            ("JERKLIM[S1]", 6.0),
+            ("VELOLIM[S1]", 7.0),
+            ("FGREF[S1]", 8.0),
+        ] {
+            assert_eq!(floats(&table, column), &[Some(value), Some(value)], "{column}");
+        }
+        assert_eq!(state.axis_settings[AxisSetting::Acc], vec![("S1".to_string(), 5.0)]);
+        // S2 and S are not configured, so they stay spindles; F and N are addresses.
+        for (src, kind) in [
+            ("ACC[S2]=5", "unsupported_statement"),
+            ("ACC[S]=5", "unsupported_statement"),
+            ("JERKLIM[SPI(1)]=5", "unsupported_statement"),
+            ("ACC[F]=5", "unexpected_axis"),
+            ("ACC[Y]=5", "unexpected_axis"),
+        ] {
+            assert_eq!(run(src).unwrap_err().kind(), kind, "{src}");
+        }
+        assert_eq!(
+            run("ACC[Y]=5").unwrap_err().to_string(),
+            "Unexpected axis 'Y'. Valid axes are: X, Q, S1"
+        );
+    }
+
+    /// A setting is no variable: DEF cannot declare its name and FOR cannot count with it.
+    #[test]
+    fn dynamics_overrides_are_no_variables() {
+        for src in [
+            "DEF REAL ACC[X]=50",
+            "DEF REAL FGREF[A]=50",
+            "DEF REAL ACC[5]",
+            "DEF INT JERKLIM",
+            "DEF REAL VELOLIM=5",
+            "DEF REAL ACCLIMA[2]=SET(1,2)",
+            "DEF REAL OK=1, JERKLIMA",
+        ] {
+            let err = nc_to_table(src, None, None, None, 10000, false, None, true, None).expect_err(src);
+            assert_eq!(err.kind(), "reserved_name_used_as_variable", "{src}: {err}");
+            assert_eq!(err.location().map(|at| at.line), Some(1), "{src}");
+            assert!(err.to_string().contains("names the per-axis setting"), "{err}");
+        }
+        // A block address keeps its own reason.
+        let err = run_plain("DEF REAL PW").unwrap_err();
+        assert!(err.to_string().contains("is a reserved block address"), "{err}");
+        for (src, what) in [
+            ("X0\nFOR ACC[X]=1 TO 3\nX1\nENDFOR", "ACC[X] is a per-axis setting"),
+            ("X0\nFOR FGREF[A]=1 TO 3\nX1\nENDFOR", "FGREF[A] is a per-axis setting"),
+            ("X0\nFOR Y=1 TO 3\nX1\nENDFOR", "Y is an axis"),
+            ("X0\nFOR CR=1 TO 3\nX1\nENDFOR", "CR is a block address"),
+        ] {
+            let err = run_plain(src).expect_err(src);
+            assert_eq!(err.kind(), "unsupported_statement", "{src}: {err}");
+            assert_eq!(err.location().map(|at| at.line), Some(2), "{src}");
+            assert!(err.to_string().contains(what), "{src}: {err}");
+        }
+        // An ordinary counter still counts, and a setting may follow it.
+        let (table, _) = run_plain("FOR R1=1 TO 3\nACC[X]=R1*10\nX=R1\nENDFOR").unwrap();
+        assert_eq!(floats(&table, "ACC[X]").last(), Some(&Some(30.0)));
+    }
+
+    /// A synchronized action is refused whole; none of its words runs.
+    #[test]
+    fn synchronized_actions_are_refused() {
+        for src in [
+            "DO ACC[X]=50",
+            "ID=1 DO JERKLIM[X]=50",
+            "IDS=2 DO FGREF[A]=5",
+            "ID=1 DO R1=5",
+            "do R1=5",
+            "N10 DO $R1=$AC_TIME",
+            "WHEN $AA_IM[X]>5 DO M3",
+            "ID=1 WHENEVER $AA_IW[X]>5 DO R1=1",
+            "ID=2 EVERY R1==1 DO POS[X]=10",
+            "FROM $AA_IW[X]>=5 DO M8",
+            "X1 DO R1=5",
+        ] {
+            let err = run_plain(&format!("R1=1\n{src}\nX2")).expect_err(src);
+            assert_eq!(err.kind(), "unsupported_statement", "{src}: {err}");
+            assert_eq!(err.location().map(|at| at.line), Some(2), "{src}");
+            let message = err.to_string();
+            assert!(
+                message.contains("synchronized action (NC programming manual 4.18)"),
+                "{message}"
+            );
+            assert!(message.contains("are not executed by this interpreter"), "{message}");
+        }
+        // The keywords stay usable as variable names, and a block the program never reaches is not refused.
+        let (_, state) = run_plain("FROM=3 EVERY=FROM+1\nM30\nDO R1=5").unwrap();
+        assert_eq!(state.symbol_table.get("EVERY"), Some(&4.0));
+        // A name that only starts like a keyword is an ordinary call.
+        run_plain("DOSOMETHING\nWHENCE(1)").unwrap();
     }
 
     /// $AA_IW[<axis>] / $AA_IM[<axis>] read the interpreted actual position

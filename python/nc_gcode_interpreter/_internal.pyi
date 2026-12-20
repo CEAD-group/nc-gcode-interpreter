@@ -29,6 +29,11 @@ class NcError(ValueError):
     #: ``assignments``, ``indexed_assignments`` and ``reads``.
     undeclared_names: list[dict[str, Any]] | None
 
+#: The per-axis setting commands (``FGREF``, ``ACC``, ...) in output column
+#: order, and the ``start`` / ``state`` key of each, from the Rust table.
+AXIS_SETTING_COMMANDS: list[str]
+AXIS_SETTING_STATE_KEYS: list[str]
+
 def nc_to_rows(
     input: str,
     definitions: list[str] | None = None,
@@ -80,8 +85,8 @@ def nc_to_batches(
 
     The returned iterator exposes ``state`` (dict with ``axes``,
     ``symbol_table``, ``translation``, ``fine_translation``, ``rotation``, ``axis_scale``, ``string_table``,
-    ``g_groups``, ``feed``, ``tool``, ``transformation``, ``fgroup`` and
-    ``fgref``) once
+    ``g_groups``, ``feed``, ``tool``, ``transformation``, ``fgroup``,
+    ``fgref``, ``acc``, ``jerklim`` and ``velolim``) once
     exhausted, and
     - when ``include_variables`` is set - ``variable_events`` (an Arrow batch of
     ``row_idx`` / ``name_id`` / ``value``) and ``variable_names`` (list[str]),

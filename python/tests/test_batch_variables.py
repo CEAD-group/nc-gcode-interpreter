@@ -10,6 +10,7 @@ variables round-trip into the returned state dict.
 
 import polars as pl
 from nc_gcode_interpreter import nc_to_batches, nc_to_dataframe, nc_to_rows
+from nc_gcode_interpreter._internal import AXIS_SETTING_STATE_KEYS
 from nc_source import nc_lines
 
 
@@ -140,7 +141,7 @@ def test_string_table_round_trips_through_state_dict():
     # The existing numeric sub-tables are untouched by the new key.
     assert set(state) == {
         "axes", "symbol_table", "translation", "fine_translation", "rotation", "axis_scale", "string_table",
-        "g_groups", "feed", "tool", "transformation", "fgroup", "fgref",
+        "g_groups", "feed", "tool", "transformation", "fgroup", *AXIS_SETTING_STATE_KEYS,
     }
     # The string variable never leaks into the numeric symbol table.
     assert "MSG" not in state["symbol_table"]

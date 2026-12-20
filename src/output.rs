@@ -7,6 +7,7 @@
 //! wrapper turns it into a polars DataFrame, and the CLI writes CSV directly
 //! with the `csv` crate.
 
+use crate::axis_settings::AxisSetting;
 use crate::errors::ParsingError;
 use crate::frame::FrameKind;
 use crate::modal_groups::{MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
@@ -487,10 +488,28 @@ struct ModalTracker {
     tool: Option<String>,
     transformation: Option<String>,
     fgroup: Option<String>,
-    /// FGREF column and radius.
-    fgref: Vec<(&'static str, f64)>,
+    /// Per-axis setting column (`FGREF[A]`, `JERKLIM[X]`) and value.
+    axis_settings: Vec<(&'static str, f64)>,
+    /// Whether a setting still to be warned about is programmed while the G code it acts under is not active or not known.
+    inactive_setting: bool,
+    /// Columns already warned about for an active G code they do not act under, so each warns once per run.
+    inactive_warned: Vec<&'static str>,
+    /// G group columns already warned about for an unknown reset value, so each warns once per run.
+    unknown_group_warned: Vec<&'static str>,
     /// Off when F is not a configured axis: the feed is then not modelled.
     check_feed: bool,
+}
+
+/// A per-axis setting that does not act, or may not act, in the current block.
+struct InactiveSetting<'a> {
+    column: &'static str,
+    value: f64,
+    command: &'static str,
+    /// G group column the setting depends on, and the code it acts under.
+    group: &'static str,
+    required: &'static str,
+    /// The active code of that group; `None` while the group is unset.
+    active: Option<&'a str>,
 }
 
 /// A path motion block with no feed: why, for the error message.
@@ -540,7 +559,7 @@ fn is_non_motion_value(key: &str) -> bool {
         key,
         "N" | "F" | "FZ" | "FB" | "S" | "D" | FLATTENED_COLUMN | DWELL_COLUMN | SUBPROGRAM_LINE_COLUMN
     ) || BLOCK_ADDRESSES.contains(&key)
-        || key.starts_with(FGREF_PREFIX)
+        || AxisSetting::of_column(key).is_some()
 }
 
 impl ModalTracker {
@@ -565,6 +584,9 @@ impl ModalTracker {
         } else if key_eq(group, "gg15_feed_type") {
             self.feed_class = feed_class(code).or(self.feed_class);
         }
+        if !self.axis_settings.is_empty() {
+            self.note_inactive_settings();
+        }
         true
     }
 
@@ -575,11 +597,77 @@ impl ModalTracker {
             .map(|(_, code)| code.as_str())
     }
 
-    fn set_fgref(&mut self, column: &'static str, radius: f64) {
-        match self.fgref.iter_mut().find(|(name, _)| key_eq(name, column)) {
-            Some((_, current)) => *current = radius,
-            None => self.fgref.push((column, radius)),
+    fn set_axis_setting(&mut self, column: &'static str, value: f64) {
+        match self.axis_settings.iter_mut().find(|(name, _)| key_eq(name, column)) {
+            Some((_, current)) => *current = value,
+            None => self.axis_settings.push((column, value)),
         }
+        self.note_inactive_settings();
+    }
+
+    /// The settings still to be warned about: a value other than the default
+    /// while the G code the setting acts under is not the active one. The
+    /// active code is `None` while the group is unset: its reset value is
+    /// machine data (MD20150), which the interpreter does not know.
+    fn inactive_settings(&self) -> impl Iterator<Item = InactiveSetting<'_>> + '_ {
+        self.axis_settings.iter().filter_map(|(column, value)| {
+            let spec = AxisSetting::of_column(column)?.0.spec();
+            let (group, required) = spec.acts_under?;
+            let active = self.group(group);
+            let warned = match active {
+                Some(_) => self.inactive_warned.contains(column),
+                None => self.unknown_group_warned.contains(&group),
+            };
+            (spec.default != Some(*value) && active != Some(required) && !warned).then_some(InactiveSetting {
+                column,
+                value: *value,
+                command: spec.command,
+                group,
+                required,
+                active,
+            })
+        })
+    }
+
+    /// Runs only when a setting or a G group changes, so `track` tests one flag per row.
+    fn note_inactive_settings(&mut self) {
+        let inactive = self.inactive_settings().next().is_some();
+        self.inactive_setting = inactive;
+    }
+
+    /// Warn about each setting a motion block runs without: once per column
+    /// under a known G code, once per G group while its reset value decides.
+    fn warn_inactive_settings(&mut self, line_no: usize) {
+        let mut columns: Vec<&'static str> = Vec::new();
+        let mut groups: Vec<&'static str> = Vec::new();
+        for setting in self.inactive_settings() {
+            let InactiveSetting {
+                column,
+                value,
+                command,
+                group,
+                required,
+                active,
+            } = setting;
+            match active {
+                Some(active) => {
+                    crate::state::emit_warning(format_args!(
+                        "Warning [line {line_no}]: {column}={value} has no effect while {active} is active, because {command} acts only under {required}; the value stays in its column"
+                    ));
+                    columns.push(column);
+                }
+                None if !groups.contains(&group) => {
+                    crate::state::emit_warning(format_args!(
+                        "Warning [line {line_no}]: {column}={value} acts only under {required}, and the program has not programmed a G code of {group} yet, so its effect depends on the reset value of that G group; state the reset value in start[\"g_groups\"][\"{group}\"]"
+                    ));
+                    groups.push(group);
+                }
+                None => {}
+            }
+        }
+        self.inactive_warned.extend(columns);
+        self.unknown_group_warned.extend(groups);
+        self.inactive_setting = false;
     }
 
     fn set_text(slot: &mut Option<String>, text: &str) {
@@ -590,7 +678,7 @@ impl ModalTracker {
 
     /// Track one flushed row and check its feed: a block that traverses a
     /// path needs a feed programmed for the active feed type (alarm 10860).
-    fn track(&mut self, cells: &CellMap) -> Result<(), TrackError> {
+    fn track(&mut self, cells: &CellMap, line_no: usize) -> Result<(), TrackError> {
         if cells.is_empty() {
             return Ok(());
         }
@@ -628,7 +716,7 @@ impl ModalTracker {
                 Value::Float(value) if key_eq(key, "F") => feed = Some(*value),
                 Value::Float(_) if key_eq(key, "FZ") => tooth_feed = true,
                 Value::Float(_) if key_eq(key, "FB") => block_feed = true,
-                Value::Float(radius) if key.starts_with(FGREF_PREFIX) => self.set_fgref(key, *radius),
+                Value::Float(value) if AxisSetting::of_column(key).is_some() => self.set_axis_setting(key, *value),
                 _ => {}
             }
         }
@@ -658,6 +746,9 @@ impl ModalTracker {
         };
         if dwell && moves(cells) {
             return Err(TrackError::DwellNotAlone);
+        }
+        if self.inactive_setting && moves(cells) {
+            self.warn_inactive_settings(line_no);
         }
         // FZ is a feed per tooth, so it only stands in for F under a revolutional feed.
         let tooth = self.tooth_feed && self.feed_class.is_none_or(|class| class == FeedClass::PerRevolution);
@@ -1023,7 +1114,7 @@ impl OutputRows {
         }
         rekey_g4_dwell(&mut row);
         // Track before seeding: seeded values are start state, not words of this block.
-        if let Err(error) = self.modal.track(&row.cells) {
+        if let Err(error) = self.modal.track(&row.cells, row.line_no) {
             return Err(self.track_error(&row, error));
         }
         if !self.seed.is_empty() && !row.cells.is_empty() {
@@ -1094,7 +1185,9 @@ impl OutputRows {
                 Value::Str(text) if *key == "T" => self.modal.tool = Some(text.clone()),
                 Value::Str(text) if *key == TRANSFORMATION_COLUMN => self.modal.transformation = Some(text.clone()),
                 Value::Str(text) if *key == FGROUP_COLUMN => self.modal.fgroup = Some(text.clone()),
-                Value::Float(radius) if key.starts_with(FGREF_PREFIX) => self.modal.set_fgref(key, *radius),
+                Value::Float(value) if AxisSetting::of_column(key).is_some() => {
+                    self.modal.set_axis_setting(key, *value)
+                }
                 Value::Str(code) => {
                     self.modal.set_group(key, code);
                 }
@@ -1171,19 +1264,19 @@ impl OutputRows {
         state.tool = self.modal.tool.clone();
         state.transformation = self.modal.transformation.clone();
         state.fgroup = self.modal.fgroup.clone();
-        let mut fgref: Vec<(String, f64)> = self
-            .modal
-            .fgref
-            .iter()
-            .map(|(column, radius)| {
-                let axis = column
-                    .strip_prefix(FGREF_PREFIX)
-                    .and_then(|rest| rest.strip_suffix(']'));
-                (axis.unwrap_or(column).to_string(), *radius)
-            })
-            .collect();
-        fgref.sort_by(|a, b| a.0.cmp(&b.0));
-        state.fgref = fgref;
+        for setting in AxisSetting::ALL {
+            let mut values: Vec<(String, f64)> = self
+                .modal
+                .axis_settings
+                .iter()
+                .filter_map(|(column, value)| match AxisSetting::of_column(column) {
+                    Some((of, axis)) if of == setting => Some((axis.to_string(), *value)),
+                    _ => None,
+                })
+                .collect();
+            values.sort_by(|a, b| a.0.cmp(&b.0));
+            state.axis_settings[setting] = values;
+        }
         let (rows, frame_events) = self.finish_with_events()?;
         if state.ext.include_frame_events {
             state.frame_events = frame_events;
@@ -1500,19 +1593,12 @@ fn is_dict_column(name: &str) -> bool {
 /// the axes in it.
 pub const FGROUP_COLUMN: &str = "FGROUP";
 
-/// Prefix of the per-axis reference-radius columns `FGREF[<axis>]` (manual
-/// 3.7.1). A column exists only for an axis the program sets; null before the
-/// first assignment means the control default (360 mm / 2 pi for a rotary
-/// axis, 1 mm for a linear one).
-pub const FGREF_PREFIX: &str = "FGREF[";
-
-/// Output column name of the reference radius of `axis` (uppercase).
-pub fn fgref_column(axis: &str) -> String {
-    format!("{FGREF_PREFIX}{axis}]")
-}
-
-fn is_feed_group_column(name: &str) -> bool {
-    name == FGROUP_COLUMN || name.starts_with(FGREF_PREFIX)
+/// The feed group and the per-axis setting columns (`FGREF[<axis>]`,
+/// `ACC[<axis>]`, ...), which are placed together after the axis columns. A
+/// setting column exists only for an axis the program sets; null before the
+/// first assignment means the control default.
+fn is_axis_qualifier_column(name: &str) -> bool {
+    name == FGROUP_COLUMN || AxisSetting::of_column(name).is_some()
 }
 
 /// Whether a column is forward-filled in the sanitized table: value columns
@@ -1630,7 +1716,7 @@ fn canonical_order(present: &FxSet<&'static str>) -> Vec<&'static str> {
                 && !BLOCK_ADDRESSES.contains(name)
                 && *name != FLATTENED_COLUMN
                 && *name != DWELL_COLUMN
-                && !is_feed_group_column(name)
+                && !is_axis_qualifier_column(name)
                 && !matches!(
                     *name,
                     "T" | "M"
@@ -1645,15 +1731,17 @@ fn canonical_order(present: &FxSet<&'static str>) -> Vec<&'static str> {
         .collect();
     extra.sort_unstable();
     ordered.extend(extra);
-    // The feed group and its reference radii qualify the axis columns.
+    // The feed group, its reference radii and the dynamics percentages qualify the axis columns.
     push_if_present(intern_column(FGROUP_COLUMN), &mut ordered);
-    let mut radii: Vec<&'static str> = present
-        .iter()
-        .copied()
-        .filter(|name| name.starts_with(FGREF_PREFIX))
-        .collect();
-    radii.sort_unstable();
-    ordered.extend(radii);
+    for setting in AxisSetting::ALL {
+        let mut columns: Vec<&'static str> = present
+            .iter()
+            .copied()
+            .filter(|name| AxisSetting::of_column(name).is_some_and(|(of, _)| of == setting))
+            .collect();
+        columns.sort_unstable();
+        ordered.extend(columns);
+    }
     // Block addresses (spline PW/SD/PL) come after the axes.
     for &name in BLOCK_ADDRESSES {
         push_if_present(name, &mut ordered);
