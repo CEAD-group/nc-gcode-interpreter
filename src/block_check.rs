@@ -150,6 +150,10 @@ pub(crate) fn actual_position_name(pair: &Pair<Rule>) -> Option<String> {
 /// incremental value, and an actual position that the provider does not
 /// serve cannot be written.
 fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
+    // A frame value and an incremental value have a bracket, an actual position a dollar; most assignments have neither.
+    if !assignment.as_str().bytes().any(|byte| byte == b'(' || byte == b'$') {
+        return Ok(());
+    }
     let mut parts = assignment.clone().into_inner();
     let (Some(target), Some(value)) = (parts.next(), parts.next()) else {
         return Ok(());
