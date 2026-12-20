@@ -196,7 +196,6 @@ fn install_flattener(
 /// next send here returns `StreamClosed`, and the thread unwinds promptly
 /// instead of running the rest of the program.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // used by the python-feature bindings, not the bin
 pub fn nc_to_row_stream(
     input: impl Into<SourceText>,
     inputs: Option<&StartInputs>,
@@ -225,7 +224,6 @@ pub fn nc_to_row_stream(
 /// As [`nc_to_row_stream`]; with `comment_rows` false a line that holds only
 /// a comment gives no row, as a blank line does.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // used by the python-feature bindings, not the bin
 pub fn nc_to_row_stream_with_comment_rows(
     input: impl Into<SourceText>,
     inputs: Option<&StartInputs>,
@@ -267,7 +265,6 @@ pub fn nc_to_row_stream_with_comment_rows(
 /// drop-to-cancel contract as `nc_to_row_stream`, backing the Python-facing
 /// `nc_to_batches` iterator.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // used by the python-feature bindings, not the bin
 #[allow(clippy::too_many_arguments)]
 pub fn nc_to_batch_stream(
     input: impl Into<SourceText>,

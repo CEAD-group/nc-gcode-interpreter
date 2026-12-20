@@ -52,9 +52,9 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Check Rust formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Run Rust unit and integration tests
-        run: cargo test --features bench-experiments
+        run: cargo test --workspace --features bench-experiments
 
   linux-x64:
     needs: [lint]

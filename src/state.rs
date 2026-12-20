@@ -1200,7 +1200,6 @@ impl State {
     /// they have different value types; the Python binding renders them as one
     /// dict `{axes, symbol_table, translation, rotation, string_table,
     /// g_groups, feed}`, the shape `start` accepts.
-    #[allow(dead_code)]
     pub fn final_state(&self) -> FinalState {
         let mut translation = self.translation.clone();
         let rotation = if self.settable != [0.0; 6] {
@@ -1252,7 +1251,6 @@ impl State {
 /// binding turns this into `{axes, symbol_table, translation, rotation,
 /// string_table, g_groups, feed, tool, transformation, fgroup, fgref}`.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // fields read only by the python-feature bindings, not the bin
 pub struct FinalState {
     pub axes: FxMap<String, f64>,
     pub symbol_table: HashMap<String, f64>,

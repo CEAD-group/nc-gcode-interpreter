@@ -4,7 +4,7 @@
 Use Cargo to build and run the CLi tool:
 
 ```
-cargo run -- --help
+cargo run -p nc-gcode-interpreter-cli -- --help
 ```
 
 
@@ -26,7 +26,7 @@ uv synv --all-extras
 ## Release
 
 ```bash
-cargo build --release
+cargo build --release --workspace
 maturin develop --release --uv
 ```
 
@@ -78,7 +78,7 @@ evaluated for its extra build time across the wheel matrix.
 There are a bunch of csv files in the examples directory. To test the tool on all of them (use git to check changes)
 
 ```bash
-rm **/*.csv && cargo build --release && find examples -name "*.mpf" -type f -print0 | xargs -0 -I {} sh -c './target/release/nc-gcode-interpreter --axis-index-map E:4 --definitions examples/defaults.def --start examples/defaults_start.json "$1" || echo "Failed to process $1" >&2' sh {}
+rm **/*.csv && cargo build --release --workspace && find examples -name "*.mpf" -type f -print0 | xargs -0 -I {} sh -c './target/release/nc-gcode-interpreter --axis-index-map E:4 --definitions examples/defaults.def --start examples/defaults_start.json "$1" || echo "Failed to process $1" >&2' sh {}
 ```
 
 ## python test
@@ -96,7 +96,7 @@ builds do not include any of it. The strategies are a laboratory for #71, #72,
 #73 and #74, not a session or incremental API.
 
 ```bash
-cargo test --features bench-experiments
+cargo test --workspace --features bench-experiments
 python3 scripts/benchmark.py --lines 10000 100000 400000 --samples 5 --output tmp/baseline.json
 python3 scripts/compare_benchmarks.py tmp/baseline.json tmp/candidate.json
 ```

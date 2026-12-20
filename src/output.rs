@@ -133,7 +133,6 @@ impl CellMap {
     /// Iterate the column keys, mirroring `HashMap::keys` (yields `&&'static str`
     /// so `.copied()` recovers the `&'static str`).
     #[inline]
-    #[allow(dead_code)] // used via the rlib API
     pub fn keys(&self) -> impl Iterator<Item = &&'static str> {
         self.entries.iter().map(|(k, _)| k)
     }
@@ -212,7 +211,6 @@ impl FrameEvents {
 
     /// Render the events as an output [`Table`]: `row_idx`, `line_no` (null
     /// for the start frame), `kind` and the twelve `frame_*` columns.
-    #[allow(dead_code)] // used by the python-feature bindings, not the bin
     pub fn to_table(&self) -> Table {
         let mut columns = vec![
             (
@@ -264,7 +262,6 @@ impl VariableEvents {
     /// Render the events as an output [`Table`]: `row_idx`/`name_id` as Int64
     /// columns, `value` as Float64. The names list is exposed separately (as a
     /// Python list) so `name_id` indexes into it.
-    #[allow(dead_code)] // used by the python-feature bindings, not the bin
     pub fn to_table(&self) -> Table {
         Table {
             columns: vec![
@@ -290,17 +287,14 @@ impl VariableEvents {
 /// still running.
 enum RowSink {
     Collect(Vec<Row>),
-    #[allow(dead_code)] // constructed by the python-feature bindings, not the bin
     Stream(std::sync::mpsc::SyncSender<Row>),
     /// Worker-side batch producer: finished rows are accumulated into a
     /// `BatchBuilder` and, every `batch_size` output rows, a completed columnar
     /// [`Table`] is sent across a bounded channel. This moves columnar
     /// materialization off the consumer thread and collapses the per-row channel
     /// traffic into a handful of whole-batch messages.
-    #[allow(dead_code)] // constructed by the python-feature bindings, not the bin
     Batch(BatchStreamSink),
     /// A batch sink the external-variable provider can flush between rows (#48).
-    #[allow(dead_code)]
     SharedBatch(std::sync::Arc<std::sync::Mutex<BatchStreamSink>>),
 }
 
@@ -703,7 +697,6 @@ impl OutputRows {
         }
     }
 
-    #[allow(dead_code)] // used by the python-feature bindings, not the bin
     pub fn stream(sender: std::sync::mpsc::SyncSender<Row>) -> Self {
         OutputRows {
             current: Row::default(),
@@ -727,7 +720,6 @@ impl OutputRows {
     /// `batch_size` output rows. Variable deltas are not recorded (the batch
     /// table drops variable-only rows), so this behaves like the collect path
     /// for parallelization purposes.
-    #[allow(dead_code)] // used by the python-feature bindings, not the bin
     #[allow(clippy::too_many_arguments)]
     pub fn batch_stream(
         sender: std::sync::mpsc::SyncSender<Table>,
@@ -900,7 +892,6 @@ impl OutputRows {
 
     /// Number of committed rows in a `Collect` sink (0 for streaming sinks).
     /// Lets the experimental resumable VM (#47) pause at a row boundary.
-    #[allow(dead_code)]
     pub(crate) fn collected_len(&self) -> usize {
         match &self.sink {
             RowSink::Collect(rows) => rows.len(),
@@ -914,7 +905,7 @@ impl OutputRows {
     /// snapshottable this simply). For the experimental resumable VM (#47);
     /// the whole-file forward-fill happens later in `Table::from_rows`, so a
     /// Collect snapshot needs no columnar carry.
-    #[allow(dead_code)]
+    #[cfg(test)] // only the resumable-VM tests (#47) snapshot a sink
     pub(crate) fn snapshot_collect(&self) -> Option<OutputRows> {
         if self.flattener.is_some() {
             return None;
@@ -1193,7 +1184,6 @@ impl OutputRows {
 
     /// Flush the trailing row and return the collected rows (empty when
     /// streaming).
-    #[allow(dead_code)] // tests and the experiments finish without a state
     pub fn finish(self) -> Result<Vec<Row>, ParsingError> {
         self.finish_with_events().map(|(rows, _)| rows)
     }
@@ -1264,7 +1254,6 @@ impl DictColumn {
         self.codes.len()
     }
 
-    #[allow(dead_code)] // used via the rlib API
     pub fn is_empty(&self) -> bool {
         self.codes.is_empty()
     }
@@ -1296,7 +1285,6 @@ impl DictColumn {
 /// A G-group column as per-row indices into `categories` (its commands in
 /// manual order), `None` for a null cell. A value outside `categories` is an
 /// error naming the group and the value, never a null.
-#[allow(dead_code)] // used by the python-feature bindings, not the bin
 pub fn g_group_codes(name: &str, categories: &[&str], column: &Column) -> Result<Vec<Option<u8>>, String> {
     let position = |value: &str| -> Result<u8, String> {
         categories
@@ -1340,13 +1328,11 @@ impl Column {
         }
     }
 
-    #[allow(dead_code)] // used via the rlib API
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Name of the dtype as understood by the Python wrapper.
-    #[allow(dead_code)] // used by the python-feature bindings, not the bin
     pub fn dtype_name(&self) -> &'static str {
         match self {
             Column::Float(_) => "f64",

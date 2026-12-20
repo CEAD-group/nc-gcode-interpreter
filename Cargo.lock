@@ -511,7 +511,6 @@ dependencies = [
  "arrow-array",
  "arrow-data",
  "arrow-schema",
- "clap",
  "csv",
  "pest",
  "pest_derive",
@@ -519,8 +518,16 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "self_cell",
- "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "nc-gcode-interpreter-cli"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "nc-gcode-interpreter",
+ "serde_json",
 ]
 
 [[package]]

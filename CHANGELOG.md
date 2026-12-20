@@ -4,6 +4,20 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Changed
+
+- The CLI is a workspace package of its own, `nc-gcode-interpreter-cli` in
+  `cli/`, that uses the library crate. The library no longer depends on
+  `clap` and `serde_json`. The binary is still called `nc-gcode-interpreter`
+  and behaves as before, but a plain `cargo build` in the repository root now
+  builds the library only: build the CLI with
+  `cargo build --release -p nc-gcode-interpreter-cli` (or `--workspace`) and
+  run the Rust tests with `cargo test --workspace`.
+- The Rust library names the types its entry points return at the crate root:
+  `ParsingError`, `ErrorLocation`, `State` and `FinalState`, plus `VERSION`.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added

@@ -1,35 +1,18 @@
 // main.rs
-#[macro_use]
-extern crate pest_derive;
-
 use clap::{Arg, ArgAction, Command};
 use std::collections::HashMap;
 use std::io::{self};
 
-mod errors;
-mod flatten;
-mod frame;
-mod interpret_rules;
-mod interpreter;
-mod line_driver;
-mod modal_groups;
-mod output;
-mod start;
-mod state;
-mod structure_scan;
-mod subprogram;
-mod types;
-mod undeclared;
-
-use interpreter::nc_to_table;
+use nc_gcode_interpreter::interpreter::nc_to_table;
+use nc_gcode_interpreter::output;
+use nc_gcode_interpreter::start::{StartInputs, StartState, VariableValue};
 use serde_json::Value as Json;
-use start::{StartInputs, StartState, VariableValue};
 use std::path::PathBuf;
 
 fn main() -> io::Result<()> {
     // Define and interpret the command-line arguments using `clap`
     let matches = Command::new("nc-gcode-interpreter")
-        .version(env!("NC_GCODE_INTERPRETER_VERSION"))
+        .version(nc_gcode_interpreter::VERSION)
         .about("A G-code interpreter")
         .arg(
             Arg::new("input")

@@ -57,7 +57,7 @@ M31 ; end of program
 
 ### CLI Usage
 ```bash
-$ cargo run -- --help
+$ cargo run -p nc-gcode-interpreter-cli -- --help
 A G-code interpreter
 
 Usage: nc-gcode-interpreter [OPTIONS] <input>
@@ -76,7 +76,7 @@ Options:
   -h, --help                           Print help
   -V, --version                        Print version
 
-$ cargo run -- Example.MPF
+$ cargo run -p nc-gcode-interpreter-cli -- Example.MPF
 ```
 
 ```csv
