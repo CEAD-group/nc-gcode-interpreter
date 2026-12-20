@@ -29,6 +29,11 @@ class NcError(ValueError):
     #: ``assignments``, ``indexed_assignments`` and ``reads``.
     undeclared_names: list[dict[str, Any]] | None
 
+#: The per-axis setting commands (``FGREF``, ``ACC``, ...) in output column
+#: order, and the ``start`` / ``state`` key of each, from the Rust table.
+AXIS_SETTING_COMMANDS: list[str]
+AXIS_SETTING_STATE_KEYS: list[str]
+
 def nc_to_rows(
     input: str,
     definitions: list[str] | None = None,

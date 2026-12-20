@@ -1,4 +1,4 @@
-use crate::axis_settings::{AxisSetting, AxisValues};
+use crate::axis_settings::AxisSettingStore;
 use crate::errors::ParsingError;
 use crate::frame::{self, FrameKind, Matrix3, Plane};
 use crate::interpreter::SourceText;
@@ -21,10 +21,35 @@ use std::sync::Arc;
 /// this change, so the default hasher costs nothing there.
 pub(crate) type FxMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
 
+#[cfg(test)]
+thread_local! {
+    /// The warnings of the current thread while a test collects them.
+    static CAPTURED_WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Emit an interpreter warning to stderr. Callers pass `format_args!(...)` so
 /// the message is only formatted at the point of emission.
 pub fn emit_warning(args: std::fmt::Arguments) {
+    #[cfg(test)]
+    {
+        let captured = CAPTURED_WARNINGS.with(|warnings| {
+            let mut warnings = warnings.borrow_mut();
+            warnings.as_mut().map(|list| list.push(args.to_string())).is_some()
+        });
+        if captured {
+            return;
+        }
+    }
     eprintln!("{}", args);
+}
+
+/// Run `run` and return its result with the warnings it emitted on this thread.
+#[cfg(test)]
+pub fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    CAPTURED_WARNINGS.with(|warnings| *warnings.borrow_mut() = Some(Vec::new()));
+    let result = run();
+    let warnings = CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().take());
+    (result, warnings.unwrap_or_default())
 }
 
 /// Block addresses: per-block values that are emitted to the output like axes,
@@ -69,7 +94,7 @@ pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 pub enum ColKind {
     Axis,
     Block,
-    /// Modal value such as FZ or a per-axis setting (`FGREF[<axis>]`): forward-filled, never a variable.
+    /// Modal value such as FZ: forward-filled.
     Modal,
 }
 
@@ -201,11 +226,8 @@ pub struct State {
     pub transformation: Option<String>,
     /// The FGROUP value at the end of the run.
     pub fgroup: Option<String>,
-    /// The per-axis settings (axis, value) at the end of the run, one field per `AxisSetting`.
-    pub fgref: AxisValues,
-    pub acc: AxisValues,
-    pub jerklim: AxisValues,
-    pub velolim: AxisValues,
+    /// The per-axis settings (axis, value) at the end of the run.
+    pub axis_settings: AxisSettingStore,
 }
 
 pub(crate) struct SuppressedFrame {
@@ -272,18 +294,6 @@ impl State {
                 .or_insert((kind, crate::output::intern_column(name)));
         }
 
-        for axis in &axis_identifiers {
-            let axis = axis.to_uppercase();
-            if NON_AXIS_ADDRESSES.contains(&axis.as_str()) {
-                continue;
-            }
-            for setting in AxisSetting::ALL {
-                let column = setting.column(&axis);
-                let interned = crate::output::intern_column(&column);
-                output_keys.insert(column, (ColKind::Modal, interned));
-            }
-        }
-
         let mut one_letter_keys = [None; 128];
         for (name, entry) in &output_keys {
             if let [byte] = name.as_bytes() {
@@ -334,10 +344,7 @@ impl State {
             tool: None,
             transformation: None,
             fgroup: None,
-            fgref: Vec::new(),
-            acc: Vec::new(),
-            jerklim: Vec::new(),
-            velolim: Vec::new(),
+            axis_settings: AxisSettingStore::default(),
         }
     }
 
@@ -530,6 +537,24 @@ impl State {
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
         self.axis_identifiers.contains(&key.to_uppercase())
+    }
+
+    /// Whether `axis` (upper case) names a channel axis. The configured axis
+    /// list also holds the addresses N, F, S, D and T, which FGROUP and the
+    /// per-axis settings reject.
+    pub fn is_channel_axis(&self, axis: &str) -> bool {
+        self.is_axis(axis) && !NON_AXIS_ADDRESSES.contains(&axis)
+    }
+
+    /// The channel axes, comma-separated, for error messages.
+    pub fn channel_axes(&self) -> String {
+        let axes: Vec<&str> = self
+            .axis_identifiers
+            .iter()
+            .map(String::as_str)
+            .filter(|axis| self.is_channel_axis(axis))
+            .collect();
+        axes.join(", ")
     }
 
     /// Checks if a given key is a block address (e.g. spline PW/SD/PL)
@@ -1251,10 +1276,7 @@ impl State {
             tool: self.tool.clone(),
             transformation: self.transformation.clone(),
             fgroup: self.fgroup.clone(),
-            fgref: self.fgref.clone(),
-            acc: self.acc.clone(),
-            jerklim: self.jerklim.clone(),
-            velolim: self.velolim.clone(),
+            axis_settings: self.axis_settings.clone(),
         }
     }
 }
@@ -1263,8 +1285,8 @@ impl State {
 /// numeric sub-tables keep their `f64` values; `string_table` carries the
 /// `DEF STRING` variables (a numeric sub-dict cannot hold them). The Python
 /// binding turns this into `{axes, symbol_table, translation, rotation,
-/// string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc,
-/// jerklim, velolim}`.
+/// string_table, g_groups, feed, tool, transformation, fgroup}` plus one
+/// key per `AxisSetting`.
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // fields read only by the python-feature bindings, not the bin
 pub struct FinalState {
@@ -1291,10 +1313,6 @@ pub struct FinalState {
     pub tool: Option<String>,
     pub transformation: Option<String>,
     pub fgroup: Option<String>,
-    /// The per-axis settings, sorted by axis: FGREF reference radius, then the
-    /// ACC, JERKLIM and VELOLIM percentages.
-    pub fgref: AxisValues,
-    pub acc: AxisValues,
-    pub jerklim: AxisValues,
-    pub velolim: AxisValues,
+    /// The per-axis settings, each sorted by axis.
+    pub axis_settings: AxisSettingStore,
 }

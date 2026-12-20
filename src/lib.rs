@@ -68,7 +68,7 @@ mod python_bindings {
     }
     use std::sync::{mpsc, Mutex};
 
-    use crate::axis_settings::{AxisSetting, AxisSettingValues};
+    use crate::axis_settings::AxisSetting;
     use crate::errors::ErrorLocation;
     use crate::interpreter::{nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows, SourceText};
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
@@ -181,7 +181,7 @@ mod python_bindings {
         dict.set_item("fgroup", state.fgroup.clone())?;
         for setting in AxisSetting::ALL {
             let values = PyDict::new(py);
-            for (axis, value) in state.axis_setting(setting) {
+            for (axis, value) in &state.axis_settings[setting] {
                 values.set_item(axis, value)?;
             }
             dict.set_item(setting.spec().state_key, values)?;
@@ -250,7 +250,7 @@ mod python_bindings {
         for (key, value) in start.iter() {
             let key: String = key.extract()?;
             if let Some(setting) = AxisSetting::from_state_key(&key) {
-                *state.axis_setting_mut(setting) = number_items(&value, &key)?;
+                state.axis_settings[setting] = number_items(&value, &key)?;
                 continue;
             }
             match key.as_str() {
@@ -1330,6 +1330,12 @@ mod python_bindings {
         m.add_class::<NcRowIterator>()?;
         m.add_class::<NcBatchIterator>()?;
         m.add("NcError", m.py().get_type::<NcError>())?;
+        // The Python layer orders and lists the per-axis settings from the table, not by hand.
+        m.add("AXIS_SETTING_COMMANDS", crate::axis_settings::commands())?;
+        m.add(
+            "AXIS_SETTING_STATE_KEYS",
+            AxisSetting::ALL.map(|setting| setting.spec().state_key).to_vec(),
+        )?;
         Ok(())
     }
 }

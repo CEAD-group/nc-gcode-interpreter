@@ -7,7 +7,7 @@
 //! wrapper turns it into a polars DataFrame, and the CLI writes CSV directly
 //! with the `csv` crate.
 
-use crate::axis_settings::{AxisSetting, AxisSettingValues};
+use crate::axis_settings::AxisSetting;
 use crate::errors::ParsingError;
 use crate::frame::FrameKind;
 use crate::modal_groups::{MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
@@ -490,12 +490,26 @@ struct ModalTracker {
     fgroup: Option<String>,
     /// Per-axis setting column (`FGREF[A]`, `JERKLIM[X]`) and value.
     axis_settings: Vec<(&'static str, f64)>,
-    /// Whether a setting is programmed while the G code it acts under is not active.
+    /// Whether a setting still to be warned about is programmed while the G code it acts under is not active or not known.
     inactive_setting: bool,
-    /// Columns already warned about for that, so each warns once per run.
+    /// Columns already warned about for an active G code they do not act under, so each warns once per run.
     inactive_warned: Vec<&'static str>,
+    /// G group columns already warned about for an unknown reset value, so each warns once per run.
+    unknown_group_warned: Vec<&'static str>,
     /// Off when F is not a configured axis: the feed is then not modelled.
     check_feed: bool,
+}
+
+/// A per-axis setting that does not act, or may not act, in the current block.
+struct InactiveSetting<'a> {
+    column: &'static str,
+    value: f64,
+    command: &'static str,
+    /// G group column the setting depends on, and the code it acts under.
+    group: &'static str,
+    required: &'static str,
+    /// The active code of that group; `None` while the group is unset.
+    active: Option<&'a str>,
 }
 
 /// A path motion block with no feed: why, for the error message.
@@ -591,16 +605,27 @@ impl ModalTracker {
         self.note_inactive_settings();
     }
 
-    /// The settings that do not act now: a value other than the default while
-    /// a known G code other than the one the setting acts under is active.
-    /// An unset group is the machine-data reset value, which is not known.
-    fn inactive_settings(&self) -> impl Iterator<Item = (&'static str, f64, &str, &'static str)> + '_ {
+    /// The settings still to be warned about: a value other than the default
+    /// while the G code the setting acts under is not the active one. The
+    /// active code is `None` while the group is unset: its reset value is
+    /// machine data (MD20150), which the interpreter does not know.
+    fn inactive_settings(&self) -> impl Iterator<Item = InactiveSetting<'_>> + '_ {
         self.axis_settings.iter().filter_map(|(column, value)| {
             let spec = AxisSetting::of_column(column)?.0.spec();
             let (group, required) = spec.acts_under?;
-            let active = self.group(group)?;
-            (spec.default != Some(*value) && active != required && !self.inactive_warned.contains(column))
-                .then_some((*column, *value, active, required))
+            let active = self.group(group);
+            let warned = match active {
+                Some(_) => self.inactive_warned.contains(column),
+                None => self.unknown_group_warned.contains(&group),
+            };
+            (spec.default != Some(*value) && active != Some(required) && !warned).then_some(InactiveSetting {
+                column,
+                value: *value,
+                command: spec.command,
+                group,
+                required,
+                active,
+            })
         })
     }
 
@@ -610,19 +635,38 @@ impl ModalTracker {
         self.inactive_setting = inactive;
     }
 
-    /// Warn once per column about each setting a motion block runs without.
+    /// Warn about each setting a motion block runs without: once per column
+    /// under a known G code, once per G group while its reset value decides.
     fn warn_inactive_settings(&mut self, line_no: usize) {
-        let inactive: Vec<&'static str> = self
-            .inactive_settings()
-            .map(|(column, value, active, required)| {
-                let command = column.split('[').next().unwrap_or(column);
-                crate::state::emit_warning(format_args!(
-                    "Warning [line {line_no}]: {column}={value} has no effect while {active} is active, because {command} acts only under {required}; the value stays in its column"
-                ));
-                column
-            })
-            .collect();
-        self.inactive_warned.extend(inactive);
+        let mut columns: Vec<&'static str> = Vec::new();
+        let mut groups: Vec<&'static str> = Vec::new();
+        for setting in self.inactive_settings() {
+            let InactiveSetting {
+                column,
+                value,
+                command,
+                group,
+                required,
+                active,
+            } = setting;
+            match active {
+                Some(active) => {
+                    crate::state::emit_warning(format_args!(
+                        "Warning [line {line_no}]: {column}={value} has no effect while {active} is active, because {command} acts only under {required}; the value stays in its column"
+                    ));
+                    columns.push(column);
+                }
+                None if !groups.contains(&group) => {
+                    crate::state::emit_warning(format_args!(
+                        "Warning [line {line_no}]: {column}={value} acts only under {required}, and the program has not programmed a G code of {group} yet, so its effect depends on the reset value of that G group; state the reset value in start[\"g_groups\"][\"{group}\"]"
+                    ));
+                    groups.push(group);
+                }
+                None => {}
+            }
+        }
+        self.inactive_warned.extend(columns);
+        self.unknown_group_warned.extend(groups);
         self.inactive_setting = false;
     }
 
@@ -1231,7 +1275,7 @@ impl OutputRows {
                 })
                 .collect();
             values.sort_by(|a, b| a.0.cmp(&b.0));
-            *state.axis_setting_mut(setting) = values;
+            state.axis_settings[setting] = values;
         }
         let (rows, frame_events) = self.finish_with_events()?;
         if state.ext.include_frame_events {

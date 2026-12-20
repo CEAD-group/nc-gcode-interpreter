@@ -16,24 +16,78 @@ released to PyPI.
   the program or the start state sets it, and null means 100 %, the value
   from machine data. The index is an axis name, so no `axis_index_map` entry
   is needed; these statements used to need one, were then stored as an array
-  variable and never reached the output. The value may be an expression and
-  is checked after evaluation: 1 to 200 for `ACC` and `JERKLIM`, 1 to 100
-  for `VELOLIM`. A value outside the range is an error of the new kind
-  `value_out_of_range`, and an unknown axis or one of `N`, `F`, `S`, `D`, `T`
-  is an `unexpected_axis` error.
+  variable and never reached the output.
+  - The value may be an expression and is checked after evaluation: a whole
+    number from 1 to 200 for `ACC` and `JERKLIM`, from 1 to 100 for
+    `VELOLIM`. Any other value is an error of the new kind
+    `value_out_of_range`. A fraction (`ACC[X]=50.5`) is refused and not
+    rounded: the manual gives the type as INT in 3.7.7 and as unsigned REAL
+    in 5.2.2, so what the control stores for a fraction is not established.
+    A whole number written or computed as a REAL (`50.0`, `0.5*100`) is
+    accepted.
+  - The index is resolved by one rule, shared with `FGREF`. A configured
+    channel axis is taken, also one named like a spindle (`S1` in
+    `axis_identifiers`). Otherwise a spindle (`S`, `S<n>`, `SPI(<n>)`) is an
+    `unsupported_statement` error, because spindles are not modelled; the
+    message says that `JERKLIM` and `FGREF` have no spindle form. Any other
+    index, including the addresses `N`, `F`, `D` and `T`, is an
+    `unexpected_axis` error whose text lists the channel axes only.
   - `JERKLIM` acts only while `SOFT` is active. A motion block that runs
     with a `JERKLIM` other than 100 while `BRISK` or `DRIVE` is active gives
     a warning, once per axis and run, and the value stays in its column.
-    There is no warning while `gg21_accel_profile` is still null, because
-    the reset value is machine data.
+    While `gg21_accel_profile` is still null the reset value of G group 21
+    decides (machine data MD20150, `BRISK` from the factory), so the first
+    such motion block gives one warning per run that names
+    `start["g_groups"]["gg21_accel_profile"]` as the place to state it.
   - `unsupported_statement` errors instead of a silently dropped value: the
     coupling variants `ACCLIMA`, `JERKLIMA` and `VELOLIMA` (manual 4.14.2.2),
-    the spindle forms `ACC[SPI(1)]`, `ACC[S1]` and `VELOLIM[S1]`, reading any
-    of them (`R1=JERKLIM[X]`), and `SET` or `REP` on them or on `FGREF`.
+    reading any of the settings (`R1=JERKLIM[X]`), `SET` or `REP` on them or
+    on `FGREF`, and a command without its axis index (`ACC=50`), which used
+    to become a variable.
+  - None of the commands, `FGREF` included, is a variable name. `DEF REAL
+    ACC[X]=50`, `DEF REAL FGREF[A]=50`, `DEF REAL ACC[5]` and `DEF INT
+    JERKLIM` are `reserved_name_used_as_variable` errors; they used to be
+    accepted, and a value given with an axis index was dropped.
   - The `start` input and the returned state carry them under the keys
     `acc`, `jerklim` and `velolim`, each a dict of axis to percentage next
     to `fgref`, so a run that resumes from a returned state keeps them. The
-    start values are checked against the same ranges.
+    start values are checked by the same rule as programmed values. Two
+    keys that name the same axis (`{"x": 50, "X": 60}`) are an
+    `invalid_input` error, also under `fgref`.
+  - The interpreter does not model the reset of these values at M30 or at a
+    channel reset (MD32320 `DYN_LIMIT_RESET_MASK` bit 0). The returned state
+    carries what the program set last, and a run starts with what `start`
+    gives it.
+
+### Changed
+
+- A synchronized action is an `unsupported_statement` error (manual 4.18,
+  #138 asks to parse and skip them). A block that holds `DO`, with or
+  without `ID=<n>` or `IDS=<n>` and a `WHEN`, `WHENEVER`, `FROM` or `EVERY`
+  condition before it, is refused whole and none of its words runs. Before,
+  `DO` was taken as a call of an unknown subprogram and the actions after it
+  ran as statements of the program (`ID=1 DO R1=5` set `R1`), and the forms
+  with a condition were parse errors. `DO`, `WHEN`, `WHENEVER`, `FROM` and
+  `EVERY` are no subprogram names any more; they stay usable as variable
+  names.
+- `FOR` takes a numeric variable of the program as its counter. A per-axis
+  setting, an axis or a block address as counter (`FOR ACC[X]=1 TO 3`, `FOR
+  Y=1 TO 3`) is an `unsupported_statement` error; before, the loop body was
+  skipped without a message, and `NC_VM=1` panicked.
+- `FGREF` values are checked by one rule for the program and the `start`
+  input: a number of 0 or more, as the address takes an unsigned REAL
+  (manual 5.2.2). A negative `FGREF[<axis>]` in a program was accepted and
+  is now a `value_out_of_range` error; `start={"fgref": {"A": 0}}` was an
+  `invalid_input` error and is now accepted, so every returned state is a
+  valid start.
+- `FGREF[S]`, `FGREF[S1]` and `FGREF[SPI(1)]` are `unsupported_statement`
+  errors like the spindle index of the other per-axis settings; `FGREF[S]`
+  was an `unexpected_axis` error. The `unexpected_axis` text of `FGROUP` and
+  `FGREF` lists the channel axes only, without `N`, `F`, `S`, `D` and `T`.
+- `sanitize_dataframe` places the per-axis setting columns after the other
+  value columns in the order `FGREF`, `ACC`, `JERKLIM`, `VELOLIM`, as
+  `nc_to_dataframe` does; it used to sort them alphabetically among the
+  other columns.
 
 ## [v0.4.5] - 2026-12-08
 

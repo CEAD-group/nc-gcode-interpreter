@@ -12,7 +12,7 @@
 //!   variables, modal G groups and F. The G groups and F seed the first
 //!   output row; positions and frame seed only the internal state.
 
-use crate::axis_settings::{AxisSetting, AxisSettingValues, AxisValues};
+use crate::axis_settings::{AxisSetting, AxisSettingStore};
 use crate::errors::ParsingError;
 use crate::frame::Matrix3;
 use crate::modal_groups::{classify_g_command, normalize_g_command, MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
@@ -59,12 +59,8 @@ pub struct StartState {
     /// The FGROUP column value: channel axes, comma-separated, or "" for the
     /// machine-data default.
     pub fgroup: Option<String>,
-    /// Reference radius per channel axis (the FGREF[<axis>] columns).
-    pub fgref: AxisValues,
-    /// Percentage per channel axis (the ACC[<axis>], JERKLIM[<axis>] and VELOLIM[<axis>] columns).
-    pub acc: AxisValues,
-    pub jerklim: AxisValues,
-    pub velolim: AxisValues,
+    /// The per-axis settings (the FGREF[<axis>], ACC[<axis>], ... columns) per channel axis.
+    pub axis_settings: AxisSettingStore,
 }
 
 /// Everything applied before the main program, in order: `definitions`,
@@ -331,7 +327,12 @@ fn check_assignment_target(assignment: &Pair<Rule>, state: &State) -> Result<Str
     }
     let written: String = target.as_str().split_whitespace().collect::<String>().to_uppercase();
     let name = written.split('[').next().unwrap_or("");
-    if name.is_empty() || name.starts_with('$') || state.is_axis(name) || state.is_block_address(name) {
+    if name.is_empty()
+        || name.starts_with('$')
+        || state.is_axis(name)
+        || state.is_block_address(name)
+        || AxisSetting::reserving(name).is_some()
+    {
         return Err(());
     }
     Ok(written)
@@ -626,7 +627,7 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
             .map(|axis| axis.trim().to_uppercase())
             .filter(|axis| !axis.is_empty())
         {
-            if !is_channel_axis(state, &axis) {
+            if !state.is_channel_axis(&axis) {
                 return Err(invalid("start['fgroup']", &format!("{axis} is not a channel axis")));
             }
             names.push(axis);
@@ -637,25 +638,29 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
         ));
     }
     for setting in AxisSetting::ALL {
-        for (axis, value) in start.axis_setting(setting) {
-            let field = format!("start['{}']['{axis}']", setting.spec().state_key);
-            let axis = axis.trim().to_uppercase();
-            if !is_channel_axis(state, &axis) {
+        let mut seen: Vec<(String, &str)> = Vec::new();
+        for (key, value) in &start.axis_settings[setting] {
+            let field = format!("start['{}']['{key}']", setting.spec().state_key);
+            let axis = key.trim().to_uppercase();
+            if !state.is_channel_axis(&axis) {
                 return Err(invalid(&field, &format!("{axis} is not a channel axis")));
             }
+            // Two spellings of one axis would give the rows one value and the final state the other.
+            if let Some((_, first)) = seen.iter().find(|(seen_axis, _)| *seen_axis == axis) {
+                return Err(invalid(
+                    &field,
+                    &format!("the keys '{first}' and '{key}' both name axis {axis}"),
+                ));
+            }
             setting
-                .check_start_value(*value)
+                .check_value(*value)
                 .map_err(|message| invalid(&field, &message))?;
             let column = crate::output::intern_column(&setting.column(&axis));
             seed.push((column, Value::Float(*value)));
+            seen.push((axis, key));
         }
     }
     Ok(seed)
-}
-
-/// FGROUP and the per-axis settings take channel axes: configured axes other than N, F, S, D, T.
-fn is_channel_axis(state: &State, axis: &str) -> bool {
-    state.is_axis(axis) && !crate::state::NON_AXIS_ADDRESSES.contains(&axis)
 }
 
 #[cfg(test)]
@@ -1000,75 +1005,115 @@ mod tests {
         }
     }
 
+    /// A start state that holds only the given per-axis setting values.
+    fn settings(values: &[(AxisSetting, &str, f64)]) -> StartState {
+        let mut state = StartState::default();
+        for (setting, axis, value) in values {
+            state.axis_settings[*setting].push((axis.to_string(), *value));
+        }
+        state
+    }
+
+    fn pairs(values: &[(&str, f64)]) -> Vec<(String, f64)> {
+        values.iter().map(|(axis, value)| (axis.to_string(), *value)).collect()
+    }
+
     #[test]
     fn feed_group_seeds_the_first_row_and_round_trips() {
         let state = StartState {
             fgroup: Some("x, a".into()),
-            fgref: vec![("A".into(), 57.3)],
-            ..StartState::default()
+            ..settings(&[(AxisSetting::Fgref, "A", 57.3)])
         };
         let (table, end) = run("G0 X1\nFGREF[B]=2 X2", start(state)).unwrap();
         assert_eq!(texts(&table, "FGROUP"), vec![Some("X,A".into()), Some("X,A".into())]);
         assert_eq!(floats(&table, "FGREF[A]"), vec![Some(57.3), Some(57.3)]);
         assert_eq!(end.fgroup.as_deref(), Some("X,A"));
-        assert_eq!(end.fgref, vec![("A".to_string(), 57.3), ("B".to_string(), 2.0)]);
+        assert_eq!(end.axis_settings[AxisSetting::Fgref], pairs(&[("A", 57.3), ("B", 2.0)]));
         for bad in [
             StartState {
                 fgroup: Some("X,F".into()),
                 ..StartState::default()
             },
-            StartState {
-                fgref: vec![("Q".into(), 1.0)],
-                ..StartState::default()
-            },
-            StartState {
-                fgref: vec![("A".into(), 0.0)],
-                ..StartState::default()
-            },
+            settings(&[(AxisSetting::Fgref, "Q", 1.0)]),
+            settings(&[(AxisSetting::Fgref, "A", -1.0)]),
+            settings(&[(AxisSetting::Fgref, "A", f64::NAN)]),
         ] {
             assert_eq!(run("X1", start(bad)).unwrap_err().kind(), "invalid_input");
         }
     }
 
+    /// The program and the start state take the same FGREF values, so a returned state is a valid start.
+    #[test]
+    fn fgref_has_one_domain_for_program_and_start() {
+        let (_, end) = run("FGREF[A]=0\nX1", StartInputs::default()).unwrap();
+        assert_eq!(end.axis_settings[AxisSetting::Fgref], pairs(&[("A", 0.0)]));
+        let state = settings(&[(AxisSetting::Fgref, "A", 0.0)]);
+        let (table, _) = run("G0 X1", start(state)).unwrap();
+        assert_eq!(floats(&table, "FGREF[A]"), vec![Some(0.0)]);
+        let error = run("X1\nFGREF[A]=-1", StartInputs::default()).unwrap_err();
+        assert_eq!(
+            (error.kind(), error.location().unwrap().line),
+            ("value_out_of_range", 2)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the reference radius must be a number of 0 or more"),
+            "{error}"
+        );
+        let error = run("X1", start(settings(&[(AxisSetting::Fgref, "A", -1.0)]))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the reference radius must be a number of 0 or more"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn dynamics_overrides_seed_the_first_row_and_round_trip() {
-        let state = StartState {
-            acc: vec![("x".into(), 80.0)],
-            jerklim: vec![("X".into(), 150.0), ("Y".into(), 20.0)],
-            velolim: vec![("RA1".into(), 100.0)],
-            ..StartState::default()
-        };
+        let state = settings(&[
+            (AxisSetting::Acc, "x", 80.0),
+            (AxisSetting::Jerklim, "X", 150.0),
+            (AxisSetting::Jerklim, "Y", 20.0),
+            (AxisSetting::Velolim, "RA1", 100.0),
+        ]);
         let (table, end) = run("G0 X1\nJERKLIM[Y]=30 X2", start(state)).unwrap();
         assert_eq!(floats(&table, "ACC[X]"), vec![Some(80.0), Some(80.0)]);
         assert_eq!(floats(&table, "JERKLIM[Y]"), vec![Some(20.0), Some(30.0)]);
         assert_eq!(floats(&table, "VELOLIM[RA1]"), vec![Some(100.0), Some(100.0)]);
-        assert_eq!(end.acc, vec![("X".to_string(), 80.0)]);
-        assert_eq!(end.jerklim, vec![("X".to_string(), 150.0), ("Y".to_string(), 30.0)]);
-        assert_eq!(end.velolim, vec![("RA1".to_string(), 100.0)]);
-        assert!(end.fgref.is_empty());
+        assert_eq!(end.axis_settings[AxisSetting::Acc], pairs(&[("X", 80.0)]));
+        assert_eq!(
+            end.axis_settings[AxisSetting::Jerklim],
+            pairs(&[("X", 150.0), ("Y", 30.0)])
+        );
+        assert_eq!(end.axis_settings[AxisSetting::Velolim], pairs(&[("RA1", 100.0)]));
+        assert!(end.axis_settings[AxisSetting::Fgref].is_empty());
         for bad in [
-            StartState {
-                acc: vec![("Q".into(), 50.0)],
-                ..StartState::default()
-            },
-            StartState {
-                acc: vec![("X".into(), 201.0)],
-                ..StartState::default()
-            },
-            StartState {
-                jerklim: vec![("X".into(), 0.0)],
-                ..StartState::default()
-            },
-            StartState {
-                velolim: vec![("X".into(), 101.0)],
-                ..StartState::default()
-            },
-            StartState {
-                velolim: vec![("S".into(), 50.0)],
-                ..StartState::default()
-            },
+            settings(&[(AxisSetting::Acc, "Q", 50.0)]),
+            settings(&[(AxisSetting::Acc, "X", 201.0)]),
+            settings(&[(AxisSetting::Acc, "X", 50.5)]),
+            settings(&[(AxisSetting::Jerklim, "X", 0.0)]),
+            settings(&[(AxisSetting::Velolim, "X", 101.0)]),
+            settings(&[(AxisSetting::Velolim, "S", 50.0)]),
         ] {
             assert_eq!(run("X1", start(bad)).unwrap_err().kind(), "invalid_input");
         }
+    }
+
+    /// Two keys for one axis would give the rows one value and the final state the other.
+    #[test]
+    fn two_start_keys_for_one_axis_are_refused() {
+        for setting in AxisSetting::ALL {
+            let error = run("X1", start(settings(&[(setting, "x", 50.0), (setting, "X", 60.0)]))).unwrap_err();
+            assert_eq!(error.kind(), "invalid_input", "{setting:?}");
+            let message = error.to_string();
+            let key = setting.spec().state_key;
+            assert!(message.contains(&format!("start['{key}']['X']")), "{message}");
+            assert!(message.contains("the keys 'x' and 'X' both name axis X"), "{message}");
+        }
+        // The same axis under two settings is no duplicate.
+        let state = settings(&[(AxisSetting::Acc, "X", 50.0), (AxisSetting::Jerklim, "x", 60.0)]);
+        run("X1", start(state)).unwrap();
     }
 }

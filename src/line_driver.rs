@@ -948,6 +948,10 @@ fn is_frame_keyword(word: &str) -> bool {
         .any(|kw| kw.eq_ignore_ascii_case(word))
 }
 
+/// The grammar's `sync_action_kw`: such a word starts a synchronized action,
+/// which the grammar path refuses.
+const SYNCHRONIZED_ACTION_KEYWORDS: &[&str] = &["WHENEVER", "WHEN", "FROM", "EVERY", "DO"];
+
 fn is_reserved_word(word: &str) -> bool {
     RESERVED_WORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
 }
@@ -1281,7 +1285,11 @@ fn decode_line_inner<'a>(
                 // A reserved word is not an `identifier` (`IF=5`) and a frame
                 // keyword takes frame_op at block start (`TRANS=5`), so both
                 // are parse errors in the full grammar, not assignments.
-                if is_reserved_word(word) || is_frame_keyword(word) {
+                // A per-axis setting command without an index is refused by the grammar path.
+                if is_reserved_word(word)
+                    || is_frame_keyword(word)
+                    || crate::axis_settings::AxisSetting::reserving(word).is_some()
+                {
                     return DecodeResult::NeedsGrammar;
                 }
                 i = eq + 1;
@@ -1348,6 +1356,9 @@ fn decode_line_inner<'a>(
                             || word.eq_ignore_ascii_case("PRESETON")
                             || word.eq_ignore_ascii_case("PRESETONS")
                             || WORD_OPERATORS.iter().any(|op| op.eq_ignore_ascii_case(word))
+                            || SYNCHRONIZED_ACTION_KEYWORDS
+                                .iter()
+                                .any(|kw| kw.eq_ignore_ascii_case(word))
                         {
                             return DecodeResult::NeedsGrammar;
                         }
@@ -1493,8 +1504,9 @@ mod tests {
     }
 
     fn assert_driver_agrees(program: &str, allow_undefined: bool) {
-        let full = run(program, false, allow_undefined);
-        let fast = run(program, true, allow_undefined);
+        let (full, full_warnings) = crate::state::capture_warnings(|| run(program, false, allow_undefined));
+        let (fast, fast_warnings) = crate::state::capture_warnings(|| run(program, true, allow_undefined));
+        assert_eq!(full_warnings, fast_warnings, "warnings for:\n{program}");
         match (full, fast) {
             (Ok((full_table, full_state)), Ok((fast_table, fast_state))) => {
                 assert_eq!(
@@ -1512,6 +1524,10 @@ mod tests {
                     "translation for:\n{program}"
                 );
                 assert_eq!(full_state.rotation, fast_state.rotation, "rotation for:\n{program}");
+                assert_eq!(
+                    full_state.axis_settings, fast_state.axis_settings,
+                    "axis settings for:\n{program}"
+                );
             }
             (Err(full_err), Err(fast_err)) => {
                 // Both error. Interpretation errors (undefined variable,
@@ -1906,7 +1922,7 @@ M30
     }
 
     /// The per-axis settings (#168) take the grammar; both paths agree on
-    /// their columns, final state and errors.
+    /// their columns, final state, warnings and errors.
     #[test]
     fn per_axis_settings_agree_on_both_paths() {
         for line in [
@@ -1915,6 +1931,15 @@ M30
             "VELOLIM[RA1]=50",
             "FGREF[A]=10",
             "ACCLIMA[X]=50",
+            // A setting command without its index, and synchronized actions, are refused by the grammar path.
+            "ACC=50",
+            "jerklima = 5",
+            "DO R1=5",
+            "ID=1 DO R1=5",
+            "X1 DO R1=5",
+            "WHEN R1==1 DO M3",
+            "EVERY",
+            "from",
         ] {
             assert!(
                 matches!(
@@ -1944,10 +1969,65 @@ M30
             "X1\nR1=JERKLIM[X]",
             "X1\nJERKLIM[X]=50\nR1=ACC[X]",
             "X1\nACC[X]=SET(1,2)",
+            // Warnings: an unset group 21, then BRISK, then a second axis.
+            "JERKLIM[X]=50\nG1 F100 X1\nJERKLIM[Y]=50\nX2\nBRISK\nX3",
+            // Fractions, spindles and names like spindles.
+            "X1\nACC[X]=50.5",
+            "X1\nVELOLIM[X]=100/3",
+            "X1\nACC[S]=50",
+            "X1\nJERKLIM[S]=50",
+            "X1\nJERKLIM[S1]=50",
+            "X1\nFGREF[A]=-1",
+            "X1\nFGREF[A]=0\nA1",
+            // No variable: bare commands, DEF and FOR.
+            "X1\nACC=50\nX2",
+            "X1\nJERKLIMA=50",
+            "X1\nDEF REAL ACC[X]=50",
+            "X1\nDEF REAL FGREF[A]=50",
+            "X1\nDEF REAL ACC[5]\nACC[1]=50",
+            "X1\nFOR ACC[X]=1 TO 3\nX2\nENDFOR",
+            "X1\nFOR FGREF[A]=1 TO 3\nX2\nENDFOR",
+            // Synchronized actions.
+            "X1\nDO ACC[X]=50\nX2",
+            "X1\nID=1 DO JERKLIM[X]=50",
+            "X1\nIDS=1 DO FGREF[A]=5",
+            "X1\nID=1 DO R1=5\nX=R1",
+            "X1\nWHEN $AA_IW[X]>5 DO M3",
+            "X1\nID=2 WHENEVER R1==0 DO R2=1",
+            "X1\nN20 X2 DO R1=5",
+            "FROM=1 EVERY=2 WHEN=3\nX=FROM+EVERY+WHEN",
+            // Loops: a setting made in a loop body carries on after it.
+            "R1=0\nWHILE R1<3\nR1=R1+1\nJERKLIM[X]=R1*10\nX=R1\nENDWHILE\nX9",
+            "R1=0\nG1 F100 X0\nAGAIN: R1=R1+1\nACC[X]=R1*10 X=R1\nIF R1<3 GOTOB AGAIN\nX9",
+            "FOR R1=1 TO 3\nVELOLIM[X]=R1*10\nX=R1\nENDFOR\nX9",
         ] {
             assert_paths_agree(program, true);
             assert_paths_agree(program, false);
         }
+        // The comparison above sees the warnings and the setting state it claims to compare.
+        let _guard = env_lock();
+        let (result, warnings) = crate::state::capture_warnings(|| {
+            run("JERKLIM[X]=50\nG1 F100 X1\nBRISK\nX2\nJERKLIM[Y]=50 Y1", true, false)
+        });
+        let (_, state) = result.unwrap();
+        assert_eq!(
+            state.axis_settings[crate::axis_settings::AxisSetting::Jerklim],
+            vec![("X".to_string(), 50.0), ("Y".to_string(), 50.0)]
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Warning [line 2]: JERKLIM[X]=50 acts only under SOFT")
+                && warnings[0].contains("start[\"g_groups\"][\"gg21_accel_profile\"]"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("Warning [line 4]: JERKLIM[X]=50 has no effect while BRISK is active"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[2].starts_with("Warning [line 5]: JERKLIM[Y]=50 has no effect"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

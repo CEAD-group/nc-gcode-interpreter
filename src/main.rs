@@ -22,7 +22,7 @@ mod subprogram;
 mod types;
 mod undeclared;
 
-use axis_settings::{AxisSetting, AxisSettingValues};
+use axis_settings::AxisSetting;
 use interpreter::nc_to_table;
 use serde_json::Value as Json;
 use start::{StartInputs, StartState, VariableValue};
@@ -245,7 +245,7 @@ fn start_state(map: &serde_json::Map<String, Json>) -> Result<StartState, String
     let mut start = StartState::default();
     for (key, value) in map {
         if let Some(setting) = AxisSetting::from_state_key(key) {
-            *start.axis_setting_mut(setting) = number_map(value, key)?;
+            start.axis_settings[setting] = number_map(value, key)?;
             continue;
         }
         match key.as_str() {

@@ -117,7 +117,7 @@ Value out of range on line {line_no}
 ----------------------------------------
 Line: {preview}
 
-Details: {name} is {value}; the {quantity} must be from {min} to {max}.
+Details: {name} is {value}; {expected}.
 "#
     )]
     ValueOutOfRange {
@@ -125,10 +125,9 @@ Details: {name} is {value}; the {quantity} must be from {min} to {max}.
         preview: String,
         /// The programmed word, e.g. `JERKLIM[X]`.
         name: String,
-        quantity: String,
         value: f64,
-        min: f64,
-        max: f64,
+        /// The rule the value breaks, e.g. "the percentage must be a whole number from 1 to 200".
+        expected: String,
     },
     #[error("Cannot define a variable named '{name}', as it conflicts with an axis name")]
     AxisUsedAsVariable {
@@ -136,9 +135,11 @@ Details: {name} is {value}; the {quantity} must be from {min} to {max}.
         line_no: usize,
         preview: String,
     },
-    #[error("Cannot define a variable named '{name}', as it is a reserved block address (spline PW/SD/PL)")]
+    #[error("Cannot define a variable named '{name}', as it {reason}")]
     ReservedNameUsedAsVariable {
         name: String,
+        /// Completes "as it ...", e.g. "is a reserved block address (spline PW/SD/PL)".
+        reason: String,
         line_no: usize,
         preview: String,
     },
@@ -584,10 +585,8 @@ mod tests {
                     line_no: 1,
                     preview: s(),
                     name: s(),
-                    quantity: s(),
                     value: 0.0,
-                    min: 1.0,
-                    max: 200.0,
+                    expected: s(),
                 },
                 "value_out_of_range",
             ),
@@ -611,6 +610,7 @@ mod tests {
             (
                 ParsingError::ReservedNameUsedAsVariable {
                     name: s(),
+                    reason: s(),
                     line_no: 1,
                     preview: s(),
                 },
