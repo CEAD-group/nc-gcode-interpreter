@@ -92,3 +92,6 @@ def nc_to_batches(
     """
 
 __all__ = ["nc_to_batches", "nc_to_rows"]
+
+def _test_stream_failure(stream: str, program: str, end: str) -> Iterator[Any]:
+    """Test entry point: a real row or batch iterator whose run fails to end with a result."""

@@ -412,25 +412,44 @@ fn interpret_streaming(input: &str, output: &mut Output, state: &mut State) -> R
         }
         return Ok(BlockFlow::Continue);
     }
-    // Decode on a second thread, a few chunks ahead, so execution does not pay
-    // for the decode the indexed driver runs in parallel.
+    execute_decoded_ahead(input, output, state, decode_chunks)
+}
+
+/// Execute `input` while `decode` runs on a second thread, a few chunks
+/// ahead, so execution does not pay for the decode the indexed driver runs in
+/// parallel. `decode` is a parameter so a test can make that thread panic.
+fn execute_decoded_ahead<'a>(
+    input: &'a str,
+    output: &mut Output,
+    state: &mut State,
+    decode: impl FnOnce(&'a str, std::sync::mpsc::SyncSender<DecodedChunk<'a>>, std::sync::mpsc::Receiver<DecodedChunk<'a>>)
+        + Send,
+) -> Result<BlockFlow, ParsingError> {
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodedChunk>(2);
         // Executed chunks go back to the decode thread, which refills their
         // buffers instead of allocating and freeing three per chunk.
         let (spent_sender, spent) = std::sync::mpsc::channel::<DecodedChunk>();
-        scope.spawn(move || decode_chunks(input, sender, spent));
-        // Returning early drops `receiver`, which stops the decode thread.
-        for chunk in receiver {
-            for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
-                let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
-                if !matches!(flow, BlockFlow::Continue) {
-                    return Ok(flow);
+        let decoder = scope.spawn(move || decode(input, sender, spent));
+        let flow = (|| {
+            // Returning early drops `receiver`, which stops the decode thread.
+            for chunk in receiver {
+                for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
+                    let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
+                    if !matches!(flow, BlockFlow::Continue) {
+                        return Ok(flow);
+                    }
                 }
+                let _ = spent_sender.send(chunk);
             }
-            let _ = spent_sender.send(chunk);
+            Ok(BlockFlow::Continue)
+        })();
+        // Joined here because the scope's own join replaces the panic message
+        // of the decode thread with "a scoped thread panicked".
+        match decoder.join() {
+            Ok(()) => flow,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
-        Ok(BlockFlow::Continue)
     })
 }
 
@@ -1877,6 +1896,27 @@ M30
         std::env::remove_var("NC_STREAM_MIN_BYTES");
         let expected = body[..mid].lines().count() + 1;
         assert_eq!(error.location().map(|l| l.line), Some(expected), "{error}");
+    }
+
+    /// #170: the scope's own join would replace the message with "a scoped
+    /// thread panicked".
+    #[test]
+    fn a_decode_thread_panic_keeps_its_message() {
+        let program = "X1\nX2\n";
+        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        state.set_input(program);
+        let mut output = crate::output::OutputRows::collect();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::execute_decoded_ahead(program, &mut output, &mut state, |input, sender, spent| {
+                super::decode_chunks(input, sender, spent);
+                panic!("decode failed after {} lines", input.lines().count());
+            })
+        }))
+        .expect_err("the panic of the decode thread resumes on the executing thread");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("decode failed after 2 lines")
+        );
     }
 
     #[test]

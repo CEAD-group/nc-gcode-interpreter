@@ -211,6 +211,12 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
+/// The name an axis is known by: axis names in a program are not
+/// case-sensitive, and the configured axes are written in upper case.
+pub(crate) fn canonical_axis_name(name: &str) -> String {
+    name.to_uppercase()
+}
+
 impl State {
     /// Creates a new State with the given axis identifiers and configuration.
     ///
@@ -510,7 +516,7 @@ impl State {
 
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
-        self.axis_identifiers.contains(&key.to_uppercase())
+        self.axis_identifiers.contains(&canonical_axis_name(key))
     }
 
     /// Checks if a given key is a block address (e.g. spline PW/SD/PL)
@@ -1168,21 +1174,17 @@ impl State {
         Some(self.other_machine(key, local))
     }
 
-    /// Gets the array index for an axis, if a mapping exists
+    /// The array index `axis_index_map` gives an axis, written in any case.
     pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, ParsingError> {
-        if let Some(map) = &self.axis_index_map {
-            map.get(axis).copied().ok_or_else(|| ParsingError::MissingAxisMapping {
+        // The map is keyed by canonical name (`canonical_axis_index_map`).
+        self.axis_index_map
+            .as_ref()
+            .and_then(|map| map.get(&canonical_axis_name(axis)).copied())
+            .ok_or_else(|| ParsingError::MissingAxisMapping {
                 line_no,
                 preview: preview.to_string(),
                 axis: axis.to_string(),
             })
-        } else {
-            Err(ParsingError::MissingAxisMapping {
-                line_no,
-                preview: preview.to_string(),
-                axis: axis.to_string(),
-            })
-        }
     }
 
     /// Snapshot the end-of-run state for the Python-facing `.state` dict. The

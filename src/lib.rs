@@ -16,6 +16,9 @@ mod state;
 mod structure_scan;
 pub mod subprogram;
 pub mod undeclared;
+// Only the Python bindings interpret on a worker thread.
+#[cfg(any(test, feature = "python"))]
+mod worker;
 
 // Unstable research helpers, excluded from normal library/Python builds.
 #[cfg(feature = "bench-experiments")]
@@ -67,13 +70,17 @@ mod python_bindings {
     }
     use std::sync::{mpsc, Mutex};
 
-    use crate::errors::ErrorLocation;
-    use crate::interpreter::{nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows, SourceText};
+    use crate::errors::{ErrorLocation, ParsingError};
+    use crate::interpreter::{
+        canonical_axis_index_map, nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows,
+        resolve_axis_identifiers, SourceText,
+    };
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
     use crate::start::{StartInputs, StartState, VariableValue};
     use crate::state::FinalState;
     use crate::subprogram::{Extensions, ExternalError, ExternalIndex, ExternalVariables, FrameArgument, FrameTerm};
     use crate::types::Value;
+    use crate::worker::{Worker, WorkerFailure};
 
     pyo3::create_exception!(
         _internal,
@@ -91,28 +98,6 @@ mod python_bindings {
          error (a list of dicts), None for other kinds. \
          `str(err)` is the full formatted message as before."
     );
-
-    /// Join the interpreter thread, turning a panic into an exception so a
-    /// crashed run never looks like a program without rows (#170).
-    fn join_worker(handle: Option<std::thread::JoinHandle<()>>) -> PyResult<()> {
-        let Some(handle) = handle else { return Ok(()) };
-        handle.join().map_err(|payload| {
-            let message = payload
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            PyRuntimeError::new_err(format!("the interpreter thread panicked: {message}"))
-        })
-    }
-
-    /// Test hook: NC_TEST_WORKER_PANIC=1 makes the worker panic, so the tests
-    /// can check that a crashed run raises (#170).
-    fn panic_if_requested() {
-        if std::env::var_os("NC_TEST_WORKER_PANIC").is_some() {
-            panic!("NC_TEST_WORKER_PANIC is set");
-        }
-    }
 
     /// An error crossing the worker channel: the formatted message, the stable
     /// error-kind discriminator, and the structured location, so the consuming
@@ -173,6 +158,51 @@ mod python_bindings {
             let _ = value.setattr("undeclared_names", names);
             err
         }
+    }
+
+    /// The interpreter thread of a streaming run.
+    type InterpreterWorker = Worker<FinalState, ErrInfo>;
+
+    /// A streaming run as the closure its worker thread executes.
+    type Run = Box<dyn FnOnce() -> Result<FinalState, ParsingError> + Send>;
+
+    /// Start `run` on the interpreter thread. This is the one worker body of
+    /// the row and batch streams.
+    fn spawn_interpreter(run: Run) -> PyResult<InterpreterWorker> {
+        Worker::spawn("nc-interpreter", move || match run() {
+            Ok(state) => Some(Ok(state)),
+            // The consumer hung up: nobody is left to read a result.
+            Err(ParsingError::StreamClosed) => None,
+            Err(error) => Some(Err(ErrInfo::from_error(&error))),
+        })
+        .map_err(|e| PyErr::new::<PyValueError, _>(format!("failed to spawn interpreter thread: {}", e)))
+    }
+
+    /// Wait for the interpreter thread once its output is exhausted. A run
+    /// ends with a final state or an exception, never with neither (#170).
+    fn finish_interpreter(py: Python<'_>, worker: InterpreterWorker) -> PyResult<FinalState> {
+        py.detach(move || worker.finish()).map_err(|failure| match failure {
+            WorkerFailure::Error(info) => info.into_pyerr(py),
+            WorkerFailure::Panicked(message) => {
+                PyRuntimeError::new_err(format!("the interpreter thread panicked: {message}"))
+            }
+            WorkerFailure::NoResult => PyRuntimeError::new_err("the interpreter thread ended without a result"),
+        })
+    }
+
+    /// `axis_index_map` as the run uses it, checked on the calling thread so a
+    /// bad key raises before the run starts (#170).
+    fn checked_axis_index_map(
+        py: Python<'_>,
+        axis_identifiers: &Option<Vec<String>>,
+        extra_axes: &Option<Vec<String>>,
+        axis_index_map: Option<HashMap<String, usize>>,
+    ) -> PyResult<Option<HashMap<String, usize>>> {
+        let Some(map) = axis_index_map else { return Ok(None) };
+        let axes = resolve_axis_identifiers(axis_identifiers.clone(), extra_axes.clone());
+        canonical_axis_index_map(&axes, map)
+            .map(Some)
+            .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))
     }
 
     /// Render a [`FinalState`] as the Python `.state` dict:
@@ -474,10 +504,10 @@ mod python_bindings {
         }
     }
 
-    /// Spawn the interpreter on a worker thread, pushing finished rows into a
-    /// bounded channel. Shared by the row and batch streaming iterators.
+    /// The row stream of `nc_to_rows`: the receiving end of a bounded channel
+    /// of finished rows, and the run that fills it.
     #[allow(clippy::too_many_arguments)]
-    fn spawn_stream(
+    fn row_stream(
         input: SourceText,
         inputs: StartInputs,
         axis_identifiers: Option<Vec<String>>,
@@ -487,48 +517,32 @@ mod python_bindings {
         allow_undefined_variables: bool,
         flatten_tolerance: Option<f64>,
         comment_rows: bool,
-    ) -> PyResult<(
-        mpsc::Receiver<Row>,
-        mpsc::Receiver<Result<FinalState, ErrInfo>>,
-        std::thread::JoinHandle<()>,
-    )> {
+    ) -> (mpsc::Receiver<Row>, Run) {
         let (row_sender, row_receiver) = mpsc::sync_channel::<Row>(1024);
-        let (result_sender, result_receiver) = mpsc::sync_channel::<Result<FinalState, ErrInfo>>(1);
-
-        let handle = std::thread::Builder::new()
-            .name("nc-interpreter".to_string())
-            .spawn(move || {
-                panic_if_requested();
-                let outcome = nc_to_row_stream_with_comment_rows(
-                    input,
-                    Some(&inputs),
-                    axis_identifiers,
-                    extra_axes,
-                    iteration_limit,
-                    axis_index_map,
-                    allow_undefined_variables,
-                    flatten_tolerance,
-                    comment_rows,
-                    row_sender,
-                );
-                let message = match outcome {
-                    Ok(state) => Ok(state.final_state()),
-                    // The consumer hung up: nothing to report to nobody.
-                    Err(crate::errors::ParsingError::StreamClosed) => return,
-                    Err(error) => Err(ErrInfo::from_error(&error)),
-                };
-                let _ = result_sender.send(message);
-            })
-            .map_err(|e| PyErr::new::<PyValueError, _>(format!("failed to spawn interpreter thread: {}", e)))?;
-        Ok((row_receiver, result_receiver, handle))
+        let run: Run = Box::new(move || {
+            nc_to_row_stream_with_comment_rows(
+                input,
+                Some(&inputs),
+                axis_identifiers,
+                extra_axes,
+                iteration_limit,
+                axis_index_map,
+                allow_undefined_variables,
+                flatten_tolerance,
+                comment_rows,
+                row_sender,
+            )
+            .map(|state| state.final_state())
+        });
+        (row_receiver, run)
     }
 
-    /// Spawn the interpreter on a worker thread building whole columnar batches.
-    /// Completed [`Table`] batches are pushed into a small bounded channel (a cap
-    /// of a few batches keeps memory bounded while letting one batch build while
-    /// another is consumed). Used by `nc_to_batches`.
+    /// The batch stream of `nc_to_batches`: the run builds whole columnar
+    /// batches and pushes each completed [`Table`] into a small bounded channel
+    /// (a cap of a few batches keeps memory bounded while letting one batch
+    /// build while another is consumed).
     #[allow(clippy::too_many_arguments)]
-    fn spawn_batch_stream(
+    fn batch_stream(
         input: SourceText,
         batch_size: usize,
         inputs: StartInputs,
@@ -553,12 +567,7 @@ mod python_bindings {
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
         comment_rows: bool,
-    ) -> PyResult<(
-        mpsc::Receiver<WorkerMessage>,
-        mpsc::Receiver<Result<FinalState, ErrInfo>>,
-        mpsc::Receiver<VariableEvents>,
-        std::thread::JoinHandle<()>,
-    )> {
+    ) -> PyResult<(mpsc::Receiver<WorkerMessage>, mpsc::Receiver<VariableEvents>, Run)> {
         // A cap of 3 lets the worker build one batch ahead while the consumer
         // converts the previous one to a polars DataFrame, without unbounded
         // buffering.
@@ -615,43 +624,32 @@ mod python_bindings {
                 "subprograms has more than one entry for {name} (names are not case-sensitive)"
             )));
         }
-        let (result_sender, result_receiver) = mpsc::sync_channel::<Result<FinalState, ErrInfo>>(1);
         // Variable-change events are a small sparse side-table sent once at the
         // end; an unbounded channel so the worker never blocks emitting them
         // (they are only read after the batch stream is drained).
         let (events_sender, events_receiver) = mpsc::channel::<VariableEvents>();
 
-        let handle = std::thread::Builder::new()
-            .name("nc-interpreter".to_string())
-            .spawn(move || {
-                panic_if_requested();
-                let outcome = nc_to_batch_stream_with(
-                    input,
-                    Some(&inputs),
-                    axis_identifiers,
-                    extra_axes,
-                    iteration_limit,
-                    disable_forward_fill,
-                    axis_index_map,
-                    allow_undefined_variables,
-                    flatten_tolerance,
-                    batch_size,
-                    emit_line_no,
-                    Box::new(move |table| batch_sender.send(WorkerMessage::Batch(table)).map_err(|_| ())),
-                    include_variables,
-                    events_sender,
-                    extensions,
-                );
-                let message = match outcome {
-                    Ok(state) => Ok(state.final_state()),
-                    // The consumer hung up: nothing to report to nobody.
-                    Err(crate::errors::ParsingError::StreamClosed) => return,
-                    Err(error) => Err(ErrInfo::from_error(&error)),
-                };
-                let _ = result_sender.send(message);
-            })
-            .map_err(|e| PyErr::new::<PyValueError, _>(format!("failed to spawn interpreter thread: {}", e)))?;
-        Ok((batch_receiver, result_receiver, events_receiver, handle))
+        let run: Run = Box::new(move || {
+            nc_to_batch_stream_with(
+                input,
+                Some(&inputs),
+                axis_identifiers,
+                extra_axes,
+                iteration_limit,
+                disable_forward_fill,
+                axis_index_map,
+                allow_undefined_variables,
+                flatten_tolerance,
+                batch_size,
+                emit_line_no,
+                Box::new(move |table| batch_sender.send(WorkerMessage::Batch(table)).map_err(|_| ())),
+                include_variables,
+                events_sender,
+                extensions,
+            )
+            .map(|state| state.final_state())
+        });
+        Ok((batch_receiver, events_receiver, run))
     }
 
     /// What the interpreter thread sends the batch iterator: a finished batch,
@@ -804,8 +802,8 @@ mod python_bindings {
     #[pyclass]
     struct NcRowIterator {
         rows: Option<Mutex<mpsc::Receiver<crate::output::Row>>>,
-        result: Option<Mutex<mpsc::Receiver<Result<FinalState, ErrInfo>>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
+        /// The interpreter thread, until the run has ended.
+        worker: Option<InterpreterWorker>,
         /// Running forward-fill values, keyed by interned column name.
         fill: HashMap<&'static str, Value>,
         forward_fill: bool,
@@ -851,24 +849,22 @@ mod python_bindings {
             Ok(object)
         }
 
-        fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-            if let Some(result) = self.result.take() {
-                let receiver = result.into_inner().expect("result receiver mutex poisoned");
-                match py.detach(move || receiver.recv()) {
-                    Ok(Ok(state)) => self.state = Some(state),
-                    Ok(Err(info)) => {
-                        // The interpreter's own error explains the run; a panic cannot follow it.
-                        let _ = self.join();
-                        return Err(info.into_pyerr(py));
-                    }
-                    Err(_) => {}
-                }
-            }
-            self.join()
+        fn new(rows: mpsc::Receiver<Row>, run: Run, forward_fill: bool, include_variables: bool) -> PyResult<Self> {
+            Ok(NcRowIterator {
+                rows: Some(Mutex::new(rows)),
+                worker: Some(spawn_interpreter(run)?),
+                fill: HashMap::new(),
+                forward_fill,
+                include_variables,
+                state: None,
+            })
         }
 
-        fn join(&mut self) -> PyResult<()> {
-            join_worker(self.handle.take())
+        fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+            if let Some(worker) = self.worker.take() {
+                self.state = Some(finish_interpreter(py, worker)?);
+            }
+            Ok(())
         }
     }
 
@@ -982,6 +978,7 @@ mod python_bindings {
         input_is_path: bool,
         flatten_tolerance: Option<f64>,
         comment_rows: bool,
+        py: Python<'_>,
     ) -> PyResult<NcRowIterator> {
         // When `input_is_path` is set, `input` is a filesystem path: read the
         // program here, before the worker spawns, so a missing file surfaces
@@ -989,7 +986,8 @@ mod python_bindings {
         // Python str's UTF-8 buffer for the run instead of copying it.
         let input = source_text(input, input_is_path)?;
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
-        let (row_receiver, result_receiver, handle) = spawn_stream(
+        let axis_index_map = checked_axis_index_map(py, &axis_identifiers, &extra_axes, axis_index_map)?;
+        let (rows, run) = row_stream(
             input,
             inputs,
             axis_identifiers,
@@ -999,17 +997,8 @@ mod python_bindings {
             allow_undefined_variables,
             flatten_tolerance,
             comment_rows,
-        )?;
-
-        Ok(NcRowIterator {
-            rows: Some(Mutex::new(row_receiver)),
-            result: Some(Mutex::new(result_receiver)),
-            handle: Some(handle),
-            fill: HashMap::new(),
-            forward_fill,
-            include_variables,
-            state: None,
-        })
+        );
+        NcRowIterator::new(rows, run, forward_fill, include_variables)
     }
 
     /// Iterator over columnar batches: `next()` returns an Arrow record batch
@@ -1024,11 +1013,11 @@ mod python_bindings {
         batches: Option<Mutex<mpsc::Receiver<WorkerMessage>>>,
         /// The Python provider answering external-variable accesses.
         external: Option<Py<PyAny>>,
-        result: Option<Mutex<mpsc::Receiver<Result<FinalState, ErrInfo>>>>,
+        /// The interpreter thread, until the run has ended.
+        worker: Option<InterpreterWorker>,
         /// Set at construction only when `include_variables`; drained at finish
         /// into `variable_events`.
         events: Option<Mutex<mpsc::Receiver<VariableEvents>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
         state: Option<FinalState>,
         /// The sparse variable-change side-table, available once exhausted.
         /// `None` unless `include_variables` was set.
@@ -1061,44 +1050,46 @@ mod python_bindings {
                     let _ = reply.send(Err(error.to_string()));
                     // Drop the channel: the worker's error is superseded by this one.
                     self.batches = None;
-                    self.result = None;
                     self.events = None;
-                    let _ = py;
                     // The provider's exception supersedes whatever the worker did after it.
-                    let _ = self.join();
+                    if let Some(worker) = self.worker.take() {
+                        py.detach(move || worker.abandon());
+                    }
                     Err(error)
                 }
             }
         }
 
+        fn new(
+            batches: mpsc::Receiver<WorkerMessage>,
+            external: Option<Py<PyAny>>,
+            events: Option<mpsc::Receiver<VariableEvents>>,
+            run: Run,
+        ) -> PyResult<Self> {
+            Ok(NcBatchIterator {
+                batches: Some(Mutex::new(batches)),
+                external,
+                worker: Some(spawn_interpreter(run)?),
+                events: events.map(Mutex::new),
+                state: None,
+                variable_events: None,
+            })
+        }
+
         fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-            if let Some(result) = self.result.take() {
-                let receiver = result.into_inner().expect("result receiver mutex poisoned");
-                match py.detach(move || receiver.recv()) {
-                    Ok(Ok(state)) => self.state = Some(state),
-                    Ok(Err(info)) => {
-                        // The interpreter's own error explains the run; a panic cannot follow it.
-                        let _ = self.join();
-                        return Err(info.into_pyerr(py));
-                    }
-                    Err(_) => {}
-                }
-            }
-            // The worker sends the events (once) before dropping the batch
-            // sender, so by the time the batch stream has closed they are
-            // already queued on the unbounded channel; a hung-up / disabled run
-            // yields `Err` and leaves `variable_events` as `None`.
+            let Some(worker) = self.worker.take() else {
+                return Ok(());
+            };
+            self.state = Some(finish_interpreter(py, worker)?);
+            // The worker sent the events (once) before it ended, so they are
+            // already queued on the unbounded channel.
             if let Some(events) = self.events.take() {
                 let receiver = events.into_inner().expect("events receiver mutex poisoned");
-                if let Ok(ev) = py.detach(move || receiver.recv()) {
+                if let Ok(ev) = receiver.try_recv() {
                     self.variable_events = Some(ev);
                 }
             }
-            self.join()
-        }
-
-        fn join(&mut self) -> PyResult<()> {
-            join_worker(self.handle.take())
+            Ok(())
         }
     }
 
@@ -1291,7 +1282,8 @@ mod python_bindings {
         // Read the program here when given a path (see nc_to_rows).
         let input = source_text(input, input_is_path)?;
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
-        let (batch_receiver, result_receiver, events_receiver, handle) = spawn_batch_stream(
+        let axis_index_map = checked_axis_index_map(py, &axis_identifiers, &extra_axes, axis_index_map)?;
+        let (batch_receiver, events_receiver, run) = batch_stream(
             input,
             batch_size,
             inputs,
@@ -1318,21 +1310,65 @@ mod python_bindings {
             comment_rows,
         )?;
 
-        Ok(NcBatchIterator {
-            batches: Some(Mutex::new(batch_receiver)),
-            external: external_variables,
-            result: Some(Mutex::new(result_receiver)),
-            // Only hold the events receiver when recording; otherwise leave it
-            // `None` so `.variable_events` stays `None`.
-            events: if include_variables {
-                Some(Mutex::new(events_receiver))
-            } else {
-                None
-            },
-            handle: Some(handle),
-            state: None,
-            variable_events: None,
-        })
+        // Only hold the events receiver when recording; otherwise leave it
+        // `None` so `.variable_events` stays `None`.
+        let events = include_variables.then_some(events_receiver);
+        NcBatchIterator::new(batch_receiver, external_variables, events, run)
+    }
+
+    /// Test entry point, private to the package's own tests: a real row or
+    /// batch iterator whose run interprets `program` and then fails to end
+    /// with a result. `end` is "panic_str", "panic_string", "panic_other" or
+    /// "no_result". It needs an explicit call, so no setting of the process
+    /// can make a normal run fail.
+    #[pyfunction]
+    fn _test_stream_failure(py: Python<'_>, stream: &str, program: String, end: &str) -> PyResult<Py<PyAny>> {
+        let fail: fn(bool) -> Result<FinalState, ParsingError> = match end {
+            "panic_str" => |_| panic!("test panic with a str payload"),
+            "panic_string" => |completed| panic!("test panic after the rows, run completed: {completed}"),
+            "panic_other" => |_| std::panic::panic_any(42_u8),
+            "no_result" => |_| Err(ParsingError::StreamClosed),
+            _ => return Err(PyValueError::new_err(format!("unknown end {end:?}"))),
+        };
+        let failing = |run: Run| -> Run { Box::new(move || fail(run().is_ok())) };
+        let input = SourceText::from(program);
+        let inputs = start_inputs(None, None, None)?;
+        match stream {
+            "rows" => {
+                let (rows, run) = row_stream(input, inputs, None, None, 10_000, None, false, None, true);
+                Ok(Py::new(py, NcRowIterator::new(rows, failing(run), true, false)?)?.into_any())
+            }
+            "batches" => {
+                let (batches, _events, run) = batch_stream(
+                    input,
+                    1,
+                    inputs,
+                    None,
+                    None,
+                    10_000,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    false,
+                    HashMap::new(),
+                    None,
+                    HashMap::new(),
+                    Vec::new(),
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                    true,
+                    true,
+                )?;
+                Ok(Py::new(py, NcBatchIterator::new(batches, None, None, failing(run))?)?.into_any())
+            }
+            _ => Err(PyValueError::new_err(format!("unknown stream {stream:?}"))),
+        }
     }
 
     /// Define the Python module
@@ -1340,6 +1376,7 @@ mod python_bindings {
     pub fn nc_gcode_interpreter(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(nc_to_rows, m)?)?;
         m.add_function(wrap_pyfunction!(nc_to_batches, m)?)?;
+        m.add_function(wrap_pyfunction!(_test_stream_failure, m)?)?;
         m.add_class::<NcRowIterator>()?;
         m.add_class::<NcBatchIterator>()?;
         m.add("NcError", m.py().get_type::<NcError>())?;

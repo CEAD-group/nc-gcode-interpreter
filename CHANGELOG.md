@@ -13,8 +13,16 @@ released to PyPI.
   thread panic, after which `nc_to_dataframe` returned an empty frame and
   `nc_to_batches` and `nc_to_rows` yielded nothing, with no exception. That
   key is now an `NcError` (kind `invalid_input`) naming the key and the
-  axes, and any other panic in the thread raises a `RuntimeError` with the
-  panic message.
+  axes, raised by the call itself, before the run starts. A panic in the
+  thread raises a `RuntimeError` with the panic message from the `next()`
+  that follows the rows already produced, and a thread that ends with neither
+  a final state nor an error raises a `RuntimeError` as well. A panic on the
+  decode thread of a large streamed program keeps its message.
+- `axis_index_map` keys match axis names without regard to case, as axis
+  names in a program do: `{"x": 1}` gives `FL[X]` and `FL[x]` the index 1.
+  Before, a key was only found when the program wrote the axis exactly as
+  the key. Two keys that name the same axis, such as `x` and `X`, are an
+  `NcError` (kind `invalid_input`).
 
 ## [v0.4.5] - 2026-12-08
 
