@@ -23,6 +23,9 @@ released to PyPI.
   Before, a key was only found when the program wrote the axis exactly as
   the key. Two keys that name the same axis, such as `x` and `X`, are an
   `NcError` (kind `invalid_input`).
+- The CLI's `--axis-index-map` refuses a malformed pair (`X:abc`, `X`,
+  `:1`, or an axis given twice) with a usage error. Before, such a pair was
+  dropped without a message.
 
 ## [v0.4.5] - 2026-12-08
 
