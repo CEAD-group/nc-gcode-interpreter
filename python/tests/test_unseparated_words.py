@@ -7,6 +7,7 @@ from nc_gcode_interpreter import NcError, nc_to_batches, nc_to_dataframe
 WORK_OFFSETS = {"G54": [0, 0, 0, 0, 0, 0], "G55": [100, 0, 0, 0, 0, 0]}
 SEPARATE = "must be separated by a space (N10 G55 instead of N10G55)"
 NO_NAME = "neither a registered subprogram nor a valid name"
+NO_VARIABLE = "neither a declared variable nor a valid name"
 
 
 @pytest.fixture(params=["0", "1"], ids=["grammar", "stage1"])
@@ -56,6 +57,25 @@ def refusal_on_both_paths(monkeypatch, program: str, **kwargs) -> NcError:
         ("R1 = 5X10 ;c", "R1 = 5X10", 1),
         ("R1=5X10", "R1=5X10", 1),
         ("SPOS=90M3", "SPOS=90M3", 1),
+        # a word run into the target of an assignment
+        ("X10Y=20", "X10Y", 1),
+        ("G1X=5 F100", "G1X", 1),
+        ("M30B=-2", "M30B", 1),
+        ("M3 M3Y=(3)", "M3Y", 1),
+        ("M3X=5 G1", "M3X", 1),
+        ("S1000X5X=IC(5)", "S1000X5X", 1),
+        ("D1G1x7X=5", "D1G1x7X", 1),
+        # an underscore is no word boundary
+        ("X1_OFS=5", "X1_OFS", 1),
+        ("X10_Y20", "X10_Y20", 1),
+        ("N10_X5", "N10_X5", 1),
+        ("F100_X5", "F100_X5", 1),
+        ("B=-2_V", "B=-2_V", 1),
+        # the hint is there whenever the word starts with a DIN word
+        ("M2X", "M2X", 1),
+        ("M3_", "M3_", 1),
+        ("X=(5)N10", "N10", 1),
+        ("N10 N20", "N20", 1),
         # lowercase
         ("G1 X0 F100\nn10g55", "n10g55", 2),
         ("m3s1000", "m3s1000", 1),
@@ -77,7 +97,7 @@ def test_unseparated_words_are_refused(monkeypatch, program, word, line):
     assert error.kind == "unsupported_statement"
     assert error.line == line
     assert f"The word '{word}' is not supported" in str(error)
-    assert SEPARATE in str(error) and "manual 3.2.2.3" in str(error)
+    assert SEPARATE in str(error)
 
 
 @pytest.mark.parametrize(
@@ -94,7 +114,7 @@ def test_a_mistyped_axis_word_is_refused(monkeypatch, program, word):
     assert f"The word '{word}' is not supported" in str(error)
     assert NO_NAME in str(error)
     assert "Y20 instead of Y2O" in str(error)
-    assert SEPARATE not in str(error)
+    assert SEPARATE in str(error)
 
 
 @pytest.mark.parametrize("program, word", [("R10\nX1", "R10"), ("X1 Y", "Y"), ("Q7(1)", "Q7(1)"), ("_1", "_1")])
@@ -102,7 +122,20 @@ def test_a_word_that_is_no_valid_name_is_not_called(monkeypatch, program, word):
     error = refusal_on_both_paths(monkeypatch, program)
     assert error.kind == "unsupported_statement"
     assert f"The word '{word}' is not supported" in str(error)
-    assert NO_NAME in str(error) and "manual 4.2.1.2" in str(error)
+    assert NO_NAME in str(error) and "manual 3.15.5" in str(error) and "L100" in str(error)
+
+
+@pytest.mark.parametrize("program, word", [("M30B=-2", "M30B"), ("X10Y=20", "X10Y"), ('Q7="a"', "Q7")])
+def test_an_undeclared_target_that_starts_with_a_din_word_is_not_assigned(monkeypatch, program, word):
+    error = refusal_on_both_paths(monkeypatch, program)
+    assert error.kind == "unsupported_statement"
+    assert f"The word '{word}' is not supported" in str(error)
+    assert NO_VARIABLE in str(error) and "manual 3.15.5" in str(error)
+
+
+def test_the_first_refused_word_of_a_block_is_reported(monkeypatch):
+    error = refusal_on_both_paths(monkeypatch, "A1B A1B S1000 IC(2) IC(2)")
+    assert "The word 'A1B' is not supported" in str(error)
 
 
 @pytest.mark.parametrize("name", ["A1B", "X1A", "R1X", "N10G55", "X10Y20", "Y2O"])
@@ -154,6 +187,9 @@ def rows(program: str, **kwargs) -> list[dict]:
         ("X1 ;X10Y20", [{"X": 1.0, "comment": ";X10Y20"}]),
         # A closing parenthesis ends a word: real programs write these without a blank.
         ("G1 F100 Z=IC(-10)E=IC(2)", [{"gg01_motion": "G1", "F": 100.0, "Z": -10.0, "E": 2.0}]),
+        ('T="A"M6', [{"T": "A", "M": ["M6"]}]),
+        ("X1EX2 Y=1EX2", [{"X": 100.0, "Y": 100.0}]),
+        ("G0 X0\nR1=2 R2=R1 O=3 _1=4", [{"gg01_motion": "G0", "X": 0.0}]),
     ],
 )
 def test_separated_forms_still_run(stage1, program, expected):

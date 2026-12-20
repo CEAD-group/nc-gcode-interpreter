@@ -10,8 +10,8 @@
 use crate::errors::ParsingError;
 
 /// A name that can be called without being registered: its first two
-/// characters are letters or underscores (manual 3.15.5 and 4.2.1.2), or it
-/// is an L number (`L100`, manual 4.2.1.2).
+/// characters are letters or underscores (manual 3.15.5), or it is an L
+/// number (`L100`).
 pub(crate) fn is_callable_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     let starts_like_a_name = bytes.len() >= 2 && bytes[..2].iter().all(|b| b.is_ascii_alphabetic() || *b == b'_');
@@ -50,8 +50,8 @@ fn looks_like_mistyped_axis_word(name: &str) -> bool {
 }
 
 const SEPARATE_HINT: &str = "The words of a block must be separated by a space (N10 G55 instead of N10G55). \
-                             Words written together are not split: how the controller reads them (manual 3.2.2.3) \
-                             has not been verified.";
+                             Words written together are not split: how the controller reads them has not been \
+                             verified on a machine.";
 
 /// The error for words written without a blank between them (#140).
 pub(crate) fn unseparated_words_error(word: &str, line_no: usize, preview: String) -> ParsingError {
@@ -63,18 +63,51 @@ pub(crate) fn unseparated_words_error(word: &str, line_no: usize, preview: Strin
     }
 }
 
-/// The error for a call of `name`, written as `word`, that is neither a
-/// registered subprogram nor a callable name ([`is_callable_name`]). Calling
-/// it would silently drop the words it stands for.
-pub(crate) fn uncallable_name_error(name: &str, word: &str, line_no: usize, preview: String) -> ParsingError {
-    let not_a_call = "neither a registered subprogram nor a valid name, which starts with two letters or \
-                      underscores (manual 4.2.1.2)";
-    let hint = if is_word_run(name) {
-        format!("{SEPARATE_HINT} As one word it is {not_a_call}.")
-    } else if looks_like_mistyped_axis_word(name) {
-        format!("It is {not_a_call}. If it is an axis word, correct it (Y20 instead of Y2O).")
+/// Whether `name` starts with a complete DIN word: an address letter and a
+/// digit (`M30B`, `X10Y`, `N10G55`). Such a name is never a valid one.
+pub(crate) fn starts_with_a_din_word(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_digit()
+}
+
+/// What a name that is no valid name is used as.
+#[derive(Clone, Copy)]
+pub(crate) enum NameUse {
+    /// A bare word, called unless a subprogram of that name is registered.
+    Call,
+    /// The target of an assignment that nothing declares and that starts with a DIN word.
+    Assignment,
+}
+
+/// The error for `name`, written as `word`, that is no valid name and that
+/// nothing registers or declares. Reading it as a name would silently drop
+/// the words it stands for (`N10G55`, `M30B=-2`, `Y2O`).
+pub(crate) fn invalid_name_error(
+    name: &str,
+    word: &str,
+    used_as: NameUse,
+    line_no: usize,
+    preview: String,
+) -> ParsingError {
+    let not_a_name = match used_as {
+        NameUse::Call => {
+            "neither a registered subprogram nor a valid name, which starts with two letters or underscores \
+             (manual 3.15.5) or is an L number (L100)"
+        }
+        NameUse::Assignment => {
+            "neither a declared variable nor a valid name, which starts with two letters or underscores \
+             (manual 3.15.5)"
+        }
+    };
+    let hint = if !starts_with_a_din_word(name) {
+        format!("It is {not_a_name}.")
+    } else if looks_like_mistyped_axis_word(name) && !is_word_run(name) {
+        format!(
+            "{SEPARATE_HINT} As one word it is {not_a_name}. If it is an axis word with a typo, correct it \
+             (Y20 instead of Y2O)."
+        )
     } else {
-        format!("It is {not_a_call}.")
+        format!("{SEPARATE_HINT} As one word it is {not_a_name}.")
     };
     ParsingError::UnsupportedStatement {
         line_no,

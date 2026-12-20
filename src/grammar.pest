@@ -99,8 +99,9 @@ statement              =  {
 // spans the whole blank-delimited text and the interpreter refuses it when
 // the block runs. It is tried after every separated reading has failed,
 // which the word boundaries of value, g_command and m_command guarantee.
-// A word that ends with ")" is no DIN word: real programs follow it with
-// the next word (Z=IC(-10)E=IC(2)), and that keeps running.
+// A value in brackets or quotes ends its word unambiguously, so the next
+// word may follow it without a blank (Z=IC(-10)E=IC(2), T="A"M6): real
+// programs do that, and it keeps running.
 unseparated_words      = @{ din_word ~ (!(WHITESPACE | ";" | newline) ~ ANY)+ }
 din_word               = _{ ((ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ WHITESPACE* ~ "=" ~ WHITESPACE* ~ number) | (ASCII_ALPHA ~ number) }
 // Text that tokenises as one name (X10Y20, N10G55(1)) is a call: only the
@@ -245,8 +246,9 @@ value_none       =  { "" }
 // accepts X.5, Z-.5 and an explicit positive sign; at least one digit is
 // required, on either side of the decimal point. The exponent is written
 // <mantissa>EX<exponent> (8.2EX-3). Keep block numbers separate. A value
-// never runs into a letter: that is a word boundary (see unseparated_words).
-value            = @{ number ~ !ASCII_ALPHA }
+// never runs into a name character: that is a word boundary, as for
+// g_command and m_command (see unseparated_words).
+value            = @{ number ~ !(ASCII_ALPHA | "_") }
 number           = _{ ("+" | "-")? ~ (ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT*)? | "." ~ ASCII_DIGIT+) ~ (^"EX" ~ ("+" | "-")? ~ ASCII_DIGIT+)? }
 op               = _{
     op_add | op_sub | op_mul | op_div | op_int_div | op_mod
@@ -279,7 +281,7 @@ neg              =  { "-" }
 not_op           = @{ ^"NOT" ~ !(ASCII_ALPHANUMERIC | "_") }
 // A quoted string is an operand only of == and <> (manual 4.1.3.2).
 primary          =  { arith_fun | value | string_value | variable_array | variable | "(" ~ expression ~ ")" }
-integer          = @{ "-"? ~ ASCII_DIGIT+ ~ !ASCII_ALPHA } // Ensure integers are not followed by letters
+integer          = @{ "-"? ~ ASCII_DIGIT+ ~ !(ASCII_ALPHA | "_") } // A word boundary, like value
 // Any call-shaped name is accepted here; the interpreter dispatches on the
 // (case-insensitive) name and rejects unknown functions with line context.
 // Keeping the vocabulary out of the grammar means adding a function is a

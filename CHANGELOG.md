@@ -16,20 +16,30 @@ released to PyPI.
   controller. Both execution paths raise the same error, which names the
   word as written, for every form: `N10G55`, `N20G1X3`, `X10Y20`, a leading
   M word (`M3S1000`, `M30X5`), decimal, negative and leading-dot values
-  (`X10.5Y20.5`, `X-10Y-20`, `X.5Y1`), the `=` forms (`X=10Y=20`),
+  (`X10.5Y20.5`, `X-10Y-20`, `X.5Y1`), the `=` forms (`X=10Y=20`,
+  `X10Y=20`, `M30B=-2`), an underscore after a number (`X10_Y20`),
   lowercase, a frame instruction (`TRANS X10Y20`) and a word with
-  parentheses (`N10G55(1)`). `M3S1000` and `M30X5` were read
-  as two words; the others were called as a subprogram with a warning, so
-  their words had no effect, or gave a generic parse error. A word that ends
-  with a closing parenthesis still takes the next word without a blank
-  (`Z=IC(-10)E=IC(2)`).
+  parentheses (`N10G55(1)`). `M3S1000`, `M30X5`, `M30B=-2` and `X10_Y20`
+  were read as two words, and `X10Y=20` stored a variable `X10Y`; the others
+  were called as a subprogram with a warning, so their words had no effect,
+  or gave a generic parse error. A value in brackets or quotes ends its word
+  unambiguously, so the next word may still follow it without a blank
+  (`Z=IC(-10)E=IC(2)`, `T="A"M6`).
+- These forms are refused when their block runs, like every statement the
+  interpreter does not support. The forms that were a parse error
+  (`X10.5Y20.5`, `X=10Y=20`) stopped the whole program before; in a block
+  that never runs, such as the body of `IF 0`, they are now not refused.
 - A bare word is called only when it is a registered subprogram or a valid
-  name: one that starts with two letters or underscores (manual 3.15.5 and
-  4.2.1.2), or an L number such as `L100`. Any other word, with or without
-  arguments, is refused with an `unsupported_statement` error: an axis word
-  with a letter typo (`Y2O`), `R10`, a single letter. These were recorded as
-  subprogram calls. A registered subprogram takes precedence whatever its
-  name (`subprograms={"A1B": ...}`).
+  name: one that starts with two letters or underscores (manual 3.15.5), or
+  an L number such as `L100`. Any other word, with or without arguments, is
+  refused with an `unsupported_statement` error: an axis word with a letter
+  typo (`Y2O`), `R10`, a single letter. These were recorded as subprogram
+  calls. A registered subprogram takes precedence whatever its name
+  (`subprograms={"A1B": ...}`).
+- An assignment to a name that nothing declares and that starts with an
+  address letter and a digit (`M30B=-2`, `X10Y=20`, `Q7=5`) is refused with
+  the same error. Declared variables (`DEF REAL X1A`), R parameters, axes
+  and NC addresses are unchanged.
 
 ## [v0.4.5] - 2026-12-08
 

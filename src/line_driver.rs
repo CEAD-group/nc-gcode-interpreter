@@ -676,11 +676,12 @@ fn execute_decoded(
                         // the symbol key is the uppercased name (manual 3.3.2),
                         // and every name has exactly one type - a STRING
                         // variable must not silently become numeric.
+                        let written = key;
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
+                        state.note_assignment(&key, written, line.line_no, None)?;
                         output.record_variable_change(&key, *value);
                         record_tool_number(&key, *value, output);
-                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, *value);
                     }
                 }
@@ -773,12 +774,13 @@ fn execute_decoded(
                     }
                     None => {
                         state.warn_unsupported_address(key, line.line_no);
+                        let written = key;
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
+                        state.note_assignment(&key, written, line.line_no, None)?;
                         let local_value = increment_local(state, &key, value);
                         output.record_variable_change(&key, local_value);
                         record_tool_number(&key, local_value, output);
-                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, local_value);
                     }
                 }
@@ -1626,7 +1628,7 @@ mod tests {
         // a second call in a block: identical error on both paths
         assert_paths_agree("X1\nFOO BAR", false);
         // a word that is no callable name (#140): identical error on both paths
-        for program in ["X1\nY2O", "X1 Y", "R10\nX1", "X1\nQ7(1)", "X1\nA1B ;c"] {
+        for program in ["X1 Y", "X1\n_1", "X1\n_2(1) ;c"] {
             assert_paths_agree(program, false);
             let _guard = env_lock();
             for stage1 in [false, true] {
@@ -1686,6 +1688,12 @@ mod tests {
             ("L100P3", "L100P3"),
             ("TRANS X10Y20", "X10Y20"),
             ("ATRANS X1.5Z2", "X1.5Z2"),
+            ("X1\nY2O", "Y2O"),
+            ("M30B=-2", "M30B"),
+            ("G1X=5", "G1X"),
+            ("X1_OFS=5", "X1_OFS"),
+            ("N10_X5", "N10_X5"),
+            ("X10_Y20", "X10_Y20"),
         ] {
             let message = unseparated_refusal(program);
             assert!(
@@ -1711,9 +1719,11 @@ mod tests {
 
     #[test]
     fn random_unseparated_words_are_refused_on_both_paths() {
-        // DIN words joined with and without a blank: one missing blank
-        // refuses the block, with the same error on both paths.
-        let words = ["X5", "Y-3.5", "Z.5", "A+2", "x7", "M3", "G1", "G90", "S1000", "F100"];
+        // Words joined with and without a blank: one missing blank after a
+        // DIN word refuses the block, with the same error on both paths.
+        let words = [
+            "X5", "Y-3.5", "Z.5", "A+2", "x7", "M3", "G1", "G90", "S1000", "F100", "X=5", "Y=-2", "E=IC(1)",
+        ];
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
         let mut next = |bound: usize| {
             seed ^= seed << 13;
@@ -1728,7 +1738,8 @@ mod tests {
             for _ in 0..1 + next(4) {
                 if !line.is_empty() {
                     if next(3) == 0 {
-                        joined = true;
+                        // A value in brackets ends its word without a blank.
+                        joined |= !line.ends_with(')');
                     } else {
                         line.push(' ');
                     }
