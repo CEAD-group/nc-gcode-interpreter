@@ -16,7 +16,16 @@ released to PyPI.
   ran before and now raises as well; raise the limit for such a program.
 - A `loop_limit` error names its line (#179): `NcError.line` and `line_text`
   hold the line of the `FOR`, `WHILE`, `LOOP` or `REPEAT` statement, or of the
-  backward jump, and the message ends with them. They were `None` before.
+  backward jump. They were `None` before. The message names them and the
+  parameter to raise: `Loop limit of 10000 reached on line 1: FOR I=1 TO 10000
+  (raise iteration_limit to allow more passes)`.
+
+### Changed
+
+- `iteration_limit=0` is refused (#179) with `NcError` of kind
+  `invalid_input` on `nc_to_dataframe`, `nc_to_batches` and `nc_to_rows`, and
+  with an error from the command line (`--iteration_limit 0`). It stopped
+  every loop before or after its first pass, depending on the execution path.
 
 ## [v0.4.5] - 2026-12-08
 

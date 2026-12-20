@@ -4331,11 +4331,7 @@ fn interpret_block_number(element: Pair<Rule>, output: &mut Output) {
 }
 fn get_error_context(pair: &Pair<Rule>, state: &State) -> (usize, String) {
     let (line_no, _) = pair.line_col();
-    let preview = state
-        .get_line(line_no)
-        .unwrap_or("(could not retrieve line)")
-        .to_string();
-    (line_no, preview)
+    (line_no, state.line_preview(line_no))
 }
 
 fn annotate_error(pair: &Pair<Rule>, context: &str, message: String, state: &State) -> ParsingError {

@@ -10,7 +10,8 @@ pub fn fresh_state(input: &str) -> State {
         10_000,
         axis_index_map(),
         allow_undefined(),
-    );
+    )
+    .expect("valid limit");
     state.set_input(input);
     state
 }

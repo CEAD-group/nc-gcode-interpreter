@@ -517,6 +517,13 @@ impl State {
         Some(&input[start..end])
     }
 
+    /// The text of a line for an error message, with the one fallback for a line that is not there.
+    pub(crate) fn line_preview(&self, line_no: usize) -> String {
+        self.get_line(line_no)
+            .unwrap_or("(could not retrieve line)")
+            .to_string()
+    }
+
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
         self.axis_identifiers.contains(&key.to_uppercase())
@@ -1294,7 +1301,7 @@ impl PassCounter {
             return Err(ParsingError::LoopLimit {
                 limit: state.iteration_limit.to_string(),
                 line_no,
-                preview: state.get_line(line_no).unwrap_or("").to_string(),
+                preview: state.line_preview(line_no),
             });
         }
         Ok(())

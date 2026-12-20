@@ -512,10 +512,7 @@ fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<
         ParsingError::ParsingContext {
             line_no,
             column: Some(column),
-            preview: state
-                .get_line(line_no)
-                .unwrap_or("(could not retrieve line)")
-                .to_string(),
+            preview: state.line_preview(line_no),
             context: "line parsing".to_string(),
             message: crate::interpreter::describe_parse_error(&e),
         }
@@ -714,10 +711,7 @@ fn execute_decoded(
                                 0.0
                             }
                             None => {
-                                let preview = state
-                                    .get_line(line.line_no)
-                                    .unwrap_or("(could not retrieve line)")
-                                    .to_string();
+                                let preview = state.line_preview(line.line_no);
                                 return Err(ParsingError::UndefinedVariable {
                                     line_no: line.line_no,
                                     preview,
@@ -860,10 +854,7 @@ fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::itera
             pest::error::LineColLocation::Pos(pos) => *pos,
             pest::error::LineColLocation::Span(start, _) => *start,
         };
-        let preview = state
-            .get_line(line_no)
-            .unwrap_or("(could not retrieve line)")
-            .to_string();
+        let preview = state.line_preview(line_no);
         ParsingError::ParsingContext {
             line_no,
             column: Some(col),
@@ -2049,21 +2040,36 @@ M30
         }
     }
 
+    /// Removes its environment variable on drop, so a failing test leaves none set.
+    struct EnvVar(&'static str);
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            std::env::set_var(name, value);
+            EnvVar(name)
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
     /// Run on one path with a small iteration limit, on a worker thread, so a
     /// loop that is not counted fails the test instead of hanging it.
     fn run_limited(program: &str, stage1: bool, vm: bool, limit: usize) -> Result<Table, ParsingError> {
-        std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
-        std::env::set_var("NC_VM", if vm { "1" } else { "0" });
+        let _stage1 = EnvVar::set("NC_STAGE1", if stage1 { "1" } else { "0" });
+        let _vm = EnvVar::set("NC_VM", if vm { "1" } else { "0" });
         let (sender, receiver) = std::sync::mpsc::channel();
         let source = program.to_string();
         std::thread::spawn(move || {
             let result = nc_to_table(&source, None, None, None, limit, false, None, false, None);
             let _ = sender.send(result.map(|(table, _)| table));
         });
-        let result = receiver.recv_timeout(std::time::Duration::from_secs(60));
-        std::env::remove_var("NC_STAGE1");
-        std::env::remove_var("NC_VM");
-        result.unwrap_or_else(|_| panic!("no result within 60 s, the iteration limit did not stop:\n{program}"))
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("no result within 20 s, the iteration limit did not stop:\n{program}"))
     }
 
     /// Every loop form stops at the iteration limit with the same error, at
@@ -2097,7 +2103,7 @@ M30
         for (program, error_line) in cases {
             let mut reference: Option<Table> = None;
             for min_bytes in ["0", "18446744073709551615"] {
-                std::env::set_var("NC_STREAM_MIN_BYTES", min_bytes);
+                let _min_bytes = EnvVar::set("NC_STREAM_MIN_BYTES", min_bytes);
                 for (stage1, vm) in [(false, false), (true, false), (false, true), (true, true)] {
                     let path = format!("stage1={stage1} vm={vm} min_bytes={min_bytes}, program:\n{program}");
                     match (run_limited(program, stage1, vm, 50), error_line) {
@@ -2121,7 +2127,20 @@ M30
                         (Err(error), _) => panic!("unexpected error {error}: {path}"),
                     }
                 }
-                std::env::remove_var("NC_STREAM_MIN_BYTES");
+            }
+        }
+    }
+
+    #[test]
+    fn an_iteration_limit_below_one_is_refused() {
+        let _guard = env_lock();
+        for (stage1, vm) in [(false, false), (true, false), (false, true)] {
+            match run_limited("G1 X1 F1\n", stage1, vm, 0) {
+                Err(ParsingError::InvalidInput { field, message }) => {
+                    assert_eq!(field, "iteration_limit");
+                    assert_eq!(message, "must be at least 1, got 0");
+                }
+                other => panic!("expected invalid_input, got {:?}", other.map(|_| ())),
             }
         }
     }

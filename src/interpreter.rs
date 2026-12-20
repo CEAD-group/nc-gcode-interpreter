@@ -108,7 +108,7 @@ pub fn nc_to_table_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     if let Some(name) = extensions.duplicate_subprogram() {
         return Err(ParsingError::with_context(
             0,
@@ -148,19 +148,26 @@ pub(crate) fn build_state(
     iteration_limit: usize,
     axis_index_map: Option<HashMap<String, usize>>,
     allow_undefined_variables: bool,
-) -> State {
+) -> Result<State, ParsingError> {
+    // A limit of 0 would stop every loop on its first pass; every entry point builds its state here.
+    if iteration_limit < 1 {
+        return Err(ParsingError::InvalidInput {
+            field: "iteration_limit".to_string(),
+            message: format!("must be at least 1, got {iteration_limit}"),
+        });
+    }
     // Use the override if provided, otherwise use the default identifiers
     let mut axis_identifiers: Vec<String> =
         axis_identifiers.unwrap_or_else(|| DEFAULT_AXIS_IDENTIFIERS.iter().map(|&s| s.to_string()).collect());
     if let Some(extra_axes) = extra_axes {
         axis_identifiers.extend(extra_axes);
     }
-    state::State::new(
+    Ok(state::State::new(
         axis_identifiers,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    )
+    ))
 }
 
 /// Install the curve flattener on the output when a tolerance was given
@@ -244,7 +251,7 @@ pub fn nc_to_row_stream_with_comment_rows(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     state.ext.omit_comment_rows = !comment_rows;
     let seed = apply_inputs(inputs, &mut state)?;
     let mut output = OutputRows::stream(sender);
@@ -370,7 +377,7 @@ pub fn nc_to_batch_stream_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     if let Some(name) = extensions.duplicate_subprogram() {
         return Err(ParsingError::with_context(
             0,
@@ -451,7 +458,7 @@ pub(crate) fn interpret_source(
                 pest::error::LineColLocation::Pos(pos) => *pos,
                 pest::error::LineColLocation::Span(start, _) => *start,
             };
-            let preview = state.get_line(line).unwrap_or("(could not retrieve line)").to_string();
+            let preview = state.line_preview(line);
             ParsingError::ParsingContext {
                 line_no: line,
                 column: Some(col),
@@ -847,7 +854,7 @@ mod interpret_speed {
 
         // interpret + materialize into a Vec<Row> collect sink (no table build)
         let start = Instant::now();
-        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true);
+        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true).expect("valid limit");
         let mut output = OutputRows::collect();
         interpret_file(&input, &mut state, &mut output).expect("interpret");
         let rows = output.finish().expect("finish");
@@ -907,7 +914,7 @@ mod tests {
         let ptr = program.as_ptr();
         let source = SourceText::from(program);
         assert_eq!(source.as_str().as_ptr(), ptr);
-        let mut state = build_state(None, None, 10000, None, false);
+        let mut state = build_state(None, None, 10000, None, false).expect("valid limit");
         state.set_source(source.clone());
         assert_eq!(state.get_line(2), Some("X10 Y="));
         assert_eq!(state.get_line(2).unwrap().as_ptr(), source.as_str()[14..].as_ptr());

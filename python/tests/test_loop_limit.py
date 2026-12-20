@@ -9,6 +9,8 @@ import sys
 import pytest
 
 LIMIT = 50
+# Seconds a child may take; a run takes well under one.
+TIMEOUT = 20
 
 # name -> (program, line of the loop_limit error, or the row count of a full run)
 CASES = {
@@ -68,6 +70,7 @@ for name, program in cases.items():
             results[f"{name} / {api}"] = ["rows", call(program), None]
         except NcError as error:
             results[f"{name} / {api}"] = [error.kind, error.line, error.line_text]
+            results[f"{name} / {api}"] += [str(error)] if error.line is None else []
 json.dump(results, sys.stdout)
 """
 
@@ -87,7 +90,7 @@ def test_loop_limit_on_every_execution_path(stage1, vm, stream):
         capture_output=True,
         text=True,
         env=env,
-        timeout=120,
+        timeout=TIMEOUT,
         check=True,
     )
     results = json.loads(child.stdout)
@@ -107,7 +110,38 @@ def test_default_limit_runs_a_loop_of_a_thousand_passes():
         input=json.dumps([10000, {"loop": "G1 F1\nFOR R1=1 TO 1000\nX=R1\nENDFOR\n"}]),
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=TIMEOUT,
         check=True,
     )
     assert set(map(tuple, json.loads(child.stdout).values())) == {("rows", 1001, None)}
+
+
+def test_the_message_names_the_parameter_to_raise():
+    from nc_gcode_interpreter import NcError, nc_to_dataframe
+
+    with pytest.raises(NcError) as info:
+        nc_to_dataframe("G1 F1\nFOR R1=1 TO 9\nX=R1\nENDFOR\n", iteration_limit=5)
+    assert str(info.value) == (
+        "Loop limit of 5 reached on line 2: FOR R1=1 TO 9"
+        " (raise iteration_limit to allow more passes)"
+    )
+
+
+@pytest.mark.parametrize(("stage1", "vm"), [("0", "0"), ("1", "0"), ("1", "1")])
+def test_an_iteration_limit_below_one_is_refused(stage1, vm):
+    env = {**os.environ, "NC_STAGE1": stage1, "NC_VM": vm}
+    programs = {"plain": "G1 X1 F1\n", "loop": "FOR R1=1 TO 2\nENDFOR\n"}
+    child = subprocess.run(
+        [sys.executable, "-c", CHILD],
+        input=json.dumps([0, programs]),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=TIMEOUT,
+        check=True,
+    )
+    results = json.loads(child.stdout)
+    assert len(results) == 6
+    message = "Invalid iteration_limit: must be at least 1, got 0"
+    for key, result in results.items():
+        assert result == ["invalid_input", None, None, message], key
