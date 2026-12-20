@@ -1905,6 +1905,51 @@ M30
         }
     }
 
+    /// The per-axis settings (#168) take the grammar; both paths agree on
+    /// their columns, final state and errors.
+    #[test]
+    fn per_axis_settings_agree_on_both_paths() {
+        for line in [
+            "JERKLIM[X]=150",
+            "ACC[X]=80 X1",
+            "VELOLIM[RA1]=50",
+            "FGREF[A]=10",
+            "ACCLIMA[X]=50",
+        ] {
+            assert!(
+                matches!(
+                    super::decode_line(line, 1, &mut Vec::new()),
+                    super::DecodeResult::NeedsGrammar
+                ),
+                "{line:?} must take the grammar"
+            );
+        }
+        for program in [
+            "G1 X0 F100\nJERKLIM[X]=150\nX1\nACC[RA1]=80 VELOLIM[Y]=50\nX2\nJERKLIM[X]=100\nX3",
+            "R1=40\nG1 F100 X0\nJERKLIM[X]=R1*2 X1\nacc[x]=R1+1\nX2",
+            "SOFT\nJERKLIM[X]=50\nG1 F100 X1\nBRISK\nX2\nDRIVE\nX3",
+            "X1\nFGREF[A]=10 ACC[A]=1 JERKLIM[A]=200 VELOLIM[A]=100\nA5",
+            "X1\nACC[X]=0",
+            "X1\nACC[X]=201",
+            "X1\nX2\nJERKLIM[X]=200.5",
+            "X1\nVELOLIM[X]=101",
+            "X1\nVELOLIM[Q7]=50",
+            "X1\nJERKLIM[F]=50",
+            "X1\nACC[SPI(1)]=50",
+            "X1\nVELOLIM[S1]=50",
+            "X1\nACC(S1)=50",
+            "X1\nACCLIMA[X]=50",
+            "X1\nJERKLIMA[X]=50\nX2",
+            "X1\nVELOLIMA[X]=50",
+            "X1\nR1=JERKLIM[X]",
+            "X1\nJERKLIM[X]=50\nR1=ACC[X]",
+            "X1\nACC[X]=SET(1,2)",
+        ] {
+            assert_paths_agree(program, true);
+            assert_paths_agree(program, false);
+        }
+    }
+
     #[test]
     fn decoder_declines_lines_the_grammar_reads_differently() {
         // #83: the decoder used to claim these with a meaning the grammar

@@ -12,6 +12,7 @@
 //!   variables, modal G groups and F. The G groups and F seed the first
 //!   output row; positions and frame seed only the internal state.
 
+use crate::axis_settings::{AxisSetting, AxisSettingValues, AxisValues};
 use crate::errors::ParsingError;
 use crate::frame::Matrix3;
 use crate::modal_groups::{classify_g_command, normalize_g_command, MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
@@ -59,7 +60,11 @@ pub struct StartState {
     /// machine-data default.
     pub fgroup: Option<String>,
     /// Reference radius per channel axis (the FGREF[<axis>] columns).
-    pub fgref: Vec<(String, f64)>,
+    pub fgref: AxisValues,
+    /// Percentage per channel axis (the ACC[<axis>], JERKLIM[<axis>] and VELOLIM[<axis>] columns).
+    pub acc: AxisValues,
+    pub jerklim: AxisValues,
+    pub velolim: AxisValues,
 }
 
 /// Everything applied before the main program, in order: `definitions`,
@@ -631,22 +636,24 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
             Value::Str(names.join(",")),
         ));
     }
-    for (axis, radius) in &start.fgref {
-        let field = format!("start['fgref']['{axis}']");
-        let axis = axis.trim().to_uppercase();
-        if !is_channel_axis(state, &axis) {
-            return Err(invalid(&field, &format!("{axis} is not a channel axis")));
+    for setting in AxisSetting::ALL {
+        for (axis, value) in start.axis_setting(setting) {
+            let field = format!("start['{}']['{axis}']", setting.spec().state_key);
+            let axis = axis.trim().to_uppercase();
+            if !is_channel_axis(state, &axis) {
+                return Err(invalid(&field, &format!("{axis} is not a channel axis")));
+            }
+            setting
+                .check_start_value(*value)
+                .map_err(|message| invalid(&field, &message))?;
+            let column = crate::output::intern_column(&setting.column(&axis));
+            seed.push((column, Value::Float(*value)));
         }
-        if !radius.is_finite() || *radius <= 0.0 {
-            return Err(invalid(&field, "the reference radius must be a number greater than 0"));
-        }
-        let column = crate::output::intern_column(&crate::output::fgref_column(&axis));
-        seed.push((column, Value::Float(*radius)));
     }
     Ok(seed)
 }
 
-/// FGROUP and FGREF take channel axes: configured axes other than N, F, S, D, T.
+/// FGROUP and the per-axis settings take channel axes: configured axes other than N, F, S, D, T.
 fn is_channel_axis(state: &State, axis: &str) -> bool {
     state.is_axis(axis) && !crate::state::NON_AXIS_ADDRESSES.contains(&axis)
 }
@@ -1016,6 +1023,48 @@ mod tests {
             },
             StartState {
                 fgref: vec![("A".into(), 0.0)],
+                ..StartState::default()
+            },
+        ] {
+            assert_eq!(run("X1", start(bad)).unwrap_err().kind(), "invalid_input");
+        }
+    }
+
+    #[test]
+    fn dynamics_overrides_seed_the_first_row_and_round_trip() {
+        let state = StartState {
+            acc: vec![("x".into(), 80.0)],
+            jerklim: vec![("X".into(), 150.0), ("Y".into(), 20.0)],
+            velolim: vec![("RA1".into(), 100.0)],
+            ..StartState::default()
+        };
+        let (table, end) = run("G0 X1\nJERKLIM[Y]=30 X2", start(state)).unwrap();
+        assert_eq!(floats(&table, "ACC[X]"), vec![Some(80.0), Some(80.0)]);
+        assert_eq!(floats(&table, "JERKLIM[Y]"), vec![Some(20.0), Some(30.0)]);
+        assert_eq!(floats(&table, "VELOLIM[RA1]"), vec![Some(100.0), Some(100.0)]);
+        assert_eq!(end.acc, vec![("X".to_string(), 80.0)]);
+        assert_eq!(end.jerklim, vec![("X".to_string(), 150.0), ("Y".to_string(), 30.0)]);
+        assert_eq!(end.velolim, vec![("RA1".to_string(), 100.0)]);
+        assert!(end.fgref.is_empty());
+        for bad in [
+            StartState {
+                acc: vec![("Q".into(), 50.0)],
+                ..StartState::default()
+            },
+            StartState {
+                acc: vec![("X".into(), 201.0)],
+                ..StartState::default()
+            },
+            StartState {
+                jerklim: vec![("X".into(), 0.0)],
+                ..StartState::default()
+            },
+            StartState {
+                velolim: vec![("X".into(), 101.0)],
+                ..StartState::default()
+            },
+            StartState {
+                velolim: vec![("S".into(), 50.0)],
                 ..StartState::default()
             },
         ] {

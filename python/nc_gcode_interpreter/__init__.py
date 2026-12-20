@@ -179,10 +179,11 @@ def nc_to_dataframe(
         ``feed`` (float; pass the control's default feed SD42110
         ``$SC_DEFAULT_FEED`` here), ``tool`` (str or number, the ``T`` column)
         ``transformation`` (e.g. ``"TRAORI"``), ``fgroup`` (the FGROUP value,
-        e.g. ``"X,A"``, or ``""`` for the machine-data default) and ``fgref``
-        (dict[str, float], reference radius per axis). The G groups, feed,
-        tool, transformation, FGROUP and FGREF fill the first output row where
-        the program does not set them; positions and frame only seed the
+        e.g. ``"X,A"``, or ``""`` for the machine-data default), ``fgref``
+        (dict[str, float], reference radius per axis) and ``acc``, ``jerklim``
+        and ``velolim`` (dict[str, float], percentage per axis). The G groups,
+        feed, tool, transformation, FGROUP, FGREF, ACC, JERKLIM and VELOLIM
+        fill the first output row where the program does not set them; positions and frame only seed the
         internal state. Its variables restore a snapshot: names no definition
         declared are created. A name in both ``variables`` and ``start`` is an
         error. Applied after ``variables``; a DEF in the main program
@@ -667,7 +668,8 @@ def nc_to_rows(
     Errors raise ``ValueError`` from ``next()`` when reached. After the
     iterator is exhausted, its ``state`` attribute holds the final
     interpreter state (axes, symbol_table, translation, fine_translation,
-    rotation, axis_scale, string_table, g_groups, feed, tool, transformation, fgroup, fgref).
+    rotation, axis_scale, string_table, g_groups, feed, tool, transformation, fgroup, fgref,
+    acc, jerklim, velolim).
 
     Example:
     --------
@@ -710,7 +712,7 @@ class _BatchIterator:
     capsule directly (polars >= 1.3), so no ``pyarrow`` is involved. After
     exhaustion its ``state`` attribute holds the final interpreter state (axes,
     symbol_table, translation, fine_translation, rotation, axis_scale, string_table, g_groups, feed, tool,
-    transformation, fgroup, fgref), like
+    transformation, fgroup, fgref, acc, jerklim, velolim), like
     the iterator returned by :func:`nc_to_rows`.
     """
 

@@ -4,6 +4,37 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Added
+
+- `ACC[<axis>]=<pct>`, `JERKLIM[<axis>]=<pct>` and `VELOLIM[<axis>]=<pct>`
+  are modal per-axis state, like `FGREF[<axis>]` (#168, manual 3.7.7,
+  4.14.11.2 and 4.14.11.1). Each programmed axis gets a forward-filled float
+  column named as programmed with the axis in upper case (`JERKLIM[X]`,
+  `ACC[RA1]`), placed after the `FGREF` columns. A column exists only when
+  the program or the start state sets it, and null means 100 %, the value
+  from machine data. The index is an axis name, so no `axis_index_map` entry
+  is needed; these statements used to need one, were then stored as an array
+  variable and never reached the output. The value may be an expression and
+  is checked after evaluation: 1 to 200 for `ACC` and `JERKLIM`, 1 to 100
+  for `VELOLIM`. A value outside the range is an error of the new kind
+  `value_out_of_range`, and an unknown axis or one of `N`, `F`, `S`, `D`, `T`
+  is an `unexpected_axis` error.
+  - `JERKLIM` acts only while `SOFT` is active. A motion block that runs
+    with a `JERKLIM` other than 100 while `BRISK` or `DRIVE` is active gives
+    a warning, once per axis and run, and the value stays in its column.
+    There is no warning while `gg21_accel_profile` is still null, because
+    the reset value is machine data.
+  - `unsupported_statement` errors instead of a silently dropped value: the
+    coupling variants `ACCLIMA`, `JERKLIMA` and `VELOLIMA` (manual 4.14.2.2),
+    the spindle forms `ACC[SPI(1)]`, `ACC[S1]` and `VELOLIM[S1]`, reading any
+    of them (`R1=JERKLIM[X]`), and `SET` or `REP` on them or on `FGREF`.
+  - The `start` input and the returned state carry them under the keys
+    `acc`, `jerklim` and `velolim`, each a dict of axis to percentage next
+    to `fgref`, so a run that resumes from a returned state keeps them. The
+    start values are checked against the same ranges.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added

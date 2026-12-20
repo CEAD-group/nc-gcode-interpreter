@@ -1,3 +1,4 @@
+use crate::axis_settings::{AxisSetting, AxisValues};
 use crate::errors::ParsingError;
 use crate::frame::{self, FrameKind, Matrix3, Plane};
 use crate::interpreter::SourceText;
@@ -58,7 +59,7 @@ const UNSUPPORTED_ADDRESSES: &[(&str, &str)] = &[
     ("K1", "CIP intermediate point (I1= J1= K1=)"),
 ];
 
-/// Addresses in the configured axis list that are not channel axes (FGROUP, FGREF).
+/// Addresses in the configured axis list that are not channel axes (FGROUP, the per-axis settings).
 pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 
 /// Which kind of output column an assignment key resolves to. Variables (which
@@ -68,7 +69,7 @@ pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 pub enum ColKind {
     Axis,
     Block,
-    /// Modal per-axis setting such as `FGREF[<axis>]`: forward-filled, never a variable.
+    /// Modal value such as FZ or a per-axis setting (`FGREF[<axis>]`): forward-filled, never a variable.
     Modal,
 }
 
@@ -198,9 +199,13 @@ pub struct State {
     /// The T and transformation column values at the end of the run.
     pub tool: Option<String>,
     pub transformation: Option<String>,
-    /// The FGROUP value and FGREF radii (axis, radius) at the end of the run.
+    /// The FGROUP value at the end of the run.
     pub fgroup: Option<String>,
-    pub fgref: Vec<(String, f64)>,
+    /// The per-axis settings (axis, value) at the end of the run, one field per `AxisSetting`.
+    pub fgref: AxisValues,
+    pub acc: AxisValues,
+    pub jerklim: AxisValues,
+    pub velolim: AxisValues,
 }
 
 pub(crate) struct SuppressedFrame {
@@ -272,9 +277,11 @@ impl State {
             if NON_AXIS_ADDRESSES.contains(&axis.as_str()) {
                 continue;
             }
-            let column = crate::output::fgref_column(&axis);
-            let interned = crate::output::intern_column(&column);
-            output_keys.insert(column, (ColKind::Modal, interned));
+            for setting in AxisSetting::ALL {
+                let column = setting.column(&axis);
+                let interned = crate::output::intern_column(&column);
+                output_keys.insert(column, (ColKind::Modal, interned));
+            }
         }
 
         let mut one_letter_keys = [None; 128];
@@ -328,6 +335,9 @@ impl State {
             transformation: None,
             fgroup: None,
             fgref: Vec::new(),
+            acc: Vec::new(),
+            jerklim: Vec::new(),
+            velolim: Vec::new(),
         }
     }
 
@@ -1242,6 +1252,9 @@ impl State {
             transformation: self.transformation.clone(),
             fgroup: self.fgroup.clone(),
             fgref: self.fgref.clone(),
+            acc: self.acc.clone(),
+            jerklim: self.jerklim.clone(),
+            velolim: self.velolim.clone(),
         }
     }
 }
@@ -1250,7 +1263,8 @@ impl State {
 /// numeric sub-tables keep their `f64` values; `string_table` carries the
 /// `DEF STRING` variables (a numeric sub-dict cannot hold them). The Python
 /// binding turns this into `{axes, symbol_table, translation, rotation,
-/// string_table, g_groups, feed, tool, transformation, fgroup, fgref}`.
+/// string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc,
+/// jerklim, velolim}`.
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // fields read only by the python-feature bindings, not the bin
 pub struct FinalState {
@@ -1277,6 +1291,10 @@ pub struct FinalState {
     pub tool: Option<String>,
     pub transformation: Option<String>,
     pub fgroup: Option<String>,
-    /// FGREF reference radius per axis, sorted by axis.
-    pub fgref: Vec<(String, f64)>,
+    /// The per-axis settings, sorted by axis: FGREF reference radius, then the
+    /// ACC, JERKLIM and VELOLIM percentages.
+    pub fgref: AxisValues,
+    pub acc: AxisValues,
+    pub jerklim: AxisValues,
+    pub velolim: AxisValues,
 }

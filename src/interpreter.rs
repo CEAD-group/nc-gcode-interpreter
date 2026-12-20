@@ -1061,6 +1061,145 @@ mod tests {
         );
     }
 
+    fn run_plain(src: &str) -> Result<(Table, State), ParsingError> {
+        nc_to_table(src, None, None, None, 10000, false, None, true, None)
+    }
+
+    /// ACC, JERKLIM and VELOLIM are modal per axis like FGREF (#168): one
+    /// forward-filled column per command and axis, never a variable.
+    #[test]
+    fn dynamics_overrides_are_modal_per_axis() {
+        let (table, state) = run_plain(
+            "X0
+JERKLIM[X]=150
+X1
+acc[ra1]=R1*2+80 VELOLIM[Y]=50
+JERKLIM[X]=R1+1
+X2
+",
+        )
+        .unwrap();
+        assert_eq!(
+            floats(&table, "JERKLIM[X]"),
+            &[None, Some(150.0), Some(150.0), Some(150.0), Some(1.0), Some(1.0)]
+        );
+        assert_eq!(
+            floats(&table, "ACC[RA1]")[2..],
+            [None, Some(80.0), Some(80.0), Some(80.0)]
+        );
+        assert_eq!(floats(&table, "VELOLIM[Y]")[3..], [Some(50.0), Some(50.0), Some(50.0)]);
+        assert!(!state
+            .symbol_table
+            .keys()
+            .any(|k| k.starts_with("ACC") || k.starts_with("JERKLIM") || k.starts_with("VELOLIM")));
+        assert_eq!(state.acc, vec![("RA1".to_string(), 80.0)]);
+        assert_eq!(state.jerklim, vec![("X".to_string(), 1.0)]);
+        assert_eq!(state.velolim, vec![("Y".to_string(), 50.0)]);
+        let names = column_names(&table);
+        let at = names.iter().position(|n| *n == "ACC[RA1]").unwrap();
+        assert_eq!(names[at..at + 3], ["ACC[RA1]", "JERKLIM[X]", "VELOLIM[Y]"]);
+        // A program that sets none of them gets no such column.
+        let (table, _) = run_plain("X0\nFGREF[A]=1\n").unwrap();
+        assert_eq!(column_names(&table), ["X", "FGREF[A]"]);
+    }
+
+    /// An axis_index_map entry does not turn the overrides into indexed variables.
+    #[test]
+    fn dynamics_overrides_ignore_axis_index_map() {
+        let map = HashMap::from([("X".to_string(), 1)]);
+        let (table, state) = nc_to_table(
+            "JERKLIM[X]=150 ACC[X]=80 VELOLIM[X]=50\nX1\n",
+            None,
+            None,
+            None,
+            10000,
+            false,
+            Some(map),
+            false,
+            None,
+        )
+        .expect("program should interpret");
+        for (column, value) in [("JERKLIM[X]", 150.0), ("ACC[X]", 80.0), ("VELOLIM[X]", 50.0)] {
+            assert_eq!(floats(&table, column), &[Some(value), Some(value)]);
+        }
+        assert!(!state.symbol_table.keys().any(|k| k.ends_with("[1]")));
+    }
+
+    #[test]
+    fn dynamics_overrides_check_their_range() {
+        for ok in [
+            "ACC[X]=1",
+            "ACC[X]=200",
+            "JERKLIM[X]=1",
+            "JERKLIM[X]=200",
+            "VELOLIM[X]=1",
+            "VELOLIM[X]=100",
+        ] {
+            run_plain(ok).unwrap_or_else(|err| panic!("{ok}: {err}"));
+        }
+        for (bad, max) in [
+            ("ACC[X]=0", 200.0),
+            ("ACC[X]=201", 200.0),
+            ("JERKLIM[X]=0.5", 200.0),
+            ("JERKLIM[X]=R1+201", 200.0),
+            ("VELOLIM[X]=0", 100.0),
+            ("VELOLIM[X]=101", 100.0),
+            ("ACC[X]=-50", 200.0),
+        ] {
+            let err = run_plain(&format!("X1\n{bad}\n")).expect_err(bad);
+            assert!(
+                matches!(err, ParsingError::ValueOutOfRange { min, max: limit, .. } if min == 1.0 && limit == max),
+                "{bad}: {err:?}"
+            );
+            assert_eq!(err.kind(), "value_out_of_range");
+            assert_eq!(err.location().unwrap().line, 2, "{bad}");
+        }
+        // FGREF has no range.
+        run_plain("FGREF[A]=1000").unwrap();
+    }
+
+    #[test]
+    fn dynamics_overrides_reject_other_forms() {
+        let kind_of = |src: &str| {
+            let err = run_plain(src).expect_err(src);
+            assert_eq!(err.location().map(|at| at.line), Some(1), "{src}: {err}");
+            err.kind()
+        };
+        for src in [
+            "ACC[Q7]=50",
+            "JERKLIM[F]=50",
+            "VELOLIM[N]=50",
+            "JERKLIM[S1]=50",
+            "ACC[1]=50",
+            "ACC[X,Y]=50",
+        ] {
+            assert_eq!(kind_of(src), "unexpected_axis", "{src}");
+        }
+        for src in [
+            // Coupling variants (manual 4.14.2.2).
+            "ACCLIMA[X]=50",
+            "JERKLIMA[X]=50",
+            "velolima[X]=50",
+            "R1=ACCLIMA[X]",
+            // Spindle forms.
+            "ACC[SPI(1)]=50",
+            "ACC[S1]=50",
+            "VELOLIM[S]=50",
+            "VELOLIM[SPI(2)]=50",
+            // Reads.
+            "R1=JERKLIM[X]",
+            "R1=ACC[X]+1",
+            "X=VELOLIM[X]",
+            // Array forms.
+            "ACC[X]=SET(50,60)",
+            "JERKLIM[X]=REP(50)",
+        ] {
+            assert_eq!(kind_of(src), "unsupported_statement", "{src}");
+        }
+        // The spindle form with parentheses is no statement of the grammar.
+        assert_eq!(kind_of("ACC(S1)=50"), "parse_context");
+    }
+
     /// $AA_IW[<axis>] / $AA_IM[<axis>] read the interpreted actual position
     /// (work / machine coordinates): the real-world layer loop
     /// `REPEAT ... UNTIL $AA_IW[Z] > H` must terminate instead of reading an

@@ -3,6 +3,7 @@
 extern crate pest_derive;
 mod types;
 
+mod axis_settings;
 mod errors;
 pub mod flatten;
 mod frame;
@@ -67,6 +68,7 @@ mod python_bindings {
     }
     use std::sync::{mpsc, Mutex};
 
+    use crate::axis_settings::{AxisSetting, AxisSettingValues};
     use crate::errors::ErrorLocation;
     use crate::interpreter::{nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows, SourceText};
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
@@ -177,11 +179,13 @@ mod python_bindings {
         dict.set_item("tool", state.tool.clone())?;
         dict.set_item("transformation", state.transformation.clone())?;
         dict.set_item("fgroup", state.fgroup.clone())?;
-        let fgref = PyDict::new(py);
-        for (axis, radius) in &state.fgref {
-            fgref.set_item(axis, radius)?;
+        for setting in AxisSetting::ALL {
+            let values = PyDict::new(py);
+            for (axis, value) in state.axis_setting(setting) {
+                values.set_item(axis, value)?;
+            }
+            dict.set_item(setting.spec().state_key, values)?;
         }
-        dict.set_item("fgref", fgref)?;
         Ok(dict)
     }
 
@@ -245,6 +249,10 @@ mod python_bindings {
         let mut state = StartState::default();
         for (key, value) in start.iter() {
             let key: String = key.extract()?;
+            if let Some(setting) = AxisSetting::from_state_key(&key) {
+                *state.axis_setting_mut(setting) = number_items(&value, &key)?;
+                continue;
+            }
             match key.as_str() {
                 "axes" => state.axes = number_items(&value, &key)?,
                 "translation" => state.translation = number_items(&value, &key)?,
@@ -280,7 +288,6 @@ mod python_bindings {
                         .extract::<Option<String>>()
                         .map_err(|_| input_error("start['fgroup'] must be a str or None".to_string()))?
                 }
-                "fgref" => state.fgref = number_items(&value, &key)?,
                 "rotation" => {
                     let rows = value
                         .extract::<Vec<Vec<f64>>>()
@@ -296,7 +303,8 @@ mod python_bindings {
                 }
                 other => {
                     return Err(input_error(format!(
-                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
+                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, {})",
+                        crate::axis_settings::state_keys()
                     )))
                 }
             }
@@ -929,7 +937,7 @@ mod python_bindings {
         }
 
         /// The final interpreter state
-        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref}`), available once
+        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc, jerklim, velolim}`), available once
         /// the iterator is exhausted.
         #[getter]
         fn state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -1168,7 +1176,7 @@ mod python_bindings {
         }
 
         /// The final interpreter state
-        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref}`), available once
+        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc, jerklim, velolim}`), available once
         /// the iterator is exhausted.
         #[getter]
         fn state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {

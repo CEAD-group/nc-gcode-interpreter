@@ -80,8 +80,8 @@ def nc_to_batches(
 
     The returned iterator exposes ``state`` (dict with ``axes``,
     ``symbol_table``, ``translation``, ``fine_translation``, ``rotation``, ``axis_scale``, ``string_table``,
-    ``g_groups``, ``feed``, ``tool``, ``transformation``, ``fgroup`` and
-    ``fgref``) once
+    ``g_groups``, ``feed``, ``tool``, ``transformation``, ``fgroup``,
+    ``fgref``, ``acc``, ``jerklim`` and ``velolim``) once
     exhausted, and
     - when ``include_variables`` is set - ``variable_events`` (an Arrow batch of
     ``row_idx`` / ``name_id`` / ``value``) and ``variable_names`` (list[str]),

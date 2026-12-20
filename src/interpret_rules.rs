@@ -1,3 +1,4 @@
+use crate::axis_settings::AxisSetting;
 use crate::errors::ParsingError;
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
@@ -267,13 +268,13 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
             if let Some(value) = read_actual_position_sysvar(&inner_pair, state)? {
                 return Ok(value);
             }
-            if is_fgref(&inner_pair) {
+            if let Some(word) = axis_setting_word(&inner_pair, state)? {
                 // The value lives only in the output rows, and the control default before the first write is not known.
                 return Err(ParsingError::UnsupportedStatement {
                     line_no,
                     preview,
                     statement: format!("Reading {}", inner_pair.as_str().trim()),
-                    hint: "FGREF can be set but not read back.".to_string(),
+                    hint: format!("{} can be set but not read back.", word.spec().command),
                 });
             }
             interpret_variable_array(inner_pair, state).and_then(|keys| {
@@ -1804,24 +1805,61 @@ fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(
     Ok(Some(presets))
 }
 
-/// The output key of an `FGREF[<axis>]` assignment target, `None` when the
-/// array is not FGREF. The index is an axis name, resolved without
-/// `axis_index_map`: the reference radius is kept per axis, not as an array
-/// variable. The interpreter does not know which axes are rotary, so any
-/// configured axis is accepted.
-fn fgref_target(pair: &Pair<Rule>, state: &State) -> Result<Option<String>, ParsingError> {
-    let mut inner = pair.clone().into_inner();
-    let (Some(name), Some(indices)) = (inner.next(), inner.next()) else {
+/// The per-axis setting an array reference names (`FGREF`, `ACC`, `JERKLIM`,
+/// `VELOLIM`), `None` for any other array. The coupling variants (`ACCLIMA`,
+/// ...) are refused here, for reads and writes alike.
+fn axis_setting_word(pair: &Pair<Rule>, state: &State) -> Result<Option<AxisSetting>, ParsingError> {
+    let Some(name) = pair.clone().into_inner().next() else {
         return Ok(None);
     };
-    if name.as_rule() != Rule::identifier || !name.as_str().eq_ignore_ascii_case("FGREF") {
+    if name.as_rule() != Rule::identifier {
         return Ok(None);
     }
-    let index: Vec<Pair<Rule>> = indices.into_inner().collect();
+    if let Some(setting) = AxisSetting::from_coupling_command(name.as_str()) {
+        let (line_no, preview) = get_error_context(pair, state);
+        return Err(ParsingError::UnsupportedStatement {
+            line_no,
+            preview,
+            statement: name.as_str().to_uppercase(),
+            hint: format!(
+                "It limits a following axis of an axis coupling, and couplings are not modelled. Only {}[<axis>] is interpreted.",
+                setting.spec().command
+            ),
+        });
+    }
+    Ok(AxisSetting::from_command(name.as_str()))
+}
+
+/// The setting and output key of a per-axis setting assignment target such
+/// as `FGREF[<axis>]`, `None` when the array is no such setting. The index is
+/// an axis name, resolved without `axis_index_map`: the value is kept per
+/// axis, not as an array variable. The interpreter does not know the axis
+/// types, so any configured channel axis is accepted.
+fn axis_setting_target(pair: &Pair<Rule>, state: &State) -> Result<Option<(AxisSetting, String)>, ParsingError> {
+    let Some(setting) = axis_setting_word(pair, state)? else {
+        return Ok(None);
+    };
+    let spec = setting.spec();
+    let index: Vec<Pair<Rule>> = pair
+        .clone()
+        .into_inner()
+        .nth(1)
+        .into_iter()
+        .flat_map(Pair::into_inner)
+        .collect();
     let axis = match index.as_slice() {
         [single] => single.as_str().trim().to_uppercase(),
         _ => String::new(),
     };
+    if spec.spindle_form && is_spindle_designator(&axis) {
+        let (line_no, preview) = get_error_context(pair, state);
+        return Err(ParsingError::UnsupportedStatement {
+            line_no,
+            preview,
+            statement: format!("The spindle form {}", pair.as_str().trim()),
+            hint: "Spindles are not modelled. Only the form for a channel axis is interpreted.".to_string(),
+        });
+    }
     if !is_channel_axis(&axis, state) {
         let (line_no, preview) = get_error_context(pair, state);
         return Err(ParsingError::UnexpectedAxis {
@@ -1831,21 +1869,22 @@ fn fgref_target(pair: &Pair<Rule>, state: &State) -> Result<Option<String>, Pars
             preview,
         });
     }
-    Ok(Some(crate::output::fgref_column(&axis)))
+    Ok(Some((setting, setting.column(&axis))))
 }
 
 /// Whether `axis` (uppercase) names a channel axis. The configured axis list
-/// also holds the addresses N, F, S, D and T, which FGROUP and FGREF reject.
+/// also holds the addresses N, F, S, D and T, which FGROUP and the per-axis
+/// settings reject.
 fn is_channel_axis(axis: &str, state: &State) -> bool {
     state.is_axis(axis) && !crate::state::NON_AXIS_ADDRESSES.contains(&axis)
 }
 
-/// Whether an array reference names FGREF.
-fn is_fgref(pair: &Pair<Rule>) -> bool {
-    pair.clone()
-        .into_inner()
-        .next()
-        .is_some_and(|name| name.as_rule() == Rule::identifier && name.as_str().eq_ignore_ascii_case("FGREF"))
+/// Whether an index (uppercase) names a spindle: `S`, `S<n>` or `SPI(<n>)`.
+fn is_spindle_designator(index: &str) -> bool {
+    index.starts_with("SPI(")
+        || index
+            .strip_prefix('S')
+            .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The text between the brackets of an array reference, for error messages.
@@ -2010,9 +2049,20 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                     format!("{name} is a read-only actual position; it cannot be assigned"),
                 ));
             }
-            if let Some(key) = fgref_target(&variable_pair, state)? {
+            if let Some((setting, key)) = axis_setting_target(&variable_pair, state)? {
                 // A modal per-axis setting, not a variable: it reaches only the output row.
                 let value = evaluate_expression(expression_pair, state)?;
+                if let Some((min, max)) = setting.violated_range(value) {
+                    return Err(ParsingError::ValueOutOfRange {
+                        line_no: element_line_no,
+                        preview: element_preview,
+                        name: key,
+                        quantity: setting.spec().quantity.to_string(),
+                        value,
+                        min,
+                        max,
+                    });
+                }
                 return Ok((key, Some(value)));
             }
             let keys = interpret_variable_array(variable_pair, state)?;
@@ -2745,7 +2795,18 @@ fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut S
     let error =
         |message: String| ParsingError::with_context(line_no, preview.clone(), "array assignment".to_string(), message);
     let mut parts = element.into_inner();
-    let mut target = parts.next().expect("assignment_multi has a target").into_inner();
+    let target = parts.next().expect("assignment_multi has a target");
+    if let Some(setting) = axis_setting_word(&target, state)? {
+        // Not an array: SET or REP would store the values as variables and drop the setting.
+        let command = setting.spec().command;
+        return Err(ParsingError::UnsupportedStatement {
+            line_no,
+            preview,
+            statement: format!("SET or REP on {command}"),
+            hint: format!("{command} takes one value per axis: {command}[<axis>]=<value>."),
+        });
+    }
+    let mut target = target.into_inner();
     let name = interpret_identifier(target.next().expect("variable_array has a name"))?;
     let indices = interpret_indices(target.next().expect("variable_array has indices"), state)?;
     let mut position: Vec<usize> = indices.iter().map(|i| *i as usize).collect();
