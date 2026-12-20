@@ -118,6 +118,9 @@ MISPLACED = {
     "inside_a_loop": ("R1=0\nWHILE R1<1\n" + BOM + "G1 X1 F100\nR1=R1+1\nENDWHILE\n", 3, 1),
     "before_an_opener": ("R1=1\n" + BOM + "IF R1==1\nG1 X1 F100\nENDIF\n", 2, 1),
     "before_a_closer": ("R1=1\nIF R1==1\nG1 X1 F100\n" + BOM + "ENDIF\n", 4, 1),
+    "after_a_block_number_before_an_opener": ("R1=1\nN10 " + BOM + "IF R1==1\nG1 X1 F1\nENDIF\n", 2, 5),
+    "after_a_block_number_before_a_closer": ("R1=1\nIF R1==1\nG1 X1 F1\nN20 " + BOM + "ENDIF\n", 4, 5),
+    "after_a_mark_in_a_string": ('MSG("' + BOM + '") ' + BOM + "G1 X1\n", 1, 10),
     "before_else": ("R1=1\nIF R1==1\nG1 X1 F100\n" + BOM + "ELSE\nX2\nENDIF\n", 4, 1),
 }
 
@@ -158,6 +161,22 @@ def test_a_misplaced_mark_in_a_definition_file_is_named(tmp_path):
 
 def test_a_mark_in_a_comment_is_text(stage1):
     assert frame("G1 X1 F100 ; " + BOM + "note\n")["X"].to_list() == [1.0]
+
+
+def test_an_error_beside_a_mark_in_a_comment_does_not_name_it(stage1, tmp_path):
+    # The mark in the comment is text; the cause is the empty value.
+    with pytest.raises(NcError) as raised:
+        frame("G1 X= ; " + BOM + "\n")
+    assert raised.value.line == 1
+    assert "byte order mark" not in str(raised.value)
+
+    definitions = "DEF NCK REAL A= ; " + BOM + "\n"
+    path = tmp_path / "mgud.def"
+    path.write_text(definitions, encoding="utf-8")
+    for given in (definitions, path):
+        with pytest.raises(NcError) as raised:
+            nc_to_dataframe("G1 X1 F100", definitions=[given])
+        assert "byte order mark" not in str(raised.value)
 
 
 def test_an_error_on_a_line_without_a_mark_does_not_name_one(stage1):

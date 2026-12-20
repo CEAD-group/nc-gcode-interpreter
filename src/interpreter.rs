@@ -516,9 +516,24 @@ pub(crate) fn syntax_message(error: &pest::error::Error<Rule>, line: Option<&str
     }
 }
 
-/// Names a U+FEFF in `line`: it has zero width, so the line looks valid when shown (#141).
+/// The 1-based column, in characters, of the first U+FEFF in the code of
+/// `line`. A mark inside a string or the comment is text and is not counted.
+pub(crate) fn code_byte_order_mark(line: &str) -> Option<usize> {
+    let mut in_string = false;
+    for (index, c) in line.chars().enumerate() {
+        match c {
+            '"' => in_string = !in_string,
+            ';' if !in_string => return None,
+            '\u{FEFF}' if !in_string => return Some(index + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Names a U+FEFF in the code of `line`: it has zero width, so the line looks valid when shown (#141).
 pub(crate) fn byte_order_mark_note(line: &str) -> Option<String> {
-    let column = line.chars().position(|c| c == '\u{FEFF}')? + 1;
+    let column = code_byte_order_mark(line)?;
     Some(format!(
         "The line holds a byte order mark (U+FEFF) at column {column}, a character that is not displayed. \
          Only one mark at the very start of the text is skipped"
@@ -990,6 +1005,21 @@ mod tests {
         // execution order (line 1, then the jump target line 4).
         let table = interpret_with_line_numbers("N10 X1\nGOTOF 40\nN30 X999\nN40 X4\n");
         assert_eq!(ints(&table, "line_no"), &[Some(1), Some(4)]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_counts_only_in_code() {
+        for (line, column) in [
+            ("\u{FEFF}G1", Some(1)),
+            ("N10 \u{FEFF}IF R1==1", Some(5)),
+            ("MSG(\"\u{FEFF}\") \u{FEFF}G1 X1", Some(10)),
+            ("MSG(\"a;b\") \u{FEFF}G1", Some(12)),
+            ("MSG(\"\u{FEFF}\")", None),
+            ("G1 X= ; \u{FEFF}", None),
+            ("G1 X1", None),
+        ] {
+            assert_eq!(code_byte_order_mark(line), column, "{line:?}");
+        }
     }
 
     #[test]
