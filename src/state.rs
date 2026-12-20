@@ -234,15 +234,6 @@ impl State {
             translation.insert(axis.clone(), 0.0);
         }
 
-        // Validate axis_index_map if provided
-        if let Some(map) = &axis_index_map {
-            for axis in map.keys() {
-                if !axis_identifiers.contains(&axis.to_uppercase()) {
-                    panic!("Axis '{}' in axis_index_map is not a valid axis", axis);
-                }
-            }
-        }
-
         // Pre-resolve every output-column key to its interned &'static str
         // once, up front. Axis identifiers are case-insensitive on lookup, so
         // the registry is keyed by the uppercased name.

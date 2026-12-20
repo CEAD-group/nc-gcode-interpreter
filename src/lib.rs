@@ -23,7 +23,7 @@ pub use line_driver::experiments;
 
 #[cfg(feature = "python")]
 mod python_bindings {
-    use pyo3::exceptions::PyValueError;
+    use pyo3::exceptions::{PyRuntimeError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::pybacked::PyBackedStr;
     use pyo3::types::PyCapsule;
@@ -91,6 +91,28 @@ mod python_bindings {
          error (a list of dicts), None for other kinds. \
          `str(err)` is the full formatted message as before."
     );
+
+    /// Join the interpreter thread, turning a panic into an exception so a
+    /// crashed run never looks like a program without rows (#170).
+    fn join_worker(handle: Option<std::thread::JoinHandle<()>>) -> PyResult<()> {
+        let Some(handle) = handle else { return Ok(()) };
+        handle.join().map_err(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            PyRuntimeError::new_err(format!("the interpreter thread panicked: {message}"))
+        })
+    }
+
+    /// Test hook: NC_TEST_WORKER_PANIC=1 makes the worker panic, so the tests
+    /// can check that a crashed run raises (#170).
+    fn panic_if_requested() {
+        if std::env::var_os("NC_TEST_WORKER_PANIC").is_some() {
+            panic!("NC_TEST_WORKER_PANIC is set");
+        }
+    }
 
     /// An error crossing the worker channel: the formatted message, the stable
     /// error-kind discriminator, and the structured location, so the consuming
@@ -476,6 +498,7 @@ mod python_bindings {
         let handle = std::thread::Builder::new()
             .name("nc-interpreter".to_string())
             .spawn(move || {
+                panic_if_requested();
                 let outcome = nc_to_row_stream_with_comment_rows(
                     input,
                     Some(&inputs),
@@ -601,6 +624,7 @@ mod python_bindings {
         let handle = std::thread::Builder::new()
             .name("nc-interpreter".to_string())
             .spawn(move || {
+                panic_if_requested();
                 let outcome = nc_to_batch_stream_with(
                     input,
                     Some(&inputs),
@@ -833,20 +857,18 @@ mod python_bindings {
                 match py.detach(move || receiver.recv()) {
                     Ok(Ok(state)) => self.state = Some(state),
                     Ok(Err(info)) => {
-                        self.join();
+                        // The interpreter's own error explains the run; a panic cannot follow it.
+                        let _ = self.join();
                         return Err(info.into_pyerr(py));
                     }
                     Err(_) => {}
                 }
             }
-            self.join();
-            Ok(())
+            self.join()
         }
 
-        fn join(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
+        fn join(&mut self) -> PyResult<()> {
+            join_worker(self.handle.take())
         }
     }
 
@@ -1042,7 +1064,8 @@ mod python_bindings {
                     self.result = None;
                     self.events = None;
                     let _ = py;
-                    self.join();
+                    // The provider's exception supersedes whatever the worker did after it.
+                    let _ = self.join();
                     Err(error)
                 }
             }
@@ -1054,7 +1077,8 @@ mod python_bindings {
                 match py.detach(move || receiver.recv()) {
                     Ok(Ok(state)) => self.state = Some(state),
                     Ok(Err(info)) => {
-                        self.join();
+                        // The interpreter's own error explains the run; a panic cannot follow it.
+                        let _ = self.join();
                         return Err(info.into_pyerr(py));
                     }
                     Err(_) => {}
@@ -1070,14 +1094,11 @@ mod python_bindings {
                     self.variable_events = Some(ev);
                 }
             }
-            self.join();
-            Ok(())
+            self.join()
         }
 
-        fn join(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
+        fn join(&mut self) -> PyResult<()> {
+            join_worker(self.handle.take())
         }
     }
 

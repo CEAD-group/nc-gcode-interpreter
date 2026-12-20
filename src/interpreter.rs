@@ -108,7 +108,7 @@ pub fn nc_to_table_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     if let Some(name) = extensions.duplicate_subprogram() {
         return Err(ParsingError::with_context(
             0,
@@ -148,19 +148,33 @@ pub(crate) fn build_state(
     iteration_limit: usize,
     axis_index_map: Option<HashMap<String, usize>>,
     allow_undefined_variables: bool,
-) -> State {
+) -> Result<State, ParsingError> {
     // Use the override if provided, otherwise use the default identifiers
     let mut axis_identifiers: Vec<String> =
         axis_identifiers.unwrap_or_else(|| DEFAULT_AXIS_IDENTIFIERS.iter().map(|&s| s.to_string()).collect());
     if let Some(extra_axes) = extra_axes {
         axis_identifiers.extend(extra_axes);
     }
-    state::State::new(
+    if let Some(map) = &axis_index_map {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let known = |key: &str| axis_identifiers.iter().any(|axis| axis.eq_ignore_ascii_case(key));
+        if let Some(key) = keys.into_iter().find(|key| !known(key)) {
+            return Err(ParsingError::InvalidInput {
+                field: "axis_index_map".to_string(),
+                message: format!(
+                    "'{key}' is not an axis; the axes are {} (extend them with extra_axes or axis_identifiers)",
+                    axis_identifiers.join(", ")
+                ),
+            });
+        }
+    }
+    Ok(state::State::new(
         axis_identifiers,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    )
+    ))
 }
 
 /// Install the curve flattener on the output when a tolerance was given
@@ -244,7 +258,7 @@ pub fn nc_to_row_stream_with_comment_rows(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     state.ext.omit_comment_rows = !comment_rows;
     let seed = apply_inputs(inputs, &mut state)?;
     let mut output = OutputRows::stream(sender);
@@ -370,7 +384,7 @@ pub fn nc_to_batch_stream_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     if let Some(name) = extensions.duplicate_subprogram() {
         return Err(ParsingError::with_context(
             0,
@@ -847,7 +861,7 @@ mod interpret_speed {
 
         // interpret + materialize into a Vec<Row> collect sink (no table build)
         let start = Instant::now();
-        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true);
+        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true).unwrap();
         let mut output = OutputRows::collect();
         interpret_file(&input, &mut state, &mut output).expect("interpret");
         let rows = output.finish().expect("finish");
@@ -907,7 +921,7 @@ mod tests {
         let ptr = program.as_ptr();
         let source = SourceText::from(program);
         assert_eq!(source.as_str().as_ptr(), ptr);
-        let mut state = build_state(None, None, 10000, None, false);
+        let mut state = build_state(None, None, 10000, None, false).unwrap();
         state.set_source(source.clone());
         assert_eq!(state.get_line(2), Some("X10 Y="));
         assert_eq!(state.get_line(2).unwrap().as_ptr(), source.as_str()[14..].as_ptr());

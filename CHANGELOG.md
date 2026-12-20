@@ -4,6 +4,18 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Fixed
+
+- A run whose interpreter thread fails now raises instead of returning an
+  empty result (#170). An `axis_index_map` key that is not an axis made the
+  thread panic, after which `nc_to_dataframe` returned an empty frame and
+  `nc_to_batches` and `nc_to_rows` yielded nothing, with no exception. That
+  key is now an `NcError` (kind `invalid_input`) naming the key and the
+  axes, and any other panic in the thread raises a `RuntimeError` with the
+  panic message.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added
