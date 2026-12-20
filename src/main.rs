@@ -6,6 +6,8 @@ use clap::{Arg, ArgAction, Command};
 use std::collections::HashMap;
 use std::io::{self};
 
+mod block_check;
+mod block_ids;
 mod errors;
 mod flatten;
 mod frame;
@@ -14,6 +16,8 @@ mod interpreter;
 mod line_driver;
 mod modal_groups;
 mod output;
+#[cfg(test)] // The CLI has no map; its copy of the unit tests compares the map with the interpreter.
+mod source_map;
 mod start;
 mod state;
 mod structure_scan;

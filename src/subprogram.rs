@@ -103,6 +103,8 @@ pub struct Extensions {
     pub reject_undeclared_assignments: bool,
     /// A line holding only a comment gives no row, as a blank line does.
     pub omit_comment_rows: bool,
+    /// Put the source-map `block_id` of each row's line on the rows (#163).
+    pub include_block_ids: bool,
 }
 
 /// A subprogram text with its line-start table, shared across calls.
@@ -110,6 +112,8 @@ pub struct Extensions {
 pub(crate) struct Subprogram {
     pub source: SourceText,
     pub line_offsets: Arc<[usize]>,
+    /// The `block_id` of line 1, when the run numbers its blocks (#163).
+    pub first_block: Option<u32>,
 }
 
 type Blocks<'a> = Pair<'a, Rule>;
@@ -136,9 +140,12 @@ impl ParsedBody {
                         pest::error::LineColLocation::Pos(pos) => pos.0,
                         pest::error::LineColLocation::Span(start, _) => start.0,
                     };
+                    let written = crate::block_ids::lines(text)
+                        .nth(line - 1)
+                        .map_or("", |range| &text[range.start..range.end]);
                     format!(
                         "line {line} of the subprogram does not parse: {}",
-                        crate::interpreter::describe_parse_error(&e)
+                        crate::interpreter::line_parse_message(written, &e)
                     )
                 })?
                 .next()
@@ -184,6 +191,8 @@ pub(crate) struct ExtState {
     pub include_frame: bool,
     pub include_frame_events: bool,
     pub omit_comment_rows: bool,
+    /// Stamp each row with the `block_id` of its line (#163).
+    pub number_blocks: bool,
     pub work_offsets: Option<Arc<HashMap<String, [f64; 6]>>>,
     external_names: Arc<HashSet<String>>,
     provider: Option<SharedProvider>,
@@ -209,27 +218,65 @@ impl std::fmt::Debug for ExtState {
     }
 }
 
-impl Extensions {
-    /// Names are case-insensitive: two `subprograms` keys for one name would
-    /// shadow each other.
-    pub fn duplicate_subprogram(&self) -> Option<String> {
-        let mut seen = HashSet::new();
-        self.subprograms
-            .keys()
-            .map(|name| name.to_uppercase())
-            .find(|name| !seen.insert(name.clone()))
+/// Why `names` cannot be the subprograms of a run or a map, or `None`. Names
+/// are case-insensitive, so two that differ only in case would shadow each
+/// other, and no call can name an empty one.
+pub fn subprogram_names_error<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.trim().is_empty() {
+            return Some("an entry with an empty name".to_string());
+        }
+        let upper = name.to_uppercase();
+        if !seen.insert(upper.clone()) {
+            return Some(format!(
+                "more than one entry for {upper} (names are not case-sensitive)"
+            ));
+        }
     }
+    None
 }
 
 impl ExtState {
-    pub fn new(extensions: Extensions) -> Self {
-        let subprograms = extensions
-            .subprograms
+    /// The extension state of a run of the main program `main`.
+    pub fn new(extensions: Extensions, main: &str) -> Result<Self, crate::errors::ParsingError> {
+        let texts: Vec<(String, String)> = extensions.subprograms.into_iter().collect();
+        // Resolved once here, so a call only reads the id of its subprogram's line 1.
+        let mut first_blocks: Vec<Option<u32>> = vec![None; texts.len()];
+        if extensions.include_block_ids {
+            let counts: Vec<(&str, usize)> = texts
+                .iter()
+                .map(|(name, text)| (name.as_str(), crate::block_ids::line_count(text)))
+                .collect();
+            let numbered =
+                crate::block_ids::first_block_ids(crate::block_ids::line_count(main), &counts).ok_or_else(|| {
+                    crate::errors::ParsingError::InvalidInput {
+                        field: "include_block_ids".to_string(),
+                        message: "the program and its subprograms have more lines than a block id can number"
+                            .to_string(),
+                    }
+                })?;
+            for (index, first) in numbered {
+                first_blocks[index] = Some(first);
+            }
+        }
+        let subprograms = texts
             .into_iter()
-            .map(|(name, text)| {
-                let line_offsets: Arc<[usize]> = text.match_indices('\n').map(|(i, _)| i).collect::<Vec<_>>().into();
+            .zip(first_blocks)
+            .map(|((name, text), first_block)| {
                 let source = SourceText::from(text);
-                (name.to_uppercase(), Subprogram { source, line_offsets })
+                let line_offsets: Arc<[usize]> = source
+                    .as_str()
+                    .match_indices('\n')
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>()
+                    .into();
+                let subprogram = Subprogram {
+                    source,
+                    line_offsets,
+                    first_block,
+                };
+                (name.to_uppercase(), subprogram)
             })
             .collect();
         let (names, provider) = match extensions.external {
@@ -248,7 +295,8 @@ impl ExtState {
         if extensions.work_offsets.is_some() {
             modal_g.insert("gg08_work_offset", "G500".to_string());
         }
-        ExtState {
+        Ok(ExtState {
+            number_blocks: extensions.include_block_ids,
             required: Arc::new(
                 extensions
                     .required_subprograms
@@ -269,7 +317,7 @@ impl ExtState {
             frames: Vec::new(),
             modal_g,
             parsed: HashMap::new(),
-        }
+        })
     }
 
     /// The parsed body of the supplied subprogram `name`, parsed on its first call.

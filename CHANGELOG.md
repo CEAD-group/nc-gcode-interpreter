@@ -4,6 +4,114 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Added
+
+- `nc_source_map(program, subprograms=None, lines=None, ...)` (#163) parses a
+  program without executing it and returns a `SourceMap` with two polars
+  tables. `blocks` has one row per line of the main program and of each
+  subprogram (`block_id`, `source`, `line`, `start`, `end`, `next`, `kind`,
+  `diagnostic`). `words` has one row per word (`block_id`, `word`, `parent`,
+  `kind`, `address`, `group`, and `start`/`end`, `name_*`, `index_*` and
+  `value_*` ranges). Ranges are half-open UTF-8 byte offsets into the
+  unchanged text; a value range covers the whole expression, spaces
+  included (`JERKLIM[RA1]=100 + 50`). Comments, labels, jump targets, frame
+  arguments, strings (also in a condition, a `CASE` or a `RET`), the path of
+  a `PCALL`, a repeat count (`P3`) and lines that never run are all mapped.
+  Every byte of a parsed line that is not a space or a tab lies in one
+  top-level word.
+  - `kind` is what the grammar reads the line as. `unparsed` is a line the
+    grammar cannot read; it has no words.
+  - `diagnostic` is the error the interpreter raises for the block before
+    it evaluates a value, in the same words: a parse error, an unbalanced
+    control structure, or a block refused as written (a skip marker, words
+    without spaces (#140), a second call in the block, an unknown G code, a
+    frame instruction after another statement or with words it does not
+    take, a sixth M code, `RET` with arguments, an unknown function or a
+    wrong number of arguments, a read of `FGREF`). A refused block keeps its
+    kind and its words. Pass the names of the run (`subprograms`,
+    `required_subprograms`, `m_function_subprograms`, `external_variables`),
+    because they decide what a word is: a word that names a supplied
+    subprogram is a call, and an M function mapped to a subprogram that is
+    not supplied is refused.
+  - A null diagnostic does not say that the block runs. Values, undefined
+    variables, variable types, axis names, jump destinations and the text
+    of a called subprogram are checked when the block executes.
+  - `words_in` and `block_at` take the `source` name without regard to case
+    and raise `KeyError` for a name the map does not have. An offset equal
+    to the length of the source is on its last block, as a caret at the end
+    of the text is.
+  - The tables are built on first use, with `source`, `address` and `group`
+    as categoricals. `iter_batches` maps the program batch by batch without
+    building them. `words_in` and `block_at` search the sorted ranges of
+    one source; `lines=` maps a region of the main program with the ids a
+    full map gives it.
+- `include_block_ids=True` on `nc_to_batches` and `nc_to_dataframe` adds a
+  `block_id` column with the source-map id of each row's line, the line of
+  the innermost subprogram for a row produced inside a call.
+
+### Changed
+
+- A block with a skip marker (`/`, `/1`) is refused with an
+  `unsupported_statement` error on its line when it runs, instead of a parse
+  error "expected a G code" before the run. Whether such a block runs
+  depends on the skip levels the operator activates (manual 3.2.2.5). A
+  skip block that the program jumps over no longer stops it, and a skip
+  block with another error shows that error. A skip marker on a control
+  structure line (`/ ENDIF`) is refused before the run.
+
+- A parse error has the same message whichever way the program is read
+  (whole file, line by line, or the lines the fast path leaves over): the
+  message of the grammar for that one line.
+
+- What a block may not contain (a second call, a frame instruction after
+  another statement or with words it does not take, an unknown G code, a
+  sixth M code, an unknown function, a wrong number of arguments, a read of
+  `FGREF`, an omitted call argument, an M function whose subprogram is not
+  supplied, ...) is checked before the values of the block are evaluated, so
+  such a block now reports that error and not an undefined variable in the
+  same block. A block that is never reached is not checked.
+  The same holds for what the text of a block and the served names decide
+  about types: a quoted string beside an arithmetic operator or as an
+  argument of an arithmetic function, a `DEF` whose value is written as the
+  other kind than its type, a `DEF` of a served variable or of a block
+  address (`PW`, `SD`, `PL`, ...), a quoted string as a `FOR` counter, as
+  the value of a served variable or as a character of a system variable.
+  The arguments of a call that reaches the output as written (`MSG(...)`, a
+  cycle that is not supplied) are not evaluated and not checked.
+
+- An omitted argument of a function (`SIN(,1)`) or of `FGROUP` is refused.
+  It was dropped, so the arguments after it moved one place forward. A call
+  of a supplied subprogram with a comma inside a string argument
+  (`FOO("a,,b",1)`) is no longer refused as an omitted argument.
+
+- An array reference with more than three indices is refused with a
+  `parse_context` error on its line. It was a `parse_error` without a line.
+
+- `required_subprograms` given as a single string raises `TypeError`. It was
+  read as a list of its letters.
+
+- A subprogram with an empty name is refused; it could not be called.
+
+- A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
+  `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused
+  with an `unsupported_statement` error on its line when it runs (#140). It
+  was called as a subprogram with only a warning, so its words had no
+  effect. A subprogram called by its name starts with two letters or an
+  underscore and a letter (manual 4.2.1.2), so such a word cannot be a call.
+  `L10`, calls with arguments and other names are unchanged.
+
+### Fixed
+
+- A repeat count after a G keyword (`BSPLINE P=2`) is refused on every path.
+  The fast path ran it as an assignment to `P`.
+
+- A program, subprogram or definition file that starts with a UTF-8 byte
+  order mark (U+FEFF) is read as if the mark were absent (#141). It was
+  refused with a parse error on line 1. Only one leading mark is skipped; a
+  mark anywhere else is still refused.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added

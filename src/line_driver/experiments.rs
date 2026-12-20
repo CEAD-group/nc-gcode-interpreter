@@ -17,7 +17,7 @@ pub fn fresh_state(input: &str) -> State {
 
 fn finish(flow: BlockFlow, state: &State) -> Result<(), ParsingError> {
     match flow {
-        BlockFlow::Jump(request) => Err(request.into_not_found_error(state)),
+        BlockFlow::Jump(request) => Err(request.into_not_found_error(state).into()),
         _ => Ok(()),
     }
 }
@@ -168,7 +168,7 @@ pub fn fused_decode(input: &str, output: &mut Output, state: &mut State) -> Resu
         match decode_line(line, i + 1, &mut arena) {
             DecodeResult::Blank => (),
             DecodeResult::Trivial(decoded, None) => {
-                match execute_decoded(&decoded, &arena, output, state).map_err(|e| e.to_string())? {
+                match execute_decoded(&decoded, &arena, output, state).map_err(|e| e.error.to_string())? {
                     BlockFlow::Continue => (),
                     flow => return finish(flow, state).map_err(|e| e.to_string()),
                 }
@@ -222,7 +222,7 @@ pub fn observe(
             );
         }
         run(&mut output, &mut state)?;
-        output.finish().map_err(|e| e.to_string())?;
+        output.finish().map_err(|e| e.error.to_string())?;
         Ok(observation(&reader.join().unwrap(), &state))
     })
 }

@@ -75,6 +75,7 @@ def nc_to_batches(
     include_undeclared_names: bool = False,
     allow_undeclared_assignments: bool = True,
     comment_rows: bool = True,
+    include_block_ids: bool = False,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 
@@ -92,3 +93,34 @@ def nc_to_batches(
     """
 
 __all__ = ["nc_to_batches", "nc_to_rows"]
+
+SOURCE_MAP_BLOCK_KINDS: list[str]
+"""The block kinds of the source map; a kind column holds indices into this list."""
+SOURCE_MAP_WORD_KINDS: list[str]
+"""The word kinds of the source map; a kind column holds indices into this list."""
+
+class SourceMapBatches:
+    """The batches of a source map, each a list of ``(blocks, words)`` Arrow chunks."""
+
+    def __iter__(self) -> SourceMapBatches: ...
+    def __next__(self) -> list[tuple[Any, Any]]: ...
+
+class SourceMapSource:
+    """The scanned sources of a source map; tables are built when asked for."""
+
+    def source_names(self) -> list[str]: ...
+    def block_counts(self) -> list[int]: ...
+    def source_lengths(self) -> list[int]: ...
+    def tables(self) -> list[tuple[Any, Any]]: ...
+    def batches(self, batch_size: int) -> SourceMapBatches: ...
+
+def nc_source_map(
+    input: str,
+    subprograms: dict[str, str] | None = None,
+    lines: tuple[int, int] | None = None,
+    input_is_path: bool = False,
+    required_subprograms: list[str] | None = None,
+    m_function_subprograms: dict[int, str] | None = None,
+    external_variables: list[str] | None = None,
+) -> SourceMapSource:
+    """Scan a program and its subprograms for the source map."""

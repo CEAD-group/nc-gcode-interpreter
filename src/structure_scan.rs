@@ -25,7 +25,51 @@ enum Structure {
     Repeat,
 }
 
+/// What a structure keyword does to the nesting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructureWord {
+    Open(Structure),
+    Else,
+    Close(Structure),
+}
+
+const ELSE: &str = "ELSE";
+
+impl StructureWord {
+    /// The structure keyword `word` (uppercase) is. The openers and closers
+    /// of [`Structure`] and `ELSE` are the keywords of this scan; a test
+    /// holds them to the keyword rules of the grammar.
+    fn of(word: &str) -> Option<Self> {
+        if word == ELSE {
+            return Some(StructureWord::Else);
+        }
+        Structure::ALL.into_iter().find_map(|structure| {
+            if structure.opener() == word {
+                Some(StructureWord::Open(structure))
+            } else if structure.closer() == word {
+                Some(StructureWord::Close(structure))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Whether a line (without its comment) that starts with this keyword
+    /// is a structure line. IF with a jump is the one-line conditional jump.
+    fn is_structure_line(self, line: &str) -> bool {
+        self != StructureWord::Open(Structure::If) || !contains_goto_word(line)
+    }
+}
+
 impl Structure {
+    const ALL: [Structure; 5] = [
+        Structure::If,
+        Structure::While,
+        Structure::For,
+        Structure::Loop,
+        Structure::Repeat,
+    ];
+
     fn opener(self) -> &'static str {
         match self {
             Structure::If => "IF",
@@ -77,6 +121,13 @@ fn scan_structures(input: &str) -> Result<ProgramShape, ParsingError> {
                 message: labelled_structure_message(&label, &keyword),
             });
         }
+        let Some(keyword) = StructureWord::of(&word).filter(|keyword| keyword.is_structure_line(line)) else {
+            continue;
+        };
+        // Skipping a structure line would change the nesting of the blocks after it.
+        if skip_marker_len(line.trim_start()) > 0 {
+            return Err(crate::block_check::skipped_structure_error(line_no, raw_line, &word));
+        }
         let error = |message: String| {
             Err(ParsingError::UnmatchedStructure {
                 line_no,
@@ -84,32 +135,12 @@ fn scan_structures(input: &str) -> Result<ProgramShape, ParsingError> {
                 message,
             })
         };
-        match word.as_str() {
-            // IF opens a block unless it is the single-line conditional
-            // jump form (IF <condition> GOTO... <target>).
-            "IF" => {
-                if !contains_goto_word(line) {
-                    has_block_structures = true;
-                    stack.push((Structure::If, line_no, raw_line.to_string()));
-                }
-            }
-            "WHILE" => {
+        match keyword {
+            StructureWord::Open(structure) => {
                 has_block_structures = true;
-                stack.push((Structure::While, line_no, raw_line.to_string()));
+                stack.push((structure, line_no, raw_line.to_string()));
             }
-            "FOR" => {
-                has_block_structures = true;
-                stack.push((Structure::For, line_no, raw_line.to_string()));
-            }
-            "LOOP" => {
-                has_block_structures = true;
-                stack.push((Structure::Loop, line_no, raw_line.to_string()));
-            }
-            "REPEAT" => {
-                has_block_structures = true;
-                stack.push((Structure::Repeat, line_no, raw_line.to_string()));
-            }
-            "ELSE" => match stack.last() {
+            StructureWord::Else => match stack.last() {
                 Some((Structure::If, _, _)) => {}
                 Some((open, open_line, _)) => {
                     return error(format!(
@@ -120,30 +151,20 @@ fn scan_structures(input: &str) -> Result<ProgramShape, ParsingError> {
                 }
                 None => return error("ELSE without a preceding IF".to_string()),
             },
-            "ENDIF" | "ENDWHILE" | "ENDFOR" | "ENDLOOP" | "UNTIL" => {
-                let expected = match word.as_str() {
-                    "ENDIF" => Structure::If,
-                    "ENDWHILE" => Structure::While,
-                    "ENDFOR" => Structure::For,
-                    "ENDLOOP" => Structure::Loop,
-                    _ => Structure::Repeat,
-                };
-                match stack.pop() {
-                    Some((open, _, _)) if open == expected => {}
-                    Some((open, open_line, _)) => {
-                        return error(format!(
-                            "{} closes {}, but the innermost open structure is {} from line {} (expected {})",
-                            word,
-                            expected.opener(),
-                            open.opener(),
-                            open_line,
-                            open.closer()
-                        ))
-                    }
-                    None => return error(format!("{} without a preceding {}", word, expected.opener())),
+            StructureWord::Close(expected) => match stack.pop() {
+                Some((open, _, _)) if open == expected => {}
+                Some((open, open_line, _)) => {
+                    return error(format!(
+                        "{} closes {}, but the innermost open structure is {} from line {} (expected {})",
+                        word,
+                        expected.opener(),
+                        open.opener(),
+                        open_line,
+                        open.closer()
+                    ))
                 }
-            }
-            _ => {}
+                None => return error(format!("{} without a preceding {}", word, expected.opener())),
+            },
         }
     }
 
@@ -189,6 +210,7 @@ fn skip_block_prefix(line: &str) -> &str {
 /// line after the block number and label (see skip_block_prefix).
 fn split_block_prefix(line: &str) -> (Option<(usize, usize)>, &str) {
     let mut rest = line.trim_start();
+    rest = rest[skip_marker_len(rest)..].trim_start();
 
     // optional block number; the grammar's block_number_set is non-atomic,
     // so whitespace may separate the N from its digits ("N 123 IF ...")
@@ -210,6 +232,15 @@ fn split_block_prefix(line: &str) -> (Option<(usize, usize)>, &str) {
         rest = rest[word_end + 1..].trim_start();
     }
     (label, rest)
+}
+
+/// The length of a block skip marker (`/` or `/0` to `/9`) at the start of `text`.
+fn skip_marker_len(text: &str) -> usize {
+    match text.as_bytes() {
+        [b'/', digit, ..] if digit.is_ascii_digit() => 2,
+        [b'/', ..] => 1,
+        _ => 0,
+    }
 }
 
 fn word_len(text: &str) -> usize {
@@ -258,9 +289,14 @@ fn contains_goto_word(line: &str) -> bool {
     false
 }
 
-/// Keywords that end a structure body. Each must start its own block: the
-/// grammar rejects one that follows other content on the line (#84).
-const BODY_END_KEYWORDS: &[&str] = &["ELSE", "ENDIF", "ENDWHILE", "ENDFOR", "ENDLOOP", "UNTIL"];
+/// Whether `word` ends a structure body. Such a keyword must start its own
+/// block: the grammar rejects one that follows other content on the line (#84).
+fn ends_body(word: &str) -> bool {
+    matches!(
+        StructureWord::of(&word.to_uppercase()),
+        Some(StructureWord::Else | StructureWord::Close(_))
+    )
+}
 
 /// The first ELSE/ENDIF/.../UNTIL word that follows other content in the
 /// block, outside strings and the comment, uppercased with its 1-based
@@ -281,7 +317,7 @@ pub(crate) fn misplaced_structure_keyword(line: &str) -> Option<(String, usize)>
             let start = i;
             i += word_len(&line[i..]);
             let word = &line[start..i];
-            if content_seen && BODY_END_KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word)) {
+            if content_seen && ends_body(word) {
                 return Some((word.to_uppercase(), start + 1));
             }
             content_seen = true;
@@ -299,14 +335,7 @@ pub(crate) fn misplaced_structure_keyword(line: &str) -> Option<(String, usize)>
 /// conditional jump (`LB: IF R1>0 GOTOB LB`) is no structure and may keep it.
 pub(crate) fn labelled_structure_keyword(line: &str) -> Option<(String, String, usize)> {
     let keyword = first_structure_word(line)?;
-    let is_structure = match keyword.as_str() {
-        "IF" => !contains_goto_word(strip_comment(line)),
-        "ELSE" | "ENDIF" | "WHILE" | "ENDWHILE" | "FOR" | "ENDFOR" | "LOOP" | "ENDLOOP" | "REPEAT" | "UNTIL" => true,
-        _ => false,
-    };
-    if !is_structure {
-        return None;
-    }
+    StructureWord::of(&keyword).filter(|word| word.is_structure_line(strip_comment(line)))?;
     let (start, end) = split_block_prefix(line).0?;
     Some((line[start..end].to_string(), keyword, start + 1))
 }
@@ -341,7 +370,92 @@ fn misplaced_keyword_error(input: &str) -> Option<ParsingError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_structure_word, labelled_structure_keyword, misplaced_structure_keyword};
+    use super::{first_structure_word, labelled_structure_keyword, misplaced_structure_keyword, Structure, ELSE};
+
+    /// The `^"WORD"` literals of the grammar rule `rule`, up to its closing brace.
+    fn grammar_literals(rule: &str) -> Vec<String> {
+        let grammar = include_str!("grammar.pest");
+        let start = grammar
+            .lines()
+            .scan(0, |offset, line| {
+                let at = *offset;
+                *offset += line.len() + 1;
+                Some((at, line))
+            })
+            .find(|(_, line)| {
+                line.strip_prefix(rule)
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            })
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("the grammar has no rule {rule}"));
+        let body = &grammar[start..];
+        let body = &body[..body.find('}').expect("the rule closes")];
+        body.split("^\"")
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').expect("the literal closes")].to_string())
+            .collect()
+    }
+
+    /// The rules the grammar rule `rule` chooses between.
+    fn grammar_choice(rule: &str) -> Vec<String> {
+        let grammar = include_str!("grammar.pest");
+        let line = grammar
+            .lines()
+            .find(|line| {
+                line.strip_prefix(rule)
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            })
+            .unwrap_or_else(|| panic!("the grammar has no rule {rule}"));
+        let body = &line[line.find('{').expect("the rule opens") + 1..line.rfind('}').expect("the rule closes")];
+        body.split('|').map(|part| part.trim().to_string()).collect()
+    }
+
+    #[test]
+    fn the_keywords_of_the_scan_are_those_of_the_grammar() {
+        // The grammar, this scan and the line decoder each name the structure keywords.
+        let rule_of = |keyword: &str| format!("{}_kw", keyword.to_lowercase());
+        let mut heads = Vec::new();
+        let mut ends = vec![rule_of(ELSE)];
+        assert_eq!(grammar_literals("else_kw"), [ELSE]);
+        for structure in Structure::ALL {
+            let opener = match structure {
+                Structure::If => "if_word".to_string(),
+                _ => rule_of(structure.opener()),
+            };
+            assert_eq!(grammar_literals(&opener), [structure.opener()]);
+            assert_eq!(grammar_literals(&rule_of(structure.closer())), [structure.closer()]);
+            if structure != Structure::If {
+                heads.push(opener);
+            }
+            ends.push(rule_of(structure.closer()));
+        }
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        assert_eq!(sorted(grammar_choice("structure_head_kw")), sorted(heads));
+        assert_eq!(sorted(grammar_choice("body_end_kw")), sorted(ends));
+        assert_eq!(grammar_literals("block_if_kw"), Vec::<String>::new());
+        assert_eq!(grammar_literals("if_goto_statement"), Vec::<String>::new());
+
+        let reserved = sorted(grammar_literals("reserved"));
+        let decoder = sorted(
+            crate::line_driver::RESERVED_WORDS
+                .iter()
+                .map(|word| word.to_string())
+                .collect(),
+        );
+        assert_eq!(reserved, decoder);
+        let keywords = Structure::ALL
+            .into_iter()
+            .flat_map(|structure| [structure.opener(), structure.closer()])
+            .chain([ELSE]);
+        for keyword in keywords {
+            assert!(reserved.iter().any(|word| word == keyword), "{keyword} is not reserved");
+            // The scan skips a line whose first letter starts no keyword.
+            assert_eq!(first_structure_word(keyword).as_deref(), Some(keyword));
+        }
+    }
 
     #[test]
     fn keyword_after_content_is_misplaced() {
