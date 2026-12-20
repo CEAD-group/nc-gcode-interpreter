@@ -20,7 +20,7 @@ use pest::iterators::Pair;
 use pest::Parser;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Declares a kind enum whose discriminant is the code in the tables.
@@ -509,9 +509,22 @@ pub struct SourceMapper<T> {
     /// The main program, then the subprograms by upper-cased name.
     sources: Vec<Source<T>>,
     /// `""` for the main program, then the subprogram names as passed.
-    names: Vec<String>,
+    source_names: Vec<String>,
     /// The subprogram names, upper-cased.
     registry: HashSet<String>,
+    names: RunNames,
+}
+
+/// The names of a run besides its subprograms that the block check reads.
+/// A map made with the names of a run has the diagnostics of that run.
+#[derive(Default, Debug, Clone)]
+pub struct RunNames {
+    /// Names that must be supplied when a block calls them.
+    pub required_subprograms: Vec<String>,
+    /// M function number to the subprogram that replaces it.
+    pub m_function_subprograms: HashMap<u32, String>,
+    /// The variables the external provider serves.
+    pub external_variables: Vec<String>,
 }
 
 impl<T: AsRef<str> + Sync> SourceMapper<T> {
@@ -562,15 +575,31 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
         }
         Ok(SourceMapper {
             sources,
-            names: ordered_names,
+            source_names: ordered_names,
             registry,
+            names: RunNames::default(),
         })
+    }
+
+    /// Map with the names of a run. They match without regard to case.
+    pub fn with_names(mut self, names: RunNames) -> Self {
+        let upper = |names: Vec<String>| names.iter().map(|name| name.to_uppercase()).collect();
+        self.names = RunNames {
+            required_subprograms: upper(names.required_subprograms),
+            m_function_subprograms: names
+                .m_function_subprograms
+                .into_iter()
+                .map(|(number, name)| (number, name.to_uppercase()))
+                .collect(),
+            external_variables: upper(names.external_variables),
+        };
+        self
     }
 
     /// The source names in id order: `""` for the main program, then the
     /// subprogram names as passed.
     pub fn source_names(&self) -> &[String] {
-        &self.names
+        &self.source_names
     }
 
     /// The byte length of each source, in id order.
@@ -627,13 +656,20 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
     /// Map the blocks of one chunk.
     pub fn map_chunk(&self, spec: &ChunkSpec) -> Chunk {
         let mut builder = ChunkBuilder::new(spec.blocks());
-        let registry = Registry {
-            is_subprogram: &|name| self.registry.contains(name),
-            is_required: &|_| false,
-        };
         let mut words = Vec::new();
         for segment in &spec.segments {
             let source = &self.sources[segment.source];
+            let registry = &Registry {
+                is_subprogram: &|name| self.registry.contains(name),
+                is_required: &|name| self.names.required_subprograms.iter().any(|required| required == name),
+                missing_m_function: &|number| {
+                    let name = self.names.m_function_subprograms.get(&number)?;
+                    (!self.registry.contains(name)).then(|| name.clone())
+                },
+                is_external: &|name| self.names.external_variables.iter().any(|served| served == name),
+                // The main program is the first source.
+                main_program: segment.source == 0,
+            };
             let text = source.text.as_ref();
             let ranges = lines_from(text, source.line_start(segment.lines.start)).take(segment.lines.len());
             for (line_index, range) in segment.lines.clone().zip(ranges) {
@@ -645,7 +681,7 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
                 let (kind, diagnostic) = map_line_into(
                     &text[range.start..range.end],
                     line_index + 1,
-                    &registry,
+                    registry,
                     structure_error,
                     &mut words,
                 );
@@ -736,13 +772,16 @@ pub struct MappedLine {
     pub words: Vec<Word>,
 }
 
-/// Map one line (without its terminator) of a program without subprograms
-/// and without a structure error.
+/// Map one line (without its terminator) of a main program that is given
+/// no names and has no structure error.
 pub fn map_line(line: &str) -> MappedLine {
     let mut words = Vec::new();
     let registry = Registry {
         is_subprogram: &|_| false,
         is_required: &|_| false,
+        missing_m_function: &|_| None,
+        is_external: &|_| false,
+        main_program: true,
     };
     let (kind, diagnostic) = map_line_into(line, 1, &registry, None, &mut words);
     MappedLine {
@@ -781,16 +820,23 @@ fn map_line_into(
         kind: BlockKind::Statement,
     };
     let mut refusal = None;
+    let locate: crate::block_check::Locate = &|_| (line_no, String::new());
     for pair in parsed.into_inner() {
         match pair.as_rule() {
             Rule::structure_line => {
+                if structure_error.is_none() {
+                    let head = crate::types::Pair::from(pair.clone());
+                    refusal = crate::block_check::check_structure_line(&head, registry, locate)
+                        .err()
+                        .map(|error| error.details());
+                }
                 walker.kind = BlockKind::Structure;
                 walker.structure_line(pair);
             }
             Rule::block => {
                 if structure_error.is_none() {
                     let block = crate::types::Pair::from(pair.clone());
-                    refusal = crate::block_check::check_block(&block, registry, &|_| (line_no, String::new()))
+                    refusal = crate::block_check::check_block(&block, registry, locate)
                         .err()
                         .map(|error| error.details());
                 }

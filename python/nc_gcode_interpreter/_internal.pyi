@@ -119,5 +119,8 @@ def nc_source_map(
     subprograms: dict[str, str] | None = None,
     lines: tuple[int, int] | None = None,
     input_is_path: bool = False,
+    required_subprograms: list[str] | None = None,
+    m_function_subprograms: dict[int, str] | None = None,
+    external_variables: list[str] | None = None,
 ) -> SourceMapSource:
     """Scan a program and its subprograms for the source map."""

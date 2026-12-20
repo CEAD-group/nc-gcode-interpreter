@@ -1466,12 +1466,16 @@ mod python_bindings {
     /// Scan a program and its subprograms for the source map (#163). See
     /// `nc_source_map` in the Python package.
     #[pyfunction]
-    #[pyo3(signature = (input, subprograms = None, lines = None, input_is_path = false))]
+    #[pyo3(signature = (input, subprograms = None, lines = None, input_is_path = false, required_subprograms = None, m_function_subprograms = None, external_variables = None))]
+    #[allow(clippy::too_many_arguments)]
     fn nc_source_map(
         input: PyBackedStr,
         subprograms: Option<HashMap<String, PyBackedStr>>,
         lines: Option<(usize, usize)>,
         input_is_path: bool,
+        required_subprograms: Option<Vec<String>>,
+        m_function_subprograms: Option<HashMap<u32, String>>,
+        external_variables: Option<Vec<String>>,
         py: Python<'_>,
     ) -> PyResult<SourceMapSource> {
         let main = if input_is_path {
@@ -1486,9 +1490,15 @@ mod python_bindings {
             .into_iter()
             .map(|(name, text)| (name, MapText::Python(text)))
             .collect();
+        let names = crate::source_map::RunNames {
+            required_subprograms: required_subprograms.unwrap_or_default(),
+            m_function_subprograms: m_function_subprograms.unwrap_or_default(),
+            external_variables: external_variables.unwrap_or_default(),
+        };
         let mapper = py
             .detach(move || Mapper::new(main, subprograms, lines))
-            .map_err(|error| PyErr::new::<PyValueError, _>(error.to_string()))?;
+            .map_err(|error| PyErr::new::<PyValueError, _>(error.to_string()))?
+            .with_names(names);
         let names = crate::source_map::Texts::from_iter(mapper.source_names().iter().map(String::as_str));
         Ok(SourceMapSource {
             sources: Arc::new(text_column(names, None)?),

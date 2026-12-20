@@ -39,6 +39,17 @@ impl<'i, R: pest::RuleType> Pair<'i, R> {
     }
 }
 
+impl<'i, R: pest::RuleType> Pair<'i, R> {
+    /// Every pair below this one, in source order.
+    pub fn descendants(self) -> impl Iterator<Item = Self> {
+        let offset = self.line_offset;
+        self.inner
+            .into_inner()
+            .flatten()
+            .map(move |inner| Self::at_line_offset(inner, offset))
+    }
+}
+
 impl<'i, R: pest::RuleType> From<pest::iterators::Pair<'i, R>> for Pair<'i, R> {
     fn from(inner: pest::iterators::Pair<'i, R>) -> Self {
         Self::at_line_offset(inner, 0)

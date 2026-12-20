@@ -1082,6 +1082,9 @@ def nc_source_map(
     input: "TextFileLike | str | os.PathLike",
     subprograms: "Mapping[str, str] | None" = None,
     lines: tuple[int, int] | None = None,
+    required_subprograms: "Iterable[str] | None" = None,
+    m_function_subprograms: "Mapping[int, str] | None" = None,
+    external_variables: "ExternalVariables | Iterable[str] | None" = None,
 ) -> SourceMap:
     """Parse a program without executing it and return its :class:`SourceMap`.
 
@@ -1091,11 +1094,17 @@ def nc_source_map(
     words. ``diagnostic`` holds the error the interpreter raises for the
     block before it evaluates a value: the parse error, an unbalanced control
     structure, or a block refused as written (a skip marker ``/``, words
-    without spaces between them (#140), a second call, an unknown G code,
-    ...). A refused block keeps its kind and its words. Pass the
-    ``subprograms`` of the run: a word that is a supplied subprogram's name is
-    a call. A null diagnostic does not say that the block runs: values,
-    variables, axis names and jump destinations are checked when it does.
+    without spaces between them (#140), a second call, an unknown G code or
+    function, a frame instruction with words it does not take, ...). A
+    refused block keeps its kind and its words.
+
+    Which blocks are refused depends on the names given to the run, so pass
+    the ones the run gets: ``subprograms`` (a word that is a supplied
+    subprogram's name is a call), ``required_subprograms``,
+    ``m_function_subprograms`` and ``external_variables`` (the provider, or
+    only the names it serves). A null diagnostic does not say that the block
+    runs: values, variable types, the axes of the machine, the text of a
+    called subprogram and jump destinations are checked when it does.
 
     ``block_id`` numbers the main program's lines first, then each
     subprogram's lines, by upper-cased name; :func:`nc_to_batches` with
@@ -1107,4 +1116,19 @@ def nc_source_map(
     main program are mapped, with the ids a full map gives them.
     """
     program, input_is_path = _normalize_input(input)
-    return SourceMap(_nc_source_map(program, _subprogram_texts(subprograms), lines, input_is_path))
+    served: Iterable[str] | None
+    if external_variables is None or isinstance(external_variables, Iterable):
+        served = external_variables
+    else:
+        served = external_variables.names
+    return SourceMap(
+        _nc_source_map(
+            program,
+            _subprogram_texts(subprograms),
+            lines,
+            input_is_path,
+            None if required_subprograms is None else list(required_subprograms),
+            None if m_function_subprograms is None else dict(m_function_subprograms),
+            None if served is None else list(served),
+        )
+    )

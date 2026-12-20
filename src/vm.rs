@@ -305,7 +305,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
         });
     }
     let line_no = block.line_col().0;
-    check_block(&block, state)?;
+    let checked = check_block(&block, state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
     let omit_comment = state.ext.omit_comment_rows && super::is_comment_line(&block);
@@ -321,14 +321,14 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
         match item.as_rule() {
             Rule::statement => {
                 had_statements = true;
-                if let BlockFlow::EndProgram = interpret_statement(item, output, state)? {
+                if let BlockFlow::EndProgram = interpret_statement(item, checked, output, state)? {
                     flow = BlockFlow::EndProgram;
                 }
             }
             Rule::block_number => interpret_block_number(item, output),
             Rule::label_def => {}
             Rule::definition => interpret_definition(item, output, state)?,
-            Rule::frame_op => interpret_frame_op(item, state)?,
+            Rule::frame_op => interpret_frame_op(item, checked, state)?,
             Rule::comment if omit_comment => {}
             Rule::comment => {
                 let last = output.last_mut().expect("row started");

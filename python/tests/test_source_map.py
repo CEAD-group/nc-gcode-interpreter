@@ -206,6 +206,25 @@ REFUSED_AS_WRITTEN = [
     "G1 X10 Y=",
     "X1 ELSE",
     "BSPLINE P=2",
+    "ROTS X10 Y20",
+    "ROTS X10 Y20 Z3",
+    "ROT RPL=10 X5",
+    "ROT A5",
+    "AROT X1 X2",
+    'ROT X="a"',
+    "MIRROR RPL=1",
+    'G25 X="a"',
+    "R1=FGREF[X]",
+    "IF FGREF[X]>1",
+    "PROC FOO(INT A)",
+    "R1=FOO(1)",
+    "R1=SIN(1,2)",
+    'R1=SUBSTR("a")',
+    "DEF REAL A=SIN(1,2,3)",
+    "TRANS X=FOO(1)",
+    "WHILE FOO(1)>2",
+    "$AA_IW[X]=1",
+    "R1=CTRANS(X,1)",
 ]
 
 
@@ -220,6 +239,56 @@ def test_the_diagnostic_is_the_error_of_the_run(line, stage1, monkeypatch):
     assert excinfo.value.line == 1
     details = str(excinfo.value).split("Details: ", 1)[1]
     assert " ".join(details.split()) == diagnostic
+
+
+class Served:
+    names = ("$A_DBB", "PLC_VALUE")
+
+    def read(self, name, indices):
+        return 0.0
+
+    def write(self, name, indices, value):
+        pass
+
+
+REFUSED_FOR_THE_NAMES_OF_THE_RUN = [
+    ("M6", {"m_function_subprograms": {6: "TC"}}),
+    ("FOO", {"required_subprograms": ["foo"]}),
+    ("FOO(,1)", {"subprograms": {"FOO": "PROC FOO(REAL A, REAL B)\nM17\n"}}),
+    ("FOR PLC_VALUE=1 TO 2", {"external_variables": Served()}),
+    ("PLC_VALUE=IC(1)", {"external_variables": Served()}),
+    ("R1=FGREF[X]", {"external_variables": Served()}),
+]
+
+
+@pytest.mark.parametrize("line, names", REFUSED_FOR_THE_NAMES_OF_THE_RUN)
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_the_map_takes_the_names_of_the_run(line, names, stage1, monkeypatch):
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    diagnostic = nc_source_map(line, **names).blocks["diagnostic"][0]
+    assert diagnostic is not None
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(line, **names)
+    assert excinfo.value.line == 1
+    details = str(excinfo.value).split("Details: ", 1)[1]
+    assert " ".join(details.split()) == diagnostic
+
+
+def test_names_the_run_serves_are_not_refused():
+    served = ["fgref", "$AA_IW"]
+    assert nc_source_map("R1=FGREF[X]\n$AA_IW[X]=1\n", external_variables=served).blocks["diagnostic"].to_list() == [
+        None,
+        None,
+    ]
+    subprograms = {"TC": "M17\n"}
+    names = {"m_function_subprograms": {6: "tc"}, "required_subprograms": ["TC"]}
+    assert nc_source_map("M6\nTC\n", subprograms=subprograms, **names).blocks["diagnostic"].to_list() == [None] * 3
+
+
+def test_a_proc_header_with_parameters_is_refused_in_the_main_program_only():
+    smap = nc_source_map("FOO(1)\n", subprograms={"FOO": "PROC FOO(REAL A)\nM17\n"})
+    assert smap.blocks["diagnostic"].to_list() == [None, None, None]
+    assert nc_source_map("PROC MAIN\nX1\n").blocks["diagnostic"].to_list() == [None, None]
 
 
 def test_unparsed_lines_keep_their_range_and_the_map_goes_on():
