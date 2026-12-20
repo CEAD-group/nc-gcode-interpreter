@@ -36,28 +36,24 @@ def test_error_texts_list_the_axes_by_canonical_name():
     assert f"the axes are {DEFAULT_AXES}, ELX " in str(excinfo.value)
 
 
-def test_an_axis_repeated_as_written_counts_once():
-    df, state = nc_to_dataframe("G1 E1 F100\n", extra_axes=["E", "ELX", "ELX"])
-    assert df["E"].to_list() == [1.0]
+@pytest.mark.parametrize("extra_axes", [["E"], ["e"], ["ELX", "ELX"], ["ELX", "elx"], ["elx", "ELX", "e"]])
+def test_an_axis_named_again_counts_once_in_any_spelling(extra_axes):
+    df, state = nc_to_dataframe("G1 E1 F100\n", extra_axes=[*extra_axes, "ELX"])
+    assert df.columns == ["gg01_motion", "E", "F"]
     assert sorted(state["translation"]) == sorted([*DEFAULT_AXES.split(", "), "ELX"])
 
 
 @pytest.mark.parametrize("call", [nc_to_dataframe, nc_to_batches, nc_to_rows])
-@pytest.mark.parametrize(
-    ("kwargs", "message"),
-    [
-        ({"extra_axes": ["e"]}, "Invalid extra_axes: 'E' and 'e' name the same axis E"),
-        ({"extra_axes": ["elx", "ELX"]}, "Invalid extra_axes: 'elx' and 'ELX' name the same axis ELX"),
-        ({"axis_identifiers": ["x", "X"]}, "Invalid axis_identifiers: 'x' and 'X' name the same axis X"),
-        ({"extra_axes": ["straße"]}, "Invalid extra_axes: 'straße' cannot be an axis name"),
-        ({"extra_axes": [""]}, "Invalid extra_axes: '' cannot be an axis name"),
-    ],
-)
-def test_a_bad_axis_name_raises_before_the_run_starts(call, kwargs, message):
+@pytest.mark.parametrize("name", ["", " ELX", "ELX\n", "E 1", "X-1", "EL.X", "1X", "straße"])
+@pytest.mark.parametrize("field", ["extra_axes", "axis_identifiers"])
+def test_a_name_the_grammar_cannot_read_raises_before_the_run_starts(call, name, field):
     # The stream functions raise from the call itself, with no next().
-    with pytest.raises(NcError, match=message) as excinfo:
-        call("G1 X1 F100\n", **kwargs)
+    with pytest.raises(NcError) as excinfo:
+        call("G1 X1 F100\n", **{field: ["X", "F", name]})
     assert excinfo.value.kind == "invalid_input"
+    # The value is quoted with its whitespace visible, not stripped.
+    quoted = '"' + name.replace("\n", "\\n") + '"'
+    assert str(excinfo.value).startswith(f"Invalid {field}: {quoted} cannot be an axis name")
 
 
 def test_an_axis_index_map_key_is_ascii_case_folded_only():

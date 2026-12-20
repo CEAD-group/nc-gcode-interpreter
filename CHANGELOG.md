@@ -32,13 +32,14 @@ released to PyPI.
   - the `translation` dict of the final state is keyed `ELX`, no longer `elx`
     (`axes` and the output columns already were upper case);
   - error texts that list the axes show the canonical names;
-  - a name given twice as written counts once, as before, but two spellings
-    of one axis (`extra_axes=["e"]` next to the default `E`, or `["elx",
-    "ELX"]`) are an `NcError` (kind `invalid_input`);
-  - an empty name or one with non-ASCII characters is an `NcError` (kind
-    `invalid_input`), because no program text could match it, and
-    `axis_index_map` keys fold ASCII case only.
-  These errors are raised by the call itself, before the run starts.
+  - an axis named again counts once, whatever its spelling: `extra_axes=["e"]`
+    next to the default `E` is the one axis `E`, as before;
+  - a name that a program could not write as an axis is an `NcError` (kind
+    `invalid_input`) naming the value: it must be ASCII letters, digits and
+    underscores and not start with a digit, so `""`, `" ELX"`, `"E 1"`,
+    `"X-1"` and non-ASCII names are refused. Before, such a name was
+    accepted and never matched. `axis_index_map` keys fold ASCII case only.
+  Such a name is refused by the call itself, before the run starts.
 - An exception raised while `nc_to_batches` or `nc_to_rows` converts a batch,
   a row or an external-variable access for Python ends the run. Before, a
   later `next()` could continue past the lost item or raise a second error
