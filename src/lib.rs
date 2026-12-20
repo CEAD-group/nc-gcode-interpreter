@@ -3,6 +3,8 @@
 extern crate pest_derive;
 mod types;
 
+mod block_check;
+pub mod block_ids;
 mod errors;
 pub mod flatten;
 mod frame;
@@ -1224,11 +1226,76 @@ mod python_bindings {
         }
     }
 
-    /// Interpret an NC program lazily into columnar batches: returns an iterator
-    /// of Arrow record batches (transferred zero-copy via `pyo3-arrow`), each
-    /// covering up to `batch_size` output rows and built column-wise on a worker
-    /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
-    /// `nc_to_dataframe`.
+    /// A source text of the map: the Python str itself, shared without a copy,
+    /// or the text of the file Rust read.
+    enum MapText {
+        Python(PyBackedStr),
+        File(String),
+    }
+
+    impl AsRef<str> for MapText {
+        fn as_ref(&self) -> &str {
+            match self {
+                MapText::Python(text) => text,
+                MapText::File(text) => text,
+            }
+        }
+    }
+
+    type Mapper = crate::source_map::SourceMapper<MapText>;
+
+    /// Blocks per chunk of a streamed batch: small, so the chunks mapped
+    /// ahead in parallel hold little memory.
+    const STREAM_CHUNK_BLOCKS: usize = 8192;
+
+    /// The validity of a column, `None` when no entry is null.
+    fn nulls(valid: crate::source_map::Bitmap) -> Option<arrow_buffer::NullBuffer> {
+        use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+        (valid.nulls > 0).then(|| NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(valid.bytes), 0, valid.len)))
+    }
+
+    fn arrow_error(error: arrow_schema::ArrowError) -> PyErr {
+        PyErr::new::<PyValueError, _>(format!("Arrow array build failed: {error}"))
+    }
+
+    fn u32_column(values: Vec<u32>, valid: Option<crate::source_map::Bitmap>) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::UInt32Array::new(values.into(), valid.and_then(nulls)))
+    }
+
+    fn u64_column(values: Vec<u64>, valid: Option<arrow_buffer::NullBuffer>) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::UInt64Array::new(values.into(), valid))
+    }
+
+    fn u8_column(values: Vec<u8>) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::UInt8Array::new(values.into(), None))
+    }
+
+    fn text_column(
+        texts: crate::source_map::Texts,
+        valid: Option<crate::source_map::Bitmap>,
+    ) -> PyResult<arrow_array::LargeStringArray> {
+        use arrow_buffer::{Buffer, OffsetBuffer};
+        let offsets = OffsetBuffer::new(texts.offsets.into());
+        arrow_array::LargeStringArray::try_new(offsets, Buffer::from_vec(texts.bytes), valid.and_then(nulls))
+            .map_err(arrow_error)
+    }
+
+    fn dictionary_column(
+        keys: Vec<u32>,
+        valid: Option<crate::source_map::Bitmap>,
+        values: arrow_array::ArrayRef,
+    ) -> PyResult<arrow_array::ArrayRef> {
+        let keys = arrow_array::UInt32Array::new(keys.into(), valid.and_then(nulls));
+        let column = arrow_array::DictionaryArray::try_new(keys, values).map_err(arrow_error)?;
+        Ok(Arc::new(column))
+    }
+
+    /// The two start and end columns of a nullable range.
+    fn range_columns(ranges: crate::source_map::Ranges) -> (arrow_array::ArrayRef, arrow_array::ArrayRef) {
+        let valid = nulls(ranges.valid);
+        (u64_column(ranges.start, valid.clone()), u64_column(ranges.end, valid))
+    }
+
     /// One table as an [`ArrowBatch`]: each `(name, array)` a nullable column.
     fn arrow_table(columns: Vec<(&str, arrow_array::ArrayRef)>) -> PyResult<ArrowBatch> {
         use arrow_array::{Array, RecordBatch, StructArray};
@@ -1238,85 +1305,204 @@ mod python_bindings {
             .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
             .collect();
         let arrays = columns.into_iter().map(|(_, array)| array).collect();
-        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-            .map_err(|e| PyErr::new::<PyValueError, _>(format!("Arrow batch build failed: {}", e)))?;
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(arrow_error)?;
         Ok(ArrowBatch {
             data: StructArray::from(batch).into_data(),
         })
     }
 
-    /// The source map of a program (#163): `(blocks, words)` as Arrow
-    /// batches. See `nc_source_map` in the Python package.
-    #[pyfunction]
-    #[pyo3(signature = (input, subprograms = None, lines = None, input_is_path = false))]
-    fn nc_source_map(
-        input: PyBackedStr,
-        subprograms: Option<HashMap<String, String>>,
-        lines: Option<(usize, usize)>,
-        input_is_path: bool,
-        py: Python<'_>,
+    /// A chunk as its `(blocks, words)` Arrow tables. The chunk's buffers
+    /// become the Arrow buffers; nothing is copied.
+    fn chunk_tables(
+        chunk: crate::source_map::Chunk,
+        sources: &arrow_array::ArrayRef,
     ) -> PyResult<(ArrowBatch, ArrowBatch)> {
-        use arrow_array::builder::LargeStringBuilder;
-        use arrow_array::{ArrayRef, StringArray, UInt32Array, UInt64Array, UInt8Array};
-        let text: String = if input_is_path {
-            std::fs::read_to_string(&*input)
-                .map_err(|e| PyErr::new::<PyValueError, _>(format!("Error reading input file '{}': {}", input, e)))?
-        } else {
-            input.to_string()
-        };
-        let mut subprograms: Vec<(String, String)> = subprograms.unwrap_or_default().into_iter().collect();
-        subprograms.sort();
-        let names: std::collections::HashSet<String> = subprograms.iter().map(|(n, _)| n.to_uppercase()).collect();
-        if names.len() != subprograms.len() {
-            return Err(PyErr::new::<PyValueError, _>(
-                "subprograms has more than one entry for a name (names are not case-sensitive)",
-            ));
-        }
-        let map = py.detach(move || crate::source_map::source_map(&text, &subprograms, lines));
-        let (sources, b, w) = (map.sources, map.blocks, map.words);
-        let u8s = |v: Vec<u8>| -> ArrayRef { Arc::new(UInt8Array::from(v)) };
-        let u32s = |v: Vec<u32>| -> ArrayRef { Arc::new(UInt32Array::from(v)) };
-        let u64s = |v: Vec<u64>| -> ArrayRef { Arc::new(UInt64Array::from(v)) };
-        let opt_u64s = |v: Vec<Option<u64>>| -> ArrayRef { Arc::new(UInt64Array::from(v)) };
-        let source_names = StringArray::from_iter_values(b.source.iter().map(|&i| sources[i as usize].as_str()));
-        let mut address = LargeStringBuilder::with_capacity(w.address.valid.len(), w.address.values.len());
-        for (index, valid) in w.address.valid.iter().enumerate() {
-            let (start, end) = (w.address.offsets[index] as usize, w.address.offsets[index + 1] as usize);
-            match valid {
-                true => address.append_value(&w.address.values[start..end]),
-                false => address.append_null(),
-            }
-        }
-        let address = address.finish();
+        use arrow_array::ArrayRef;
+        let (b, w) = (chunk.blocks, chunk.words);
         let blocks = arrow_table(vec![
-            ("block_id", u32s(b.block_id)),
-            ("source", Arc::new(source_names) as ArrayRef),
-            ("line", u32s(b.line)),
-            ("start", u64s(b.start)),
-            ("end", u64s(b.end)),
-            ("next", u64s(b.next)),
-            ("kind", u8s(b.kind)),
-            ("diagnostic", Arc::new(StringArray::from(b.diagnostic)) as ArrayRef),
+            ("block_id", u32_column(b.block_id, None)),
+            ("source", dictionary_column(b.source, None, sources.clone())?),
+            ("line", u32_column(b.line, None)),
+            ("start", u64_column(b.start, None)),
+            ("end", u64_column(b.end, None)),
+            ("next", u64_column(b.next, None)),
+            ("kind", u8_column(b.kind)),
+            (
+                "diagnostic",
+                Arc::new(text_column(b.diagnostic.texts, Some(b.diagnostic.valid))?) as ArrayRef,
+            ),
         ])?;
+        let address_values: ArrayRef = Arc::new(text_column(w.address.values, None)?);
+        let group_values: ArrayRef = Arc::new(text_column(w.group.values, None)?);
+        let (name_start, name_end) = range_columns(w.name);
+        let (index_start, index_end) = range_columns(w.index);
+        let (value_start, value_end) = range_columns(w.value);
         let words = arrow_table(vec![
-            ("block_id", u32s(w.block_id)),
-            ("word", u32s(w.word)),
-            ("parent", Arc::new(UInt32Array::from(w.parent)) as ArrayRef),
-            ("kind", u8s(w.kind)),
-            ("address", Arc::new(address) as ArrayRef),
-            ("group", Arc::new(StringArray::from(w.group)) as ArrayRef),
-            ("start", u64s(w.start)),
-            ("end", u64s(w.end)),
-            ("name_start", opt_u64s(w.name_start)),
-            ("name_end", opt_u64s(w.name_end)),
-            ("index_start", opt_u64s(w.index_start)),
-            ("index_end", opt_u64s(w.index_end)),
-            ("value_start", opt_u64s(w.value_start)),
-            ("value_end", opt_u64s(w.value_end)),
+            ("block_id", u32_column(w.block_id, None)),
+            ("word", u32_column(w.word, None)),
+            ("parent", u32_column(w.parent, Some(w.parent_valid))),
+            ("kind", u8_column(w.kind)),
+            (
+                "address",
+                dictionary_column(w.address.keys, Some(w.address.valid), address_values)?,
+            ),
+            (
+                "group",
+                dictionary_column(w.group.keys, Some(w.group.valid), group_values)?,
+            ),
+            ("start", u64_column(w.start, None)),
+            ("end", u64_column(w.end, None)),
+            ("name_start", name_start),
+            ("name_end", name_end),
+            ("index_start", index_start),
+            ("index_end", index_end),
+            ("value_start", value_start),
+            ("value_end", value_end),
         ])?;
         Ok((blocks, words))
     }
 
+    /// The sources of a map (#163), scanned and ready to be mapped. The
+    /// tables are built when asked for, so a caller that streams the map
+    /// never holds all of it.
+    #[pyclass(frozen)]
+    struct SourceMapSource {
+        mapper: Arc<Mapper>,
+        /// The dictionary values of the `source` column.
+        sources: arrow_array::ArrayRef,
+    }
+
+    #[pymethods]
+    impl SourceMapSource {
+        /// The source names in id order: `""`, then the subprogram names as passed.
+        fn source_names(&self) -> Vec<String> {
+            self.mapper.source_names().to_vec()
+        }
+
+        /// The number of mapped blocks of each source, in id order.
+        fn block_counts(&self) -> Vec<usize> {
+            self.mapper.block_counts()
+        }
+
+        /// The whole map as a list of `(blocks, words)` chunks in block order,
+        /// never empty.
+        fn tables(&self, py: Python<'_>) -> PyResult<Vec<(ArrowBatch, ArrowBatch)>> {
+            let mapper = self.mapper.clone();
+            let mut chunks = py.detach(move || mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS));
+            if chunks.is_empty() {
+                chunks.push(crate::source_map::Chunk::default());
+            }
+            chunks
+                .into_iter()
+                .map(|chunk| chunk_tables(chunk, &self.sources))
+                .collect()
+        }
+
+        /// An iterator of batches of `batch_size` blocks, each a list of
+        /// `(blocks, words)` chunks.
+        fn batches(&self, batch_size: usize) -> SourceMapBatches {
+            SourceMapBatches {
+                mapper: self.mapper.clone(),
+                sources: self.sources.clone(),
+                state: std::sync::Mutex::new(BatchCursor {
+                    specs: self.mapper.plan(batch_size, STREAM_CHUNK_BLOCKS).into(),
+                    mapped: std::collections::VecDeque::new(),
+                }),
+            }
+        }
+    }
+
+    /// Where a batch iterator stands.
+    struct BatchCursor {
+        /// The chunks not mapped yet.
+        specs: std::collections::VecDeque<crate::source_map::ChunkSpec>,
+        /// Chunks mapped ahead, each with whether it ends its batch.
+        mapped: std::collections::VecDeque<(crate::source_map::Chunk, bool)>,
+    }
+
+    /// The batches of a source map, mapped as they are asked for.
+    #[pyclass]
+    struct SourceMapBatches {
+        mapper: Arc<Mapper>,
+        sources: arrow_array::ArrayRef,
+        state: std::sync::Mutex<BatchCursor>,
+    }
+
+    #[pymethods]
+    impl SourceMapBatches {
+        fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+            slf
+        }
+
+        fn __next__(&self, py: Python<'_>) -> PyResult<Option<Vec<(ArrowBatch, ArrowBatch)>>> {
+            use rayon::prelude::*;
+            let mut state = self.state.lock().expect("batch cursor mutex poisoned");
+            let mut batch = Vec::new();
+            loop {
+                if state.mapped.is_empty() {
+                    // One chunk per thread at a time bounds what is mapped ahead.
+                    let ahead = rayon::current_num_threads().max(1).min(state.specs.len());
+                    if ahead == 0 {
+                        break;
+                    }
+                    let specs: Vec<_> = state.specs.drain(..ahead).collect();
+                    let mapper = self.mapper.clone();
+                    let chunks: Vec<_> = py.detach(move || {
+                        specs
+                            .par_iter()
+                            .map(|spec| (mapper.map_chunk(spec), spec.ends_batch))
+                            .collect()
+                    });
+                    state.mapped.extend(chunks);
+                }
+                let (chunk, ends_batch) = state.mapped.pop_front().expect("chunks were just mapped");
+                batch.push(chunk_tables(chunk, &self.sources)?);
+                if ends_batch {
+                    break;
+                }
+            }
+            Ok((!batch.is_empty()).then_some(batch))
+        }
+    }
+
+    /// Scan a program and its subprograms for the source map (#163). See
+    /// `nc_source_map` in the Python package.
+    #[pyfunction]
+    #[pyo3(signature = (input, subprograms = None, lines = None, input_is_path = false))]
+    fn nc_source_map(
+        input: PyBackedStr,
+        subprograms: Option<HashMap<String, PyBackedStr>>,
+        lines: Option<(usize, usize)>,
+        input_is_path: bool,
+        py: Python<'_>,
+    ) -> PyResult<SourceMapSource> {
+        let main = if input_is_path {
+            let text = std::fs::read_to_string(&*input)
+                .map_err(|e| PyErr::new::<PyValueError, _>(format!("Error reading input file '{}': {}", input, e)))?;
+            MapText::File(text)
+        } else {
+            MapText::Python(input)
+        };
+        let subprograms: Vec<(String, MapText)> = subprograms
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, text)| (name, MapText::Python(text)))
+            .collect();
+        let mapper = py
+            .detach(move || Mapper::new(main, subprograms, lines))
+            .map_err(|error| PyErr::new::<PyValueError, _>(error.to_string()))?;
+        let names = crate::source_map::Texts::from_iter(mapper.source_names().iter().map(String::as_str));
+        Ok(SourceMapSource {
+            sources: Arc::new(text_column(names, None)?),
+            mapper: Arc::new(mapper),
+        })
+    }
+
+    /// Interpret an NC program lazily into columnar batches: returns an iterator
+    /// of Arrow record batches (transferred zero-copy via `pyo3-arrow`), each
+    /// covering up to `batch_size` output rows and built column-wise on a worker
+    /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
+    /// `nc_to_dataframe`.
     #[pyfunction]
     #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true, comment_rows = true, include_block_ids = false))]
     #[allow(clippy::too_many_arguments)]
@@ -1413,8 +1599,18 @@ mod python_bindings {
         m.add_function(wrap_pyfunction!(nc_to_rows, m)?)?;
         m.add_function(wrap_pyfunction!(nc_to_batches, m)?)?;
         m.add_function(wrap_pyfunction!(nc_source_map, m)?)?;
-        m.add_class::<NcRowIterator>()?;
-        m.add_class::<NcBatchIterator>()?;
+        m.add_class::<SourceMapSource>()?;
+        m.add_class::<SourceMapBatches>()?;
+        let block_kinds: Vec<&str> = crate::source_map::BlockKind::ALL
+            .iter()
+            .map(|kind| kind.name())
+            .collect();
+        m.add("SOURCE_MAP_BLOCK_KINDS", block_kinds)?;
+        let word_kinds: Vec<&str> = crate::source_map::WordKind::ALL
+            .iter()
+            .map(|kind| kind.name())
+            .collect();
+        m.add("SOURCE_MAP_WORD_KINDS", word_kinds)?;
         m.add("NcError", m.py().get_type::<NcError>())?;
         Ok(())
     }

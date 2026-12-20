@@ -89,11 +89,8 @@ enum Word<'a> {
     /// An identifier that is neither a vocabulary command, a frame or
     /// reserved keyword, nor a word operator: a subprogram call with optional
     /// numeric arguments, stored like the grammar path's call value.
-    /// `value` preserves the trailing whitespace that pest's span includes;
-    /// `refused` mirrors `looks_like_axis_word_typo`, whose error is raised
-    /// at execution time like on the pest path (never for lines that are
-    /// decoded but not run).
-    Call { value: &'a str, refused: bool },
+    /// `value` preserves the trailing whitespace that pest's span includes.
+    Call { value: &'a str },
     /// A vocabulary-known keyword or `G<digits>` command: (group, as written).
     GCommand(&'static str, &'a str),
     /// An M code, as written.
@@ -517,7 +514,7 @@ fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<
                 .unwrap_or("(could not retrieve line)")
                 .to_string(),
             context: "line parsing".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
+            message: crate::interpreter::line_parse_message(state.get_line(line_no).unwrap_or_default(), &e),
         }
     })?;
     let block = parsed
@@ -784,18 +781,7 @@ fn execute_decoded(
                     }
                 }
             }
-            Word::Call { value, refused } => {
-                if *refused {
-                    let preview = state
-                        .get_line(line.line_no)
-                        .unwrap_or("(could not retrieve line)")
-                        .to_string();
-                    return Err(crate::interpret_rules::unseparated_words_error(
-                        value.trim(),
-                        line.line_no,
-                        preview,
-                    ));
-                }
+            Word::Call { value } => {
                 let last = output.last_mut().expect("row was just pushed");
                 if let Some(transformation) = crate::output::transformation_value(value) {
                     last.insert(crate::output::TRANSFORMATION_COLUMN, Value::Str(transformation));
@@ -879,7 +865,7 @@ fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::itera
             column: Some(col),
             preview,
             context: "line parsing".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
+            message: crate::interpreter::line_parse_message(state.get_line(line_no).unwrap_or_default(), &e),
         }
     })?;
     Ok(parsed
@@ -1227,6 +1213,14 @@ fn decode_line_inner<'a>(
                 }
                 let code = &line[word_start..i];
                 if letter == b'M' {
+                    // The block check refuses a sixth M code when the block runs.
+                    let m_codes = arena[words_start..]
+                        .iter()
+                        .filter(|w| matches!(w, Word::MCode(_)))
+                        .count();
+                    if m_codes >= 5 {
+                        return DecodeResult::NeedsGrammar;
+                    }
                     arena.push(Word::MCode(code));
                 } else {
                     match classify_g_command(&normalize_g_command(code)) {
@@ -1333,6 +1327,21 @@ fn decode_line_inner<'a>(
                     // guard; TRUE/FALSE etc. are not commands. Only claim
                     // plain keyword commands.
                     Some((group, _modal)) if !is_frame_keyword(word) => {
+                        // `BSPLINE P=2` is a repeat count on a G keyword, which the block check refuses.
+                        let mut rest = i;
+                        skip_ws(&mut rest);
+                        if matches!(bytes.get(rest), Some(b'P' | b'p')) {
+                            let digits = bytes[rest + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+                            let mut after = rest + 1 + digits;
+                            let literal = digits > 0
+                                && !bytes
+                                    .get(after)
+                                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
+                            skip_ws(&mut after);
+                            if literal || (digits == 0 && bytes.get(after) == Some(&b'=')) {
+                                return DecodeResult::NeedsGrammar;
+                            }
+                        }
                         arena.push(Word::GCommand(group, word));
                     }
                     Some(_) => return DecodeResult::NeedsGrammar,
@@ -1385,7 +1394,10 @@ fn decode_line_inner<'a>(
                         }
                         let value = &line[word_start..ws_end];
                         i = ws_end;
-                        let refused = !has_args && crate::interpret_rules::looks_like_axis_word_typo(word);
+                        // The block check refuses such a word when the block runs (#140).
+                        if !has_args && crate::block_check::looks_like_axis_word_typo(word) {
+                            return DecodeResult::NeedsGrammar;
+                        }
                         // `P=3 FOO` is a repeat count before the name, an error the grammar reports.
                         let p_before = arena[words_start..].iter().any(|w| match w {
                             Word::Assign(key, _) | Word::AssignDynamic { key, .. } => key.eq_ignore_ascii_case("P"),
@@ -1394,7 +1406,7 @@ fn decode_line_inner<'a>(
                         if p_before {
                             return DecodeResult::NeedsGrammar;
                         }
-                        arena.push(Word::Call { value, refused });
+                        arena.push(Word::Call { value });
                         // A repetition count or a second call after the call needs the grammar.
                         let mut rest = i;
                         skip_ws(&mut rest);
@@ -2028,8 +2040,7 @@ M30
                 super::Word::Assign(key, _) | super::Word::AssignDynamic { key, .. } => with("assign", None, key),
                 super::Word::GCommand(group, written) => with("g_command", Some(group), written),
                 super::Word::MCode(code) => with("m_code", None, code),
-                super::Word::Call { refused: true, .. } => return Some(vec![("refused", String::new(), None, None)]),
-                super::Word::Call { value, .. } => with("call", None, value.trim()),
+                super::Word::Call { value } => with("call", None, value.trim()),
             });
         }
         if let Some(comment) = decoded.comment {
@@ -2040,10 +2051,10 @@ M30
 
     /// The top-level words of the source map in the shape of [`decoder_words`].
     fn map_words(line: &str) -> Vec<Compared> {
+        use crate::source_map::WordKind;
         let mapped = crate::source_map::map_line(line);
-        if mapped.kind == "unparsed" {
-            return vec![("refused", String::new(), None, None)];
-        }
+        // The decoder runs a line without the block check, so it must claim none the check refuses.
+        assert_eq!(mapped.diagnostic, None, "the decoder claims {line:?}");
         let text = |range: &std::ops::Range<usize>| line[range.clone()].to_uppercase();
         mapped
             .words
@@ -2051,10 +2062,10 @@ M30
             .filter(|w| w.parent.is_none())
             .map(|w| {
                 let (kind, range) = match w.kind {
-                    "block_number" => ("block_number", w.value.clone().expect("digits")),
-                    "label" => ("label", w.name.clone().expect("name")),
-                    "address" | "assignment" => ("assign", w.name.clone().expect("name")),
-                    other => (other, w.span.clone()),
+                    WordKind::BlockNumber => ("block_number", w.value.clone().expect("digits")),
+                    WordKind::Label => ("label", w.name.clone().expect("name")),
+                    WordKind::Address | WordKind::Assignment => ("assign", w.name.clone().expect("name")),
+                    other => (other.name(), w.span.clone()),
                 };
                 (kind, text(&range), Some(range), w.group)
             })
@@ -2104,7 +2115,8 @@ M30
         let tokens = [
             "N10", "N", "10", "X5", "X", "Y1", "=", "5", "-3", "2.5", ".5", "AND", "OR", "TRANS", "DEF", "IC(2)",
             "(3*R1)", "(", ")", "*", "LBL:", ";c", ";Ø", "G1", "M3", "R1", "_V", "E", "F100", "IF", "GOTOF", "T",
-            "\"s\"", "x5", "n10", "G01", "g003", "M03", "+.5", "1.", "BSPLINE", "CALLED", "N10G55", "P2", "\t",
+            "\"s\"", "x5", "n10", "G01", "g003", "M03", "+.5", "1.", "BSPLINE", "CALLED", "N10G55", "P2", "\t", "M5",
+            "M30", "M8", "M9", "G999", "G58", "TOFRAME", "PRESETON", "RET", "/", "/1",
         ];
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
         let mut next = |bound: usize| {
@@ -2131,6 +2143,124 @@ M30
             claimed > 1_000,
             "the soup should exercise the decoder, claimed {claimed}"
         );
+    }
+
+    /// The error of running `program` with `subprograms`, as `(kind, details)`.
+    fn refusal(program: &str, subprograms: &[(&str, &str)], stage1: bool) -> Option<(&'static str, String)> {
+        std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+        let extensions = crate::subprogram::Extensions {
+            subprograms: subprograms
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let result =
+            crate::interpreter::nc_to_table_with(program, None, None, None, 100, false, None, true, None, extensions);
+        std::env::remove_var("NC_STAGE1");
+        result.err().map(|error| (error.kind(), error.details()))
+    }
+
+    /// The error kinds of what a run finds only when it executes a block.
+    const RUN_STATE_KINDS: [&str; 5] = [
+        "axis_used_as_variable",
+        "feed_not_programmed",
+        "jump_target_not_found",
+        "missing_axis_mapping",
+        "parse_context",
+    ];
+
+    #[test]
+    fn the_error_of_a_program_is_the_diagnostic_of_its_line() {
+        // #163: in a program of several lines the run stops on one of them; when the
+        // map has a diagnostic for that line it is the error, whichever driver ran.
+        let _guard = env_lock();
+        let soup = crate::source_map::tests::soup_lines(6_000, 0xE703_7ED1_A0B4_28DB);
+        let mut matched = 0;
+        for lines in soup.chunks(4) {
+            let program = lines.join("\n");
+            let mapper = crate::source_map::SourceMapper::new(program.as_str(), Vec::new(), None).unwrap();
+            let chunks = mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS);
+            for stage1 in [false, true] {
+                std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+                let result = nc_to_table(&program, None, None, None, 100, false, None, true, None);
+                std::env::remove_var("NC_STAGE1");
+                let Err(error) = result else { continue };
+                let Some(line) = error.location().map(|location| location.line) else {
+                    assert!(RUN_STATE_KINDS.contains(&error.kind()), "{program:?}: {error}");
+                    continue;
+                };
+                match chunks[0].blocks.diagnostic.get(line - 1) {
+                    Some(diagnostic) if !RUN_STATE_KINDS.contains(&error.kind()) || error.details() == diagnostic => {
+                        matched += 1;
+                        assert_eq!(error.details(), diagnostic, "line {line} of {program:?}");
+                    }
+                    // A value error of an earlier pass over the same line.
+                    Some(_) => {}
+                    None => assert!(
+                        RUN_STATE_KINDS.contains(&error.kind()),
+                        "line {line} of {program:?} has no diagnostic: {error}"
+                    ),
+                }
+            }
+        }
+        assert!(matched > 1_000, "{matched} matched");
+    }
+
+    #[test]
+    fn map_diagnostics_are_the_refusals_of_the_interpreter() {
+        // #163: each line as a program. A diagnostic is the error the run raises, and
+        // a run that fails without one fails on a value, a name or a jump destination.
+        let _guard = env_lock();
+        let soup = crate::source_map::tests::soup_lines(6_000, 0xA076_1D64_78BD_642F);
+        let lines: Vec<&str> = crate::source_map::tests::fixture_lines()
+            .into_iter()
+            .chain(soup.iter().map(String::as_str))
+            .collect();
+        let registries: [&[(&str, &str)]; 2] = [&[], &[("A1B", "M17\n"), ("foo", "M17\n"), ("N10G55", "M17\n")]];
+        let (mut refused, mut ran) = (0, 0);
+        let mut seen = std::collections::BTreeSet::new();
+        for line in lines {
+            for subprograms in registries {
+                let texts = subprograms
+                    .iter()
+                    .map(|(name, text)| (name.to_string(), *text))
+                    .collect();
+                let mapper = crate::source_map::SourceMapper::new(line, texts, None).expect("names are distinct");
+                let chunks = mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS);
+                let diagnostic = chunks
+                    .first()
+                    .and_then(|chunk| chunk.blocks.diagnostic.get(0))
+                    .map(str::to_string);
+                for stage1 in [false, true] {
+                    let error = refusal(line, subprograms, stage1);
+                    match (&diagnostic, &error) {
+                        (Some(expected), Some((_, details))) => {
+                            refused += 1;
+                            assert_eq!(details, expected, "{line:?} with {} subprograms", subprograms.len());
+                        }
+                        (Some(expected), None) => panic!("{line:?} runs, but the map says: {expected}"),
+                        (None, Some((kind, details))) => {
+                            seen.insert((*kind, details.clone(), line));
+                        }
+                        (None, None) => ran += 1,
+                    }
+                }
+            }
+        }
+        // Without a diagnostic a run fails only on what it finds when it executes.
+        for (kind, details, line) in &seen {
+            assert!(
+                RUN_STATE_KINDS.contains(kind),
+                "{line:?} fails without a diagnostic: {details}"
+            );
+            // The block check words its refusals as unsupported or as a call error.
+            assert!(
+                !details.contains("in the same block") && !details.contains("not supported"),
+                "{line:?} is refused as written, without a diagnostic: {details}"
+            );
+        }
+        assert!(refused > 1_000 && ran > 500, "{refused} refused, {ran} ran");
     }
 
     fn run_comment_rows(program: &str, stage1: bool, omit_comment_rows: bool) -> Table {

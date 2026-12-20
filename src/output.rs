@@ -146,6 +146,9 @@ impl CellMap {
 #[derive(Debug, Default, Clone)]
 pub struct Row {
     pub line_no: usize,
+    /// The source-map id of the row's line (#163), when the run numbers its
+    /// blocks: the line of the innermost subprogram for a row inside a call.
+    pub block_id: Option<u32>,
     /// Column keys are interned `&'static str` (see `intern_column`): the hot
     /// per-block output path allocates no heap String per cell key.
     pub cells: CellMap,
@@ -156,6 +159,17 @@ pub struct Row {
     pub variable_changes: Vec<(String, f64)>,
     /// Frame changes first seen at this block (`include_frame_events`).
     pub frame_events: Vec<FrameEvent>,
+}
+
+/// The call the rows are produced in.
+#[derive(Debug, Clone)]
+pub(crate) struct CallContext {
+    /// The main-program line of the outermost call.
+    pub call_line: usize,
+    /// The call path, `OUTER/INNER`.
+    pub path: String,
+    /// The `block_id` of line 1 of the innermost subprogram, in a numbered run.
+    pub first_block: Option<u32>,
 }
 
 /// One change of the programmable frame, as it rides on a row to the sink.
@@ -177,6 +191,7 @@ impl Row {
     #[inline]
     pub fn reset_for_reuse(&mut self) {
         self.line_no = 0;
+        self.block_id = None;
         self.cells.clear();
         self.variable_changes.clear();
         self.frame_events.clear();
@@ -453,7 +468,9 @@ pub struct OutputRows {
     warned_g91: bool,
     /// Set while a subprogram runs: the main-program line of the outermost
     /// call and the call path (`OUTER/INNER`), stamped on every row.
-    call_context: Option<(usize, String)>,
+    call_context: Option<CallContext>,
+    /// Stamp each row with its `block_id` (#163).
+    number_blocks: bool,
     /// The call path and subprogram line to stamp on the row being filled.
     current_subprogram: Option<(String, usize)>,
     /// Cells from `start` (modal G groups, F) for the first row with output.
@@ -695,6 +712,7 @@ impl OutputRows {
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
+            number_blocks: false,
             current_subprogram: None,
             seed: Vec::new(),
             modal: ModalTracker::default(),
@@ -714,6 +732,7 @@ impl OutputRows {
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
+            number_blocks: false,
             current_subprogram: None,
             seed: Vec::new(),
             modal: ModalTracker::default(),
@@ -801,6 +820,7 @@ impl OutputRows {
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
+            number_blocks: false,
             current_subprogram: None,
             seed: Vec::new(),
             modal: ModalTracker::default(),
@@ -831,27 +851,24 @@ impl OutputRows {
         }
     }
 
-    /// Number the rows' `block_id` column by `index` (batch output only).
-    pub(crate) fn set_block_index(&mut self, index: crate::source_map::BlockIndex) {
-        let index = std::sync::Arc::new(index);
+    /// Stamp every row with the `block_id` of its line (#163); the batch
+    /// sinks put it in the `block_id` column.
+    pub(crate) fn number_blocks(&mut self) {
+        self.number_blocks = true;
         match &mut self.sink {
-            RowSink::Batch(sink) => sink.builder.set_block_index(index),
-            RowSink::SharedBatch(sink) => sink
-                .lock()
-                .expect("batch sink mutex poisoned")
-                .builder
-                .set_block_index(index),
-            _ => {}
+            RowSink::Batch(sink) => sink.builder.emit_block_ids = true,
+            RowSink::SharedBatch(sink) => sink.lock().expect("batch sink mutex poisoned").builder.emit_block_ids = true,
+            RowSink::Collect(_) | RowSink::Stream(_) => {}
         }
     }
 
     /// Set or clear the subprogram stamp for the rows started from here on,
     /// returning the previous one.
-    pub(crate) fn set_call_context(&mut self, context: Option<(usize, String)>) -> Option<(usize, String)> {
+    pub(crate) fn set_call_context(&mut self, context: Option<CallContext>) -> Option<CallContext> {
         std::mem::replace(&mut self.call_context, context)
     }
 
-    pub(crate) fn call_context(&self) -> Option<&(usize, String)> {
+    pub(crate) fn call_context(&self) -> Option<&CallContext> {
         self.call_context.as_ref()
     }
 
@@ -943,6 +960,7 @@ impl OutputRows {
                 flattened: Vec::new(),
                 warned_g91: self.warned_g91,
                 call_context: self.call_context.clone(),
+                number_blocks: self.number_blocks,
                 current_subprogram: self.current_subprogram.clone(),
                 seed: self.seed.clone(),
                 modal: self.modal.clone(),
@@ -1071,15 +1089,26 @@ impl OutputRows {
     /// Begin the row for the block at `line_no`, flushing the previous row.
     pub fn start_row(&mut self, line_no: usize) -> Result<(), ParsingError> {
         self.flush()?;
-        match &self.call_context {
-            Some((call_line, name)) => {
-                self.current.line_no = *call_line;
-                self.current_subprogram = Some((name.clone(), line_no));
+        let first_block = match &self.call_context {
+            Some(context) => {
+                self.current.line_no = context.call_line;
+                self.current_subprogram = Some((context.path.clone(), line_no));
+                context.first_block
             }
             None => {
                 self.current.line_no = line_no;
                 self.current_subprogram = None;
+                Some(0)
             }
+        };
+        if self.number_blocks {
+            // Never a null id: a source without a number is a defect of the run setup.
+            let id = first_block
+                .zip(line_no.checked_sub(1))
+                .and_then(|(first, index)| u32::try_from(index).ok()?.checked_add(first));
+            self.current.block_id = Some(id.ok_or_else(|| ParsingError::ParseError {
+                message: format!("internal error: line {line_no} of the running source has no block id"),
+            })?);
         }
         Ok(())
     }
@@ -1703,8 +1732,8 @@ pub struct BatchBuilder {
     disable_forward_fill: bool,
     /// Prepend the `line_no` source-line column to every batch (opt-in).
     emit_line_no: bool,
-    /// Prepend the `block_id` column, numbered by this index (opt-in).
-    block_index: Option<std::sync::Arc<crate::source_map::BlockIndex>>,
+    /// Put the rows' `block_id` after `line_no` (opt-in).
+    pub(crate) emit_block_ids: bool,
     /// Columns seen in any batch so far, in canonical order. Grows monotonically
     /// so a column, once emitted, stays in every later batch (forward-filled or
     /// null), which is what lets the batches concatenate back to the whole
@@ -1723,7 +1752,7 @@ impl BatchBuilder {
         BatchBuilder {
             disable_forward_fill,
             emit_line_no: false,
-            block_index: None,
+            emit_block_ids: false,
             columns: Vec::new(),
             fill: FxMap::default(),
             slots: FxMap::default(),
@@ -1738,18 +1767,10 @@ impl BatchBuilder {
         self
     }
 
-    /// Opt into the `block_id` column, numbered by `index`.
-    pub(crate) fn set_block_index(&mut self, index: std::sync::Arc<crate::source_map::BlockIndex>) {
-        self.block_index = Some(index);
-    }
-
-    /// The block id of a kept row: its subprogram line inside a call, else its main-program line.
-    fn block_id(index: &crate::source_map::BlockIndex, line_no: usize, cells: &CellMap) -> Option<i64> {
-        let id = match (cells.get(SUBPROGRAM_COLUMN), cells.get(SUBPROGRAM_LINE_COLUMN)) {
-            (Some(Value::Str(path)), Some(Value::Float(line))) => index.subprogram_block(path, *line as usize),
-            _ => index.main_block(line_no),
-        };
-        id.map(i64::from)
+    /// Opt into the `block_id` column (default off), filled from [`Row::block_id`].
+    pub fn with_block_ids(mut self, emit_block_ids: bool) -> Self {
+        self.emit_block_ids = emit_block_ids;
+        self
     }
 
     /// Build the [`Table`] for one batch of rows, updating the carried
@@ -1768,7 +1789,7 @@ impl BatchBuilder {
         self.build(
             rows.iter()
                 .filter(|r| !r.cells.is_empty())
-                .map(|r| (r.line_no, BatchCells::Shared(&r.cells)))
+                .map(|r| (r.line_no, r.block_id, BatchCells::Shared(&r.cells)))
                 .collect(),
         )
     }
@@ -1779,19 +1800,13 @@ impl BatchBuilder {
         self.build(
             rows.iter_mut()
                 .filter(|r| !r.cells.is_empty())
-                .map(|r| (r.line_no, BatchCells::Owned(&mut r.cells)))
+                .map(|r| (r.line_no, r.block_id, BatchCells::Owned(&mut r.cells)))
                 .collect(),
         )
     }
 
-    fn build(&mut self, mut kept: Vec<(usize, BatchCells)>) -> Table {
+    fn build(&mut self, mut kept: Vec<(usize, Option<u32>, BatchCells)>) -> Table {
         let height = kept.len();
-        // Read before the cells are moved out below.
-        let block_ids: Option<Vec<Option<i64>>> = self.block_index.as_ref().map(|index| {
-            kept.iter()
-                .map(|(line_no, cells)| Self::block_id(index, *line_no, cells.map()))
-                .collect()
-        });
         // One typed builder per known column, each pre-filled with `height`
         // nulls. A column first seen in this batch gets a builder appended and
         // is moved to its canonical place after the pass.
@@ -1802,7 +1817,7 @@ impl BatchBuilder {
         // builder. Interning does not guarantee one instance per name, so a
         // key instance not seen before is matched by content once.
         let slots = &mut self.slots;
-        for (row_index, (_, cells)) in kept.iter_mut().enumerate() {
+        for (row_index, (_, _, cells)) in kept.iter_mut().enumerate() {
             cells.for_each(|key, value| {
                 let instance = (key.as_ptr() as usize, key.len());
                 let position = match slots.get(&instance) {
@@ -1838,13 +1853,21 @@ impl BatchBuilder {
         // value per kept row, never null and never forward-filled. It is not a
         // cell key, so it stays out of `self.columns` / `canonical_order` and is
         // simply prepended. Default off keeps the output schema unchanged.
-        let extra = usize::from(self.emit_line_no) + usize::from(block_ids.is_some());
+        let extra = usize::from(self.emit_line_no) + usize::from(self.emit_block_ids);
         let mut columns: Vec<(String, Column)> = Vec::with_capacity(self.columns.len() + extra);
         if self.emit_line_no {
-            let line_no_column = Column::Int(kept.iter().map(|&(line_no, _)| Some(line_no as i64)).collect());
+            let line_no_column = Column::Int(kept.iter().map(|&(line_no, _, _)| Some(line_no as i64)).collect());
             columns.push((LINE_NO_COLUMN.to_string(), line_no_column));
         }
-        if let Some(block_ids) = block_ids {
+        if self.emit_block_ids {
+            let block_ids = kept
+                .iter()
+                .map(|(_, block_id, _)| {
+                    Some(i64::from(
+                        block_id.expect("start_row numbers every row of a numbered run"),
+                    ))
+                })
+                .collect();
             columns.push((BLOCK_ID_COLUMN.to_string(), Column::Int(block_ids)));
         }
         for (&name, builder) in self.columns.iter().zip(builders) {
@@ -1871,13 +1894,6 @@ enum BatchCells<'a> {
 }
 
 impl BatchCells<'_> {
-    fn map(&self) -> &CellMap {
-        match self {
-            BatchCells::Shared(cells) => cells,
-            BatchCells::Owned(cells) => cells,
-        }
-    }
-
     fn for_each(&mut self, mut f: impl FnMut(&'static str, Value)) {
         match self {
             BatchCells::Shared(cells) => cells.iter().for_each(|(&key, value)| f(key, value.clone())),
@@ -1979,7 +1995,11 @@ impl Table {
     /// batch over all rows.
     pub fn from_rows(rows: &[Row], disable_forward_fill: bool) -> Table {
         // The whole-file / CLI path never emits line_no (opt-in, default off).
-        BatchBuilder::new(disable_forward_fill).build_batch(rows)
+        // The rows of a numbered run all carry their block id.
+        let numbered = rows.first().is_some_and(|row| row.block_id.is_some());
+        BatchBuilder::new(disable_forward_fill)
+            .with_block_ids(numbered)
+            .build_batch(rows)
     }
 
     pub fn height(&self) -> usize {
@@ -2061,6 +2081,7 @@ mod tests {
             .map(|i| {
                 let mut row = Row {
                     line_no: i + 1,
+                    block_id: None,
                     ..Row::default()
                 };
                 if i != 2 {
@@ -2105,6 +2126,7 @@ mod tests {
             .map(|i| {
                 let mut row = Row {
                     line_no: i + 1,
+                    block_id: None,
                     ..Row::default()
                 };
                 row.cells.insert(intern_column("X"), Value::Float(i as f64));

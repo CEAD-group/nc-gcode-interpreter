@@ -166,6 +166,8 @@ pub(crate) fn scan_jump_targets(block_pairs: &[Pair<Rule>]) -> HashMap<String, V
                     let key = format!("N:{}", canonical_block_number(item.as_str().trim()));
                     targets.entry(key).or_default().push(index);
                 }
+                // A skipped block keeps its number and label as jump destinations.
+                Rule::skip_marker => {}
                 Rule::label_def => {
                     let name = item
                         .into_inner()
@@ -835,48 +837,20 @@ fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
 /// against the vocabulary table: the column key is the G-group name, the
 /// value the canonical command. An unknown G number is a hard error, like
 /// alarm 12470 "undefined G function" on a real control.
-fn interpret_g_command(g_command: Pair<Rule>, state: &mut State) -> Result<(&'static str, String), ParsingError> {
-    let command_str = g_command.as_str().trim().to_string();
+fn interpret_g_command(g_command: Pair<Rule>, state: &mut State) -> (&'static str, String) {
     // Normalize both case and padding: downstream frame/curve handling
     // compares canonical codes, so g02 and G018 must become G2 and G18.
-    let code = crate::modal_groups::normalize_g_command(&command_str);
-    if let Some(error) = value_taking_g_command(&code, &g_command, state) {
-        return Err(error);
+    let code = crate::modal_groups::normalize_g_command(g_command.as_str().trim());
+    let (group, modal) =
+        crate::modal_groups::classify_g_command(&code).expect("the block check refuses an unknown G code");
+    // The frame model needs the active plane for RPL and the arc check.
+    if group == "gg06_plane_select" {
+        state.set_plane(&code);
     }
-    match crate::modal_groups::classify_g_command(&code) {
-        Some((group, modal)) => {
-            // The frame model needs the active plane for RPL and the arc check.
-            if group == "gg06_plane_select" {
-                state.set_plane(&code);
-            }
-            if modal && state.ext.active() {
-                state.ext.modal_g.insert(group, code.clone());
-            }
-            Ok((group, code))
-        }
-        None => {
-            let (line_no, preview) = get_error_context(&g_command, state);
-            Err(ParsingError::UnknownGCommand {
-                line_no,
-                preview,
-                code: command_str.to_uppercase(),
-            })
-        }
+    if modal && state.ext.active() {
+        state.ext.modal_g.insert(group, code.clone());
     }
-}
-/// G group 3 words whose axis values are no target position. Read as a plain
-/// G word they would turn those values into a move.
-fn value_taking_g_command(code: &str, g_command: &Pair<Rule>, state: &State) -> Option<ParsingError> {
-    if !matches!(code, "G58" | "G59" | "G25" | "G26" | "G110" | "G111" | "G112") {
-        return None;
-    }
-    let (line_no, preview) = get_error_context(g_command, state);
-    Some(ParsingError::UnsupportedStatement {
-        line_no,
-        preview,
-        statement: format!("{code} after another statement"),
-        hint: format!("{code} takes the axis values of its block and must start a separate NC block."),
-    })
+    (group, code)
 }
 fn interpret_m_command(m_command: Pair<Rule>) -> (String, String) {
     // Log the interpretd M command for debugging
@@ -1347,10 +1321,14 @@ fn run_subprogram_pass(
     }
     let caller_source = state.swap_source(subprogram.source.clone(), subprogram.line_offsets.clone());
     let (outer_line, path) = match output.call_context() {
-        Some((line, path)) => (*line, format!("{path}/{name}")),
+        Some(context) => (context.call_line, format!("{}/{name}", context.path)),
         None => (call_line, name.to_string()),
     };
-    let caller_context = output.set_call_context(Some((outer_line, path)));
+    let caller_context = output.set_call_context(Some(crate::output::CallContext {
+        call_line: outer_line,
+        path,
+        first_block: subprogram.first_block,
+    }));
 
     let result = match interpret_blocks(blocks, output, state) {
         Ok(BlockFlow::Jump(request)) => Err(request.into_not_found_error(state)),
@@ -1523,11 +1501,11 @@ pub(crate) struct CallParts<'i> {
     /// The subprogram name, uppercased.
     pub(crate) name: String,
     /// The call as recorded in the call column.
-    text: String,
-    arguments: Option<Pair<'i, Rule>>,
-    pcall: bool,
-    path: Option<&'i str>,
-    repetitions: Option<Pair<'i, Rule>>,
+    pub(crate) text: String,
+    pub(crate) arguments: Option<Pair<'i, Rule>>,
+    pub(crate) pcall: bool,
+    pub(crate) path: Option<&'i str>,
+    pub(crate) repetitions: Option<Pair<'i, Rule>>,
 }
 
 pub(crate) fn call_parts<'i>(statement: &Pair<'i, Rule>) -> CallParts<'i> {
@@ -1565,129 +1543,24 @@ pub(crate) fn call_parts<'i>(statement: &Pair<'i, Rule>) -> CallParts<'i> {
 
 /// The number of program runs set with `P<n>` or `P=<expr>` after a call.
 fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, ParsingError> {
-    let value = match pair.clone().into_inner().next() {
-        Some(p) if p.as_rule() == Rule::call_repetitions_literal => p.as_str()[1..].parse::<f64>().unwrap_or(f64::NAN),
-        Some(p) => evaluate_expression(p, state)?,
-        None => f64::NAN,
+    let value = match crate::block_check::literal_repetitions(&pair) {
+        Some(literal) => literal,
+        None => match pair.clone().into_inner().next() {
+            Some(expression) => evaluate_expression(expression, state)?,
+            None => f64::NAN,
+        },
     };
-    // Manual 4.2.3.3: an INT from 1 to 9999.
-    if value.fract() != 0.0 || !(1.0..=9999.0).contains(&value) {
-        return Err(annotate_error(
-            &pair,
-            "subprogram call",
-            format!("the number of program repetitions must be an integer from 1 to 9999, got {value}"),
-            state,
-        ));
-    }
-    Ok(value as u32)
+    crate::block_check::repetition_count(value)
+        .map_err(|message| annotate_error(&pair, "subprogram call", message, state))
 }
 
-/// A block holds one subprogram call: the output row has one call cell, and
-/// a second call would silently replace the first. A repeat count before the
-/// name would otherwise run the call once or set a variable P.
-/// `PRESETON` and `PRESETONS` stand alone in their block (manual 4.8.5): next
-/// to motion words the row could not tell the preset values from the movement.
-fn reject_mixed_preset(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
-    let mut preset: Option<Pair<Rule>> = None;
-    let mut others = 0;
-    for item in block.clone().into_inner() {
-        match item.as_rule() {
-            Rule::block_number | Rule::label_def | Rule::comment => {}
-            Rule::statement => {
-                let call = item
-                    .clone()
-                    .into_inner()
-                    .next()
-                    .filter(|inner| inner.as_rule() == Rule::non_returning_function_call)
-                    .filter(|inner| crate::output::is_preset_call(inner.as_str()));
-                match call {
-                    Some(call) if preset.is_none() => preset = Some(call),
-                    _ => others += 1,
-                }
-            }
-            _ => others += 1,
-        }
-    }
-    match preset {
-        Some(call) if others > 0 => {
-            let name = call_parts(&call).name;
-            Err(annotate_error(
-                &call,
-                &name,
-                format!("{name} must be alone in the block (manual 4.8.5)"),
-                state,
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
-pub(crate) fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
-    reject_mixed_preset(block, state)?;
-    let mut first: Option<Pair<Rule>> = None;
-    let mut count_before: Option<Pair<Rule>> = None;
-    for statement in block.clone().into_inner().filter(|p| p.as_rule() == Rule::statement) {
-        let Some(item) = statement.into_inner().next() else {
-            continue;
-        };
-        if item.as_rule() == Rule::assignment
-            && item
-                .as_str()
-                .split('=')
-                .next()
-                .is_some_and(|lhs| lhs.trim().eq_ignore_ascii_case("P"))
-        {
-            count_before.get_or_insert(item);
-            continue;
-        }
-        if item.as_rule() != Rule::non_returning_function_call {
-            continue;
-        }
-        let call = item;
-        let parts = call_parts(&call);
-        // `P3` ahead of a call parses as a call named P3.
-        let count_shaped = parts.name.len() > 1
-            && parts.name.starts_with('P')
-            && parts.name[1..].bytes().all(|b| b.is_ascii_digit())
-            && !parts.text.contains('(');
-        if count_shaped && first.is_none() && count_before.is_none() {
-            count_before = Some(call);
-            continue;
-        }
-        let is_g_keyword = !parts.text.contains('(')
-            && !parts.pcall
-            && parts.repetitions.is_none()
-            && crate::modal_groups::classify_g_command(&parts.name).is_some();
-        if is_g_keyword {
-            continue;
-        }
-        if let Some(count) = count_before.as_ref().filter(|_| first.is_none()) {
-            return Err(annotate_error(
-                &count,
-                "subprogram call",
-                format!(
-                    "{} before the call {}: a repeat count follows the subprogram name (manual 4.2.3.3)",
-                    count.as_str().trim(),
-                    call.as_str().trim()
-                ),
-                state,
-            ));
-        }
-        if let Some(first) = &first {
-            return Err(annotate_error(
-                &call,
-                "subprogram call",
-                format!(
-                    "{} follows the call {} in the same block; program one call per block",
-                    call.as_str().trim(),
-                    first.as_str().trim()
-                ),
-                state,
-            ));
-        }
-        first = Some(call);
-    }
-    Ok(())
+/// Refuse `block` when the static block check refuses it, located in the running source.
+pub(crate) fn check_block(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
+    let registry = crate::block_check::Registry {
+        is_subprogram: &|name| state.ext.subprograms.contains_key(name),
+        is_required: &|name| state.ext.required.contains(name),
+    };
+    crate::block_check::check_block(block, &registry, &|pair| get_error_context(pair, state))
 }
 
 /// `FGROUP(<axes>)` (manual 3.7.1): the comma-separated channel axes the path
@@ -1697,16 +1570,8 @@ pub(crate) fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<()
 fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, ParsingError> {
     let parts = call_parts(call);
     // Bare `FGROUP` without parentheses is not the predefined procedure.
-    if parts.name != "FGROUP" || !parts.text.contains('(') {
+    if !crate::block_check::is_fgroup(&parts) {
         return Ok(None);
-    }
-    if parts.pcall || parts.repetitions.is_some() {
-        return Err(annotate_error(
-            call,
-            "FGROUP",
-            "FGROUP is a predefined procedure; PCALL and a repeat count do not apply".to_string(),
-            state,
-        ));
     }
     let mut axes: Vec<String> = Vec::new();
     for argument in parts.arguments.into_iter().flat_map(|arguments| arguments.into_inner()) {
@@ -1732,52 +1597,15 @@ fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, 
 fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(String, f64)>>, ParsingError> {
     let parts = call_parts(call);
     let name = parts.name.as_str();
-    if (name != "PRESETON" && name != "PRESETONS") || !parts.text.contains('(') {
+    if !crate::block_check::is_preset(&parts) {
         return Ok(None);
     }
-    if parts.pcall || parts.repetitions.is_some() {
-        return Err(annotate_error(
-            call,
-            name,
-            format!("{name} is a predefined procedure; PCALL and a repeat count do not apply"),
-            state,
-        ));
-    }
-    // The grammar skips an omitted argument, which would shift the pairs after it.
-    let omitted = parts.arguments.as_ref().is_some_and(|arguments| {
-        // Commas inside a string literal separate nothing.
-        let mut quoted = false;
-        let text: String = arguments
-            .as_str()
-            .chars()
-            .filter(|&c| {
-                quoted ^= c == '"';
-                !quoted && c != '"' && !c.is_whitespace()
-            })
-            .collect();
-        text.starts_with(',') || text.contains(",,")
-    });
-    if omitted {
-        return Err(annotate_error(
-            call,
-            name,
-            format!("{name} does not take omitted arguments"),
-            state,
-        ));
-    }
+    // The block check has refused a decorated call, omitted arguments and an odd count.
     let arguments: Vec<Pair<Rule>> = parts
         .arguments
         .into_iter()
         .flat_map(|arguments| arguments.into_inner())
         .collect();
-    if arguments.is_empty() || arguments.len() % 2 == 1 || arguments.len() > 16 {
-        return Err(annotate_error(
-            call,
-            name,
-            format!("{name} takes one to eight pairs of an axis and its new actual value"),
-            state,
-        ));
-    }
     let mut presets = Vec::new();
     for pair in arguments.chunks(2) {
         let axis = pair[0].as_str().trim().to_uppercase();
@@ -3244,12 +3072,45 @@ fn evaluate_relational_operator(operator: Pair<Rule>, lhs: f64, rhs: f64) -> Res
         }),
     }
 }
+/// The pairs of a structure statement that carry content, in order: those
+/// inside its head (condition, counter assignment, end value), a comment and
+/// the body blocks. The keyword pairs are left out.
+pub(crate) fn structure_parts<'i>(statement: Pair<'i, Rule>) -> Vec<Pair<'i, Rule>> {
+    let is_keyword = |rule: Rule| {
+        matches!(
+            rule,
+            Rule::block_if_kw
+                | Rule::while_kw
+                | Rule::for_kw
+                | Rule::to_kw
+                | Rule::until_kw
+                | Rule::loop_kw
+                | Rule::repeat_kw
+                | Rule::else_kw
+                | Rule::endif_kw
+                | Rule::endwhile_kw
+                | Rule::endfor_kw
+                | Rule::endloop_kw
+        )
+    };
+    let mut parts = Vec::new();
+    for pair in statement.into_inner() {
+        match pair.as_rule() {
+            Rule::if_head | Rule::while_head | Rule::for_head | Rule::until_line => {
+                parts.extend(pair.into_inner().filter(|part| !is_keyword(part.as_rule())))
+            }
+            rule if is_keyword(rule) => {}
+            _ => parts.push(pair),
+        }
+    }
+    parts
+}
 fn interpret_statement_if(
     element: Pair<Rule>,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
-    let mut pairs = element.into_inner().peekable();
+    let mut pairs = structure_parts(element).into_iter().peekable();
 
     // Match the condition
     let condition = pairs
@@ -3330,7 +3191,7 @@ fn interpret_statement_while(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
-    let mut pairs = element.into_inner();
+    let mut pairs = structure_parts(element).into_iter();
     let condition = pairs.next().expect("Expected a pair, got none");
     let blocks = pairs.next().expect("Expected a pair, got none");
     let mut loop_count = 0;
@@ -3357,7 +3218,7 @@ fn interpret_statement_loop(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
-    let mut pairs = element.into_inner();
+    let mut pairs = structure_parts(element).into_iter();
     let blocks = pairs.next().expect("Expected a pair, got none");
     let mut loop_count = 0;
     loop {
@@ -3378,7 +3239,7 @@ fn interpret_statement_for(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
-    let mut pairs = element.into_inner();
+    let mut pairs = structure_parts(element).into_iter();
 
     // Parse and execute the assignment statement
     let assignment = pairs.next().expect("Expected an assignment, got none");
@@ -3447,7 +3308,7 @@ fn interpret_statement_repeat_until(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
-    let mut pairs = element.into_inner();
+    let mut pairs = structure_parts(element).into_iter();
     let first_pair = pairs.next().expect("Expected a pair, got none");
     let blocks;
     match first_pair.as_rule() {
@@ -3629,22 +3490,8 @@ fn interpret_control(element: Pair<Rule>, output: &mut Output, state: &mut State
             Rule::if_goto_statement => interpret_if_goto(pair, state)?,
             Rule::case_statement => interpret_case(pair, state)?,
             // RET returns like M17; at the top level it ends the program.
-            Rule::return_statement => {
-                // RET(<target>, ...) continues at a block of the caller.
-                if pair
-                    .clone()
-                    .into_inner()
-                    .any(|part| part.as_rule() == Rule::function_arguments)
-                {
-                    return Err(annotate_error(
-                        &pair,
-                        "RET",
-                        "RET with arguments (a return target) is not supported".to_string(),
-                        state,
-                    ));
-                }
-                BlockFlow::EndProgram
-            }
+            // The block check has refused RET with a return target.
+            Rule::return_statement => BlockFlow::EndProgram,
             Rule::gotos_statement => {
                 // GOTOS repeats the program only when the PLC requests it via
                 // <Chan>.basic.out.enableGoToStart; without that request the
@@ -3730,33 +3577,6 @@ pub(crate) fn is_end_of_program_m_code(code: &str) -> bool {
     matches!(digits.trim_start_matches('0'), "2" | "17" | "30")
 }
 
-/// True for words that look like an axis word with a typo or a missing
-/// space: a letter directly followed by a digit, with more letters later
-/// (Y2O, X10Y20, N10G55). A subprogram called by its name starts with two
-/// letters or an underscore and a letter (manual 4.2.1.2), so such a word is
-/// never a call; `L10` (an L subprogram number) has no later letter.
-pub(crate) fn looks_like_axis_word_typo(name: &str) -> bool {
-    let chars: Vec<char> = name.chars().collect();
-    chars.len() >= 3
-        && chars[0].is_ascii_alphabetic()
-        && chars[1].is_ascii_digit()
-        && chars[2..].iter().any(|c| c.is_ascii_alphabetic())
-}
-
-/// The error for a parenless word of the [`looks_like_axis_word_typo`] shape
-/// (#140): reading it as a call would silently drop the words it holds.
-pub(crate) fn unseparated_words_error(name: &str, line_no: usize, preview: String) -> ParsingError {
-    ParsingError::UnsupportedStatement {
-        line_no,
-        preview,
-        statement: format!("The word '{name}'"),
-        hint: "It is not a subprogram name, which starts with two letters or an underscore and a letter \
-               (manual 4.2.1.2). Separate the words with spaces (N10 G55 instead of N10G55), or correct \
-               the axis word (Y20 instead of Y2O)."
-            .to_string(),
-    }
-}
-
 fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
     // Grammar:
     // statement           =  {
@@ -3774,7 +3594,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
         let last = output.last_mut().expect("Output vector should not be empty");
         match statement.as_rule() {
             Rule::non_returning_function_call => {
-                let (line_no, preview) = get_error_context(&statement, state);
+                let (line_no, _) = get_error_context(&statement, state);
                 if let Some(axes) = interpret_fgroup(&statement, state)? {
                     last.insert(crate::output::intern_column(FGROUP_COLUMN), Value::Str(axes));
                     continue;
@@ -3840,64 +3660,13 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                     }
                 }
                 let value = call.text;
-                let name = call.name.as_str();
-                let decorated = call.pcall || repetitions.is_some();
+                // Keyword-shaped G commands (POLY, BSPLINE, SOFT, CP, ...) parse
+                // as bare words; the vocabulary table tells them from a call.
+                // The block check has refused every other reading of the word.
                 if !value.contains('(') {
-                    // Frame instructions are only interpreted as frame_op at
-                    // the start of a block ("alone in the block" per manual
-                    // 3.12.2.1). Reaching this point means one followed
-                    // another statement, and e.g. `G1 MIRROR X0` would
-                    // silently move X to 0. Error loudly - independent of the
-                    // G-vocabulary table, which does not carry every frame
-                    // keyword (e.g. CROTS).
-                    if FRAME_KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(name)) {
-                        return Err(ParsingError::UnsupportedStatement {
-                            line_no,
-                            preview,
-                            statement: format!("The frame instruction {} after another statement", name),
-                            hint: "Frame instructions must be programmed in a separate NC block \
-                                   (manual 3.12.2.1)."
-                                .to_string(),
-                        });
-                    }
-                    // Accepting these as a plain modal word would read every
-                    // following block in the wrong frame.
-                    if ORIENTATION_FRAME_COMMANDS
-                        .iter()
-                        .any(|kw| kw.eq_ignore_ascii_case(name))
-                    {
-                        return Err(ParsingError::UnsupportedStatement {
-                            line_no,
-                            preview,
-                            statement: format!("The frame rotation {}", name.to_uppercase()),
-                            hint: "TOFRAME, TOROT and PAROT rotate the frame to the tool or workpiece \
-                                   orientation, which depends on machine kinematics the interpreter does \
-                                   not model. Program the rotation with ROT/AROT instead."
-                                .to_string(),
-                        });
-                    }
-                    // Keyword-shaped G commands (POLY, BSPLINE, SOFT, CP, ...)
-                    // parse as bare words; the vocabulary table decides
-                    // whether this is a G command or a subprogram call.
-                    if let Some((group, _modal)) = crate::modal_groups::classify_g_command(name) {
-                        if decorated {
-                            return Err(annotate_error(
-                                &statement,
-                                "subprogram call",
-                                format!("{name} is a G command, not a subprogram: PCALL and P do not apply"),
-                                state,
-                            ));
-                        }
-                        // `value` may carry trailing whitespace from the
-                        // backtracked optional argument list; store the
-                        // trimmed word uppercased like the g_command path.
-                        last.insert(group, Value::Str(name.to_string()));
+                    if let Some((group, _modal)) = crate::modal_groups::classify_g_command(&call.name) {
+                        last.insert(group, Value::Str(call.name));
                         continue;
-                    }
-                    // Y2O, X10Y20 or N10G55 cannot be a call by name; calling
-                    // it would silently lose the move (#140).
-                    if looks_like_axis_word_typo(name) {
-                        return Err(unseparated_words_error(value.trim(), line_no, preview));
                     }
                 }
                 if let Some(transformation) = crate::output::transformation_value(&value) {
@@ -3906,12 +3675,12 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                 last.insert("non_returning_function_call", Value::Str(value));
             }
             Rule::g_command => {
-                let (key, value) = interpret_g_command(statement, state)?;
+                let (key, value) = interpret_g_command(statement, state);
                 last.insert(key, Value::Str(value));
             }
             Rule::g_command_numbered => {
                 let inner = statement.into_inner().next().expect("Error parsing g_command_numbered");
-                let (key, value) = interpret_g_command(inner, state)?;
+                let (key, value) = interpret_g_command(inner, state);
                 last.insert(key, Value::Str(value));
             }
             Rule::m_command => {
@@ -4405,7 +4174,7 @@ pub(crate) fn interpret_block(
         Rule::block => {
             // Start this block's output row, flushing the previous one.
             let line_no = element.line_col().0;
-            reject_second_call(&element, state)?;
+            check_block(&element, state)?;
             let suppressed = begin_offset_block(&element, state, line_no)?;
             output.start_row(line_no)?;
             let omit_comment = state.ext.omit_comment_rows && is_comment_line(&element);

@@ -94,10 +94,29 @@ def nc_to_batches(
 
 __all__ = ["nc_to_batches", "nc_to_rows"]
 
+SOURCE_MAP_BLOCK_KINDS: list[str]
+"""The block kinds of the source map; a kind column holds indices into this list."""
+SOURCE_MAP_WORD_KINDS: list[str]
+"""The word kinds of the source map; a kind column holds indices into this list."""
+
+class SourceMapBatches:
+    """The batches of a source map, each a list of ``(blocks, words)`` Arrow chunks."""
+
+    def __iter__(self) -> SourceMapBatches: ...
+    def __next__(self) -> list[tuple[Any, Any]]: ...
+
+class SourceMapSource:
+    """The scanned sources of a source map; tables are built when asked for."""
+
+    def source_names(self) -> list[str]: ...
+    def block_counts(self) -> list[int]: ...
+    def tables(self) -> list[tuple[Any, Any]]: ...
+    def batches(self, batch_size: int) -> SourceMapBatches: ...
+
 def nc_source_map(
     input: str,
     subprograms: dict[str, str] | None = None,
     lines: tuple[int, int] | None = None,
     input_is_path: bool = False,
-) -> tuple[Any, Any]:
-    """The source map of a program: ``(blocks, words)`` as Arrow batches."""
+) -> SourceMapSource:
+    """Scan a program and its subprograms for the source map."""

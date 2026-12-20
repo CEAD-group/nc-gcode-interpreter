@@ -124,15 +124,18 @@ pub fn nc_to_table_with(
             format!("more than one entry for {name} (names are not case-sensitive)"),
         ));
     }
-    state.ext = crate::subprogram::ExtState::new(extensions);
+    let source: SourceText = input.into();
+    state.ext = crate::subprogram::ExtState::new(extensions, source.as_str())?;
     // Definitions, variables and start are global: applied before the main
     // program opens its own level.
     let seed = apply_inputs(inputs, &mut state)?;
     state.ext.begin_main();
     let mut output = OutputRows::collect();
+    if state.ext.number_blocks {
+        output.number_blocks();
+    }
     output.seed_first_row(seed);
     install_flattener(&mut output, &state, flatten_tolerance)?;
-    let source: SourceText = input.into();
     output.set_source(source.clone(), state.is_axis("F"));
     interpret_source(source, &mut state, &mut output)?;
     let rows = output.finish_into(&mut state)?;
@@ -387,14 +390,10 @@ pub fn nc_to_batch_stream_with(
         ));
     }
     let source: SourceText = input.into();
-    let block_index = extensions.include_block_ids.then(|| {
-        let subprograms = extensions.subprograms.iter().map(|(n, t)| (n.as_str(), t.as_str()));
-        crate::source_map::BlockIndex::new(source.as_str(), subprograms).0
-    });
     let defer_rows = extensions.defer_rows;
     let reject_undeclared = extensions.reject_undeclared_assignments;
     let list_undeclared = extensions.include_undeclared_names || reject_undeclared;
-    state.ext = crate::subprogram::ExtState::new(extensions);
+    state.ext = crate::subprogram::ExtState::new(extensions, source.as_str())?;
     let seed = apply_inputs(inputs, &mut state)?;
     state.ext.begin_main();
     // After the inputs: definition files and `variables` declare names, they are not checked.
@@ -409,8 +408,8 @@ pub fn nc_to_batch_stream_with(
         events_sender,
         emit_line_no,
     );
-    if let Some(index) = block_index {
-        output.set_block_index(index);
+    if state.ext.number_blocks {
+        output.number_blocks();
     }
     if state.ext.has_external() && !defer_rows {
         state.ext.flush = output.share_batch_sink();
@@ -471,7 +470,7 @@ pub(crate) fn interpret_source(
                 column: Some(col),
                 preview,
                 context: "initial file parsing".to_string(),
-                message: describe_parse_error(&e),
+                message: line_parse_message(state.get_line(line).unwrap_or_default(), &e),
             }
         })?
         .next()
@@ -498,20 +497,23 @@ pub(crate) fn interpret_source(
     }
 }
 
+/// The message of the parse error `error` on the line `line`: what the line
+/// grammar says of that line, so that every driver and the source map word
+/// one error alike. `error` words it when the line parses on its own.
+pub(crate) fn line_parse_message(line: &str, error: &pest::error::Error<Rule>) -> String {
+    let line = line.trim_end_matches(['\r', '\n']);
+    match NCParser::parse(Rule::source_line, line) {
+        Err(line_error) => describe_parse_error(&line_error),
+        Ok(_) => describe_parse_error(error),
+    }
+}
+
 /// Turn a pest parse error into a human message: the expected-rule set is
 /// mapped to user-facing phrasing and deduplicated (all sixty G-group rules
 /// collapse into one "a G code" entry) instead of leaking grammar-internal
 /// rule names like `gg08_work_offset`.
-/// Why a block with a skip marker is refused (#163): the program text does
-/// not say which skip levels the operator activates (manual 3.2.2.5).
-pub(crate) const SKIP_MARKER_MESSAGE: &str = "a block skip marker (/ or /n) is not supported: whether the block runs \
-     depends on the skip levels the operator activates (manual 3.2.2.5)";
-
 pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
     use pest::error::ErrorVariant;
-    if error.line().trim_start_matches([' ', '\t']).starts_with('/') {
-        return SKIP_MARKER_MESSAGE.to_string();
-    }
     // `X1 ELSE X2` fails deep inside the statement rules ("expected a
     // number" for the E of ELSE); the misplaced keyword is the real cause.
     if let Some((keyword, _)) = crate::structure_scan::misplaced_structure_keyword(error.line()) {
@@ -533,6 +535,8 @@ pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
             // so the message names what may actually appear there.
             let rules = positives.iter().flat_map(|rule| match rule {
                 Rule::concat_operand => vec![Rule::expression, Rule::string_value],
+                // Never suggested: the interpreter refuses a block that has one.
+                Rule::skip_marker => vec![],
                 other => vec![*other],
             });
             for rule in rules {
@@ -632,11 +636,20 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::condition => "a condition",
         Rule::body_end_kw => "a control-structure keyword (ELSE/ENDIF/...)",
         Rule::relational_operator => "a comparison operator",
-        Rule::if_statement | Rule::if_goto_statement => "IF",
-        Rule::while_statement => "WHILE",
-        Rule::for_statement => "FOR",
-        Rule::repeat_until_statement => "REPEAT",
-        Rule::loop_statement => "LOOP",
+        Rule::if_statement | Rule::if_goto_statement | Rule::if_head | Rule::block_if_kw => "IF",
+        Rule::while_statement | Rule::while_head | Rule::while_kw => "WHILE",
+        Rule::for_statement | Rule::for_head | Rule::for_kw => "FOR",
+        Rule::repeat_until_statement | Rule::repeat_kw => "REPEAT",
+        Rule::loop_statement | Rule::loop_kw => "LOOP",
+        Rule::to_kw => "TO",
+        Rule::until_line | Rule::until_kw => "UNTIL",
+        Rule::else_kw => "ELSE",
+        Rule::endif_kw => "ENDIF",
+        Rule::endwhile_kw => "ENDWHILE",
+        Rule::endfor_kw => "ENDFOR",
+        Rule::endloop_kw => "ENDLOOP",
+        Rule::structure_line | Rule::structure_word => "a control-structure keyword",
+        Rule::skip_marker => "a block skip marker (/)",
         Rule::case_statement | Rule::case_kw => "CASE",
         Rule::case_arm => "a CASE arm (<constant> GOTO...)",
         Rule::case_default | Rule::default_kw => "DEFAULT",

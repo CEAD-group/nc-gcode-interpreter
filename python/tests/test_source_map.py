@@ -157,13 +157,69 @@ def test_crlf_terminator_is_outside_the_block():
         assert program.encode()[block["end"] : block["next"]] == b"\r\n"
 
 
-def test_blocks_without_spaces_are_unparsed_with_the_interpreter_error():
-    blocks = nc_source_map(FIXTURES["no_spaces"]).blocks
-    assert blocks["kind"].cast(pl.String).to_list() == ["statement", "unparsed", "unparsed", "statement"]
-    diagnostic = blocks["diagnostic"][1]
-    assert "The word 'N10G55' is not supported" in diagnostic
+def test_blocks_without_spaces_keep_their_words_and_carry_the_interpreter_error():
+    program = FIXTURES["no_spaces"]
+    smap = nc_source_map(program)
+    assert smap.blocks["kind"].cast(pl.String).to_list() == ["statement"] * 4
+    diagnostics = smap.blocks["diagnostic"].to_list()
+    assert diagnostics[0] is None and diagnostics[3] is None
+    assert "The word 'N10G55' is not supported" in diagnostics[1]
+    assert "The word 'N20G1X3' is not supported" in diagnostics[2]
+    assert smap.words.filter(pl.col("block_id") == 1)["kind"].cast(pl.String).to_list() == ["call"]
     with pytest.raises(NcError, match="The word 'N10G55' is not supported"):
-        nc_to_dataframe(FIXTURES["no_spaces"])
+        nc_to_dataframe(program)
+
+
+def test_a_supplied_subprogram_name_is_not_refused():
+    """The map decides with the registry of the run (#140): A1B is a call when A1B is supplied."""
+    program = "G1 X0 F100\nA1B\nX1\n"
+    assert "The word 'A1B'" in nc_source_map(program).blocks["diagnostic"][1]
+    with pytest.raises(NcError, match="The word 'A1B'"):
+        nc_to_dataframe(program)
+    subprograms = {"a1b": "X5\nM17\n"}
+    assert nc_source_map(program, subprograms=subprograms).blocks["diagnostic"].to_list() == [None] * 5
+    df, _ = nc_to_dataframe(program, subprograms=subprograms)
+    assert df["X"].to_list() == [0.0, 0.0, 5.0, 5.0, 1.0]
+
+
+REFUSED_AS_WRITTEN = [
+    "G1 MIRROR X0",
+    "G0 X1 TRANS X5",
+    "CALL FOO",
+    "DEFINE X AS Y",
+    "WHEN TRUE DO M3",
+    "REPEATB LBL1",
+    "P3 FOO",
+    "P=3 FOO",
+    "TOFRAME",
+    "G999 X1",
+    'RET("LBL", 1)',
+    "M1 M2 M3 M4 M5 M6",
+    "ENDIF",
+    "IF R1>2",
+    "N10G55",
+    "/1 N10 G1 X1",
+    "/",
+    "/9",
+    "/N10 G1 X1 (bad",
+    "/10 X1",
+    "G1 X10 Y=",
+    "X1 ELSE",
+    "BSPLINE P=2",
+]
+
+
+@pytest.mark.parametrize("line", REFUSED_AS_WRITTEN)
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_the_diagnostic_is_the_error_of_the_run(line, stage1, monkeypatch):
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    diagnostic = nc_source_map(line).blocks["diagnostic"][0]
+    assert diagnostic is not None
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(line)
+    assert excinfo.value.line == 1
+    details = str(excinfo.value).split("Details: ", 1)[1]
+    assert " ".join(details.split()) == diagnostic
 
 
 def test_unparsed_lines_keep_their_range_and_the_map_goes_on():
@@ -176,14 +232,70 @@ def test_unparsed_lines_keep_their_range_and_the_map_goes_on():
 
 
 def test_skip_blocks_are_mapped_and_refused_by_the_interpreter():
-    program = "G1 X0 F100\n/1 N20 X5\n/ X6\n"
+    program = "G1 X0 F100\n/1 N20 X5\n/ X6\n/\n/9 ; note\n"
     smap = nc_source_map(program)
     assert words_as_text(program, smap)[3] == ("skip", "/1", "/", None, "1")
-    assert smap.blocks["diagnostic"][1].startswith("a block skip marker")
+    assert smap.blocks["kind"].cast(pl.String).to_list() == ["statement"] * 5
+    for diagnostic in smap.blocks["diagnostic"].to_list()[1:]:
+        assert diagnostic.startswith("The block skip marker '/")
     with pytest.raises(NcError) as excinfo:
         nc_to_dataframe(program)
     assert excinfo.value.line == 2
+    assert excinfo.value.kind == "unsupported_statement"
     assert "skip marker" in str(excinfo.value)
+
+
+def test_a_skip_block_with_a_second_error_shows_that_error():
+    for line in ("/N10 G1 X1 (bad", "/10 X1"):
+        block = nc_source_map(line).blocks.row(0, named=True)
+        assert block["kind"] == "unparsed"
+        assert block["diagnostic"].startswith("expected")
+        with pytest.raises(NcError) as excinfo:
+            nc_to_dataframe(line)
+        assert excinfo.value.kind == "parse_context"
+        assert "skip marker" not in str(excinfo.value)
+
+
+def test_a_skip_block_that_never_runs_does_not_stop_the_program():
+    df, _ = nc_to_dataframe("G1 X0 F100\nGOTOF END\n/ X5\nEND: X1\n")
+    assert df["X"].to_list() == [0.0, 1.0]
+
+
+def test_strings_in_conditions_cases_and_returns_are_words():
+    program = 'IF S1=="M30" GOTOF EE\nWHILE S1<>"G1 X5"\nENDWHILE\nCASE (S1=="a") OF 1 GOTOF EE DEFAULT GOTOF EE\nEE: RET("x", 1)\n'
+    texts = words_as_text(program)
+    strings = [(whole, value) for kind, whole, _, _, value in texts if kind == "string"]
+    assert strings == [('"M30"', "M30"), ('"G1 X5"', "G1 X5"), ('"a"', "a"), ('"x"', "x")]
+    # No word inside a string is an NC word.
+    assert [kind for kind, whole, *_ in texts if whole in ("M30", "G1", "X5")] == []
+
+
+def test_repeat_counts_and_call_paths_are_child_words():
+    program = 'PCALL /_N_WKS_DIR/FOO(1) P=2\nFOO P3\n'
+    smap = nc_source_map(program)
+    assert words_as_text(program, smap) == [
+        ("call", "PCALL /_N_WKS_DIR/FOO(1) P=2", "FOO", None, "(1)"),
+        ("path", "/_N_WKS_DIR/", None, None, "/_N_WKS_DIR/"),
+        ("repetitions", "P=2", "P", None, "2"),
+        ("call", "FOO P3", "FOO", None, None),
+        ("repetitions", "P3", "P", None, "3"),
+    ]
+    assert smap.words["parent"].to_list() == [None, 0, 0, None, 0]
+
+
+def test_every_byte_of_a_parsed_line_is_in_a_top_level_word():
+    program = "\n".join(REFUSED_AS_WRITTEN + list(FIXTURES["structures"].split("\n")) + ['T="A B" D1', "FOO(1, 2) P2"])
+    source = program.encode()
+    smap = nc_source_map(program)
+    top = smap.words.filter(pl.col("parent").is_null())
+    for block in smap.blocks.filter(~pl.col("kind").is_in(["unparsed", "blank"])).iter_rows(named=True):
+        covered = bytearray(block["end"] - block["start"])
+        for word in top.filter(pl.col("block_id") == block["block_id"]).iter_rows(named=True):
+            for offset in range(word["start"], word["end"]):
+                assert not covered[offset - block["start"]]
+                covered[offset - block["start"]] = 1
+        outside = bytes(b for b, c in zip(source[block["start"] : block["end"]], covered, strict=True) if not c)
+        assert outside.strip(b" \t") == b""
 
 
 def test_lines_that_never_run_are_mapped():
@@ -348,3 +460,96 @@ def test_every_kind_has_its_name():
         "comment",
         "unparsed",
     ]
+
+
+def test_a_byte_order_mark_counts_only_at_the_start():
+    """A mark that is not first is text of its line, so the ids after it stay those of the run."""
+    subprograms = {"SUB": "\ufeffX1\nM17\n"}
+    smap = nc_source_map("G0 X1\n\ufeff", subprograms=subprograms)
+    assert smap.blocks.select("block_id", "source", "line", "start", "end").rows() == [
+        (0, "", 1, 0, 5),
+        (1, "", 2, 6, 9),
+        (2, "SUB", 1, 3, 5),
+        (3, "SUB", 2, 6, 9),
+    ]
+    assert smap.blocks["kind"].cast(pl.String).to_list() == ["statement", "unparsed", "statement", "statement"]
+    rows = joined_rows("G0 X1\nSUB\n\n", subprograms)
+    assert rows.select("source", "line").rows() == [("", 1), ("", 2), ("SUB", 1), ("SUB", 2)]
+
+
+def test_kind_names_come_from_the_extension():
+    import nc_gcode_interpreter._internal as internal
+
+    smap = nc_source_map("X1")
+    assert smap.blocks["kind"].dtype == pl.Enum(internal.SOURCE_MAP_BLOCK_KINDS)
+    assert smap.words["kind"].dtype == pl.Enum(internal.SOURCE_MAP_WORD_KINDS)
+    assert internal.SOURCE_MAP_BLOCK_KINDS[-1] == "unparsed"
+
+
+def test_an_empty_program_has_empty_tables_with_the_schema():
+    smap = nc_source_map("")
+    assert smap.blocks.is_empty() and smap.words.is_empty()
+    assert smap.blocks.schema == nc_source_map("X1").blocks.schema
+    assert smap.words.schema == nc_source_map("X1").words.schema
+    assert list(smap.iter_batches()) == []
+    assert smap.block_at(0) is None
+    assert smap.words_in(0, 10).is_empty()
+
+
+def large_program(lines: int) -> str:
+    return "".join(f"N{i} G1 X{i} Y=R1 ; c\n" if i % 7 else f'MSG("line {i}")\n' for i in range(1, lines + 1))
+
+
+def test_iter_batches_maps_on_demand_and_equals_the_full_map():
+    program = large_program(20_000)
+    subprograms = {"SUB": "PROC SUB\nX1\nM17\n"}
+    smap = nc_source_map(program, subprograms=subprograms)
+    batches = list(smap.iter_batches(batch_size=9_000))
+    # Iterating does not build the full tables.
+    assert smap._tables is None
+    assert [blocks.height for blocks, _ in batches] == [9_000, 9_000, 2_003]
+    assert pl.concat([blocks for blocks, _ in batches]).equals(smap.blocks)
+    assert pl.concat([words for _, words in batches]).equals(smap.words)
+    for blocks, words in batches:
+        ids = blocks["block_id"]
+        assert words["block_id"].is_between(ids[0], ids[-1]).all()
+    with pytest.raises(ValueError, match="at least 1"):
+        next(smap.iter_batches(batch_size=0))
+
+
+def test_a_map_of_many_chunks_equals_the_maps_of_its_regions():
+    """The full map is built in chunks in parallel; ``lines=`` maps a region in sequence."""
+    program = large_program(70_000)
+    smap = nc_source_map(program, subprograms={"SUB": "X1\nM17\n"})
+    assert smap.blocks.n_chunks() > 1
+    assert smap.blocks["block_id"].to_list() == list(range(70_002))
+    for first, last in [(1, 3), (65_530, 65_545), (69_990, 70_000)]:
+        region = nc_source_map(program, subprograms={"SUB": "X1\nM17\n"}, lines=(first, last))
+        ids = list(range(first - 1, last))
+        assert region.blocks.equals(smap.blocks.filter(pl.col("block_id").is_in(ids)))
+        assert region.words.equals(smap.words.filter(pl.col("block_id").is_in(ids)))
+
+
+def test_lookups_search_within_their_source():
+    program = large_program(70_000)
+    sub = "N1 X1\nJERKLIM[RA1]=100\nM17\n"
+    smap = nc_source_map(program, subprograms={"SUB": sub})
+    blocks = smap.blocks
+    for row in (0, 1, 65_535, 65_536, 69_999):
+        block = blocks.row(row, named=True)
+        assert smap.block_at(block["start"]) == block
+        assert smap.block_at(block["next"] - 1) == block
+        inside = smap.words_in(block["start"], block["end"])
+        assert inside.equals(smap.words.filter(pl.col("block_id") == block["block_id"]))
+    # A range over a chunk boundary gives the words of both sides.
+    before, after = blocks.row(65_535, named=True), blocks.row(65_536, named=True)
+    across = smap.words_in(before["start"], after["end"])
+    assert across["block_id"].unique().sort().to_list() == [65_535, 65_536]
+    assert smap.block_at(len(program.encode())) is None
+    # The same offsets in the subprogram are its own blocks.
+    assert smap.block_at(0, source="SUB")["block_id"] == 70_000
+    assert smap.block_at(sub.index("JERK"), source="SUB")["line"] == 2
+    assert smap.words_in(0, len(sub), source="SUB")["address"].to_list() == ["N", "X", "JERKLIM", "M"]
+    assert smap.words_in(sub.index("100"), sub.index("100"), source="SUB")["address"].to_list() == ["JERKLIM"]
+    assert smap.block_at(0, source="OTHER") is None
+    assert smap.words_in(0, 10, source="OTHER").is_empty()

@@ -430,6 +430,19 @@ impl ParsingError {
     }
 }
 
+impl ParsingError {
+    /// The message on one line, without the header that names the line and
+    /// shows its text: what the located templates print after `Details:`.
+    pub fn details(&self) -> String {
+        let text = self.to_string();
+        let body = text
+            .split_once("\nDetails: ")
+            .map_or(text.as_str(), |(_, details)| details);
+        let lines: Vec<&str> = body.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        lines.join(" ")
+    }
+}
+
 impl From<ParsingError> for std::io::Error {
     fn from(err: ParsingError) -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::Other, err.to_string())
@@ -439,6 +452,24 @@ impl From<ParsingError> for std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_leave_out_the_line_header() {
+        let located = ParsingError::UnsupportedStatement {
+            line_no: 3,
+            preview: "N10G55".to_string(),
+            statement: "The word 'N10G55'".to_string(),
+            hint: "Separate the words.".to_string(),
+        };
+        assert_eq!(
+            located.details(),
+            "The word 'N10G55' is not supported by this interpreter. Separate the words."
+        );
+        let context = ParsingError::with_context(2, "FOO BAR", "subprogram call", "one call per block");
+        assert_eq!(context.details(), "one call per block");
+        let plain = ParsingError::LoopLimit { limit: "5".to_string() };
+        assert_eq!(plain.details(), plain.to_string());
+    }
 
     #[test]
     fn location_extracts_line_column_context_and_text() {

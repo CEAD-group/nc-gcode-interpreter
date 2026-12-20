@@ -16,20 +16,51 @@ released to PyPI.
   `kind`, `address`, `group`, and `start`/`end`, `name_*`, `index_*` and
   `value_*` ranges). Ranges are half-open UTF-8 byte offsets into the
   unchanged text; a value range covers the whole expression, spaces
-  included (`JERKLIM[RA1]=100 + 50`). Comments, strings inside calls,
-  labels, jump targets, frame arguments and lines that never run are all
-  mapped. A line that does not parse, or that the interpreter refuses as
-  written (#140), keeps its range with kind `unparsed` and a diagnostic.
-  `words_in`, `block_at` and `iter_batches` query the tables; `lines=`
-  maps a region of the main program with the ids a full map gives it.
+  included (`JERKLIM[RA1]=100 + 50`). Comments, labels, jump targets, frame
+  arguments, strings (also in a condition, a `CASE` or a `RET`), the path of
+  a `PCALL`, a repeat count (`P3`) and lines that never run are all mapped.
+  Every byte of a parsed line that is not a space or a tab lies in one
+  top-level word.
+  - `kind` is what the grammar reads the line as. `unparsed` is a line the
+    grammar cannot read; it has no words.
+  - `diagnostic` is the error the interpreter raises for the block before
+    it evaluates a value, in the same words: a parse error, an unbalanced
+    control structure, or a block refused as written (a skip marker, words
+    without spaces (#140), a second call in the block, an unknown G code, a
+    frame instruction after another statement, a sixth M code, `RET` with
+    arguments). A refused block keeps its kind and its words. Pass the
+    `subprograms` of the run, because a word that names a supplied
+    subprogram is a call.
+  - A null diagnostic does not say that the block runs. Values, undefined
+    variables, axis names, jump destinations and the arguments of a
+    subprogram are checked when the block executes.
+  - The tables are built on first use, with `source`, `address` and `group`
+    as categoricals. `iter_batches` maps the program batch by batch without
+    building them. `words_in` and `block_at` search the sorted ranges of
+    one source; `lines=` maps a region of the main program with the ids a
+    full map gives it.
 - `include_block_ids=True` on `nc_to_batches` and `nc_to_dataframe` adds a
   `block_id` column with the source-map id of each row's line, the line of
   the innermost subprogram for a row produced inside a call.
 
 ### Changed
 
-- A block with a skip marker (`/`, `/1`) is still refused, now with an
-  error that names the skip marker instead of "expected a G code".
+- A block with a skip marker (`/`, `/1`) is refused with an
+  `unsupported_statement` error on its line when it runs, instead of a parse
+  error "expected a G code" before the run. Whether such a block runs
+  depends on the skip levels the operator activates (manual 3.2.2.5). A
+  skip block that the program jumps over no longer stops it, and a skip
+  block with another error shows that error. A skip marker on a control
+  structure line (`/ ENDIF`) is refused before the run.
+
+- A parse error has the same message whichever way the program is read
+  (whole file, line by line, or the lines the fast path leaves over): the
+  message of the grammar for that one line.
+
+- What a block may not contain (a second call, a frame instruction after
+  another statement, an unknown G code, a sixth M code, ...) is checked
+  before the values of the block are evaluated, so such a block now reports
+  that error and not an undefined variable in the same block.
 
 - A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
   `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused
@@ -40,6 +71,9 @@ released to PyPI.
   `L10`, calls with arguments and other names are unchanged.
 
 ### Fixed
+
+- A repeat count after a G keyword (`BSPLINE P=2`) is refused on every path.
+  The fast path ran it as an assignment to `P`.
 
 - A program, subprogram or definition file that starts with a UTF-8 byte
   order mark (U+FEFF) is read as if the mark were absent (#141). It was

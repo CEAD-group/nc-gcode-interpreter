@@ -77,6 +77,17 @@ fn scan_structures(input: &str) -> Result<ProgramShape, ParsingError> {
                 message: labelled_structure_message(&label, &keyword),
             });
         }
+        let is_structure = match word.as_str() {
+            "IF" => !contains_goto_word(line),
+            "WHILE" | "FOR" | "LOOP" | "REPEAT" | "ELSE" | "ENDIF" | "ENDWHILE" | "ENDFOR" | "ENDLOOP" | "UNTIL" => {
+                true
+            }
+            _ => false,
+        };
+        // Skipping a structure line would change the nesting of the blocks after it.
+        if is_structure && skip_marker_len(line.trim_start()) > 0 {
+            return Err(crate::block_check::skipped_structure_error(line_no, raw_line, &word));
+        }
         let error = |message: String| {
             Err(ParsingError::UnmatchedStructure {
                 line_no,
@@ -189,6 +200,7 @@ fn skip_block_prefix(line: &str) -> &str {
 /// line after the block number and label (see skip_block_prefix).
 fn split_block_prefix(line: &str) -> (Option<(usize, usize)>, &str) {
     let mut rest = line.trim_start();
+    rest = rest[skip_marker_len(rest)..].trim_start();
 
     // optional block number; the grammar's block_number_set is non-atomic,
     // so whitespace may separate the N from its digits ("N 123 IF ...")
@@ -210,6 +222,15 @@ fn split_block_prefix(line: &str) -> (Option<(usize, usize)>, &str) {
         rest = rest[word_end + 1..].trim_start();
     }
     (label, rest)
+}
+
+/// The length of a block skip marker (`/` or `/0` to `/9`) at the start of `text`.
+fn skip_marker_len(text: &str) -> usize {
+    match text.as_bytes() {
+        [b'/', digit, ..] if digit.is_ascii_digit() => 2,
+        [b'/', ..] => 1,
+        _ => 0,
+    }
 }
 
 fn word_len(text: &str) -> usize {

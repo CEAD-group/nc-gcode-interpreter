@@ -7,7 +7,10 @@ from typing import Any, Protocol, TypedDict
 import polars as pl
 
 from ._internal import (
+    SOURCE_MAP_BLOCK_KINDS,
+    SOURCE_MAP_WORD_KINDS,
     NcError,
+    SourceMapSource,
     __doc__,  # noqa: F401
 )
 from ._internal import nc_source_map as _nc_source_map
@@ -936,31 +939,25 @@ def nc_to_batches(
     return _BatchIterator(inner, work_offsets is not None)
 
 
-_WORD_KINDS = pl.Enum(
-    [
-        "skip",
-        "block_number",
-        "label",
-        "g_command",
-        "m_code",
-        "address",
-        "assignment",
-        "call",
-        "frame",
-        "definition",
-        "declaration",
-        "control",
-        "jump",
-        "jump_target",
-        "string",
-        "comment",
-    ]
-)
-_BLOCK_KINDS = pl.Enum(["statement", "comment", "blank", "structure", "definition", "proc", "unparsed"])
+_BLOCK_KINDS = pl.Enum(SOURCE_MAP_BLOCK_KINDS)
+_WORD_KINDS = pl.Enum(SOURCE_MAP_WORD_KINDS)
 
 
 def _kind_values(kinds: pl.Enum) -> pl.Series:
     return pl.Series(kinds.categories.to_list(), dtype=kinds)
+
+
+def _map_frames(chunks: "list[tuple[Any, Any]]") -> tuple[pl.DataFrame, pl.DataFrame]:
+    """The ``(blocks, words)`` frames of a list of chunks; the chunks are not copied together."""
+    block_kinds, word_kinds = _kind_values(_BLOCK_KINDS), _kind_values(_WORD_KINDS)
+    blocks, words = [], []
+    for block_chunk, word_chunk in chunks:
+        # Rust sends each kind as its index into the Enum's categories.
+        frame = pl.DataFrame(block_chunk)
+        blocks.append(frame.with_columns(block_kinds.gather(frame["kind"]).alias("kind")))
+        frame = pl.DataFrame(word_chunk)
+        words.append(frame.with_columns(word_kinds.gather(frame["kind"]).alias("kind")))
+    return pl.concat(blocks, rechunk=False), pl.concat(words, rechunk=False)
 
 
 class SourceMap:
@@ -972,21 +969,50 @@ class SourceMap:
     (the line without its terminator), ``next`` (the start of the following
     line), ``kind`` and ``diagnostic``. ``words`` has one row per word:
     ``block_id``, ``word`` (index within the block), ``parent`` (the
-    enclosing word, for a string in a call, an argument of a frame
-    instruction or a jump target), ``kind``, ``address`` (the name as
-    written), ``group`` (the G group of a G word), ``start`` and ``end``, and
-    the ``name``, ``index`` and ``value`` ranges (null when the word has no
-    such part). Every range is a half-open UTF-8 byte range over the
-    unchanged source text.
+    enclosing word, for a string, an argument of a frame instruction, a jump
+    target, the path of a PCALL or a repeat count), ``kind``, ``address``
+    (the name as written), ``group`` (the G group of a G word), ``start`` and
+    ``end``, and the ``name``, ``index`` and ``value`` ranges (null when the
+    word has no such part). Every range is a half-open UTF-8 byte range over
+    the unchanged source text.
+
+    The tables are built on first use. :meth:`iter_batches` maps the program
+    batch by batch without building them.
     """
 
-    def __init__(self, blocks: pl.DataFrame, words: pl.DataFrame) -> None:
-        # Rust sends each kind as its index into the Enum's categories.
-        self.blocks = blocks.with_columns(_kind_values(_BLOCK_KINDS).gather(blocks["kind"]).alias("kind"))
-        self.words = words.with_columns(_kind_values(_WORD_KINDS).gather(words["kind"]).alias("kind"))
+    def __init__(self, source: "SourceMapSource") -> None:
+        self._source = source
+        self._tables: tuple[pl.DataFrame, pl.DataFrame] | None = None
+        # The rows of each source in ``blocks``: (first row, row count).
+        self._block_rows: dict[str, tuple[int, int]] = {}
+        offset = 0
+        for name, count in zip(source.source_names(), source.block_counts(), strict=True):
+            self._block_rows[name] = (offset, count)
+            offset += count
 
-    def _source_blocks(self, source: str) -> pl.DataFrame:
-        return self.blocks.filter(pl.col("source") == source)
+    def _load(self) -> tuple[pl.DataFrame, pl.DataFrame]:
+        if self._tables is None:
+            self._tables = _map_frames(self._source.tables())
+        return self._tables
+
+    @property
+    def blocks(self) -> pl.DataFrame:
+        """One row per line of every source, in ``block_id`` order."""
+        return self._load()[0]
+
+    @property
+    def words(self) -> pl.DataFrame:
+        """One row per word, in block order and within a block by ``start``."""
+        return self._load()[1]
+
+    def _block_row(self, byte: int, source: str) -> int | None:
+        """The row in ``blocks`` of the block of ``source`` whose ``start..next`` contains ``byte``."""
+        first, count = self._block_rows.get(source, (0, 0))
+        # Blocks tile their source, so ``next`` is sorted within it.
+        index = int(self.blocks["next"].slice(first, count).search_sorted(byte, side="right"))
+        if index >= count or self.blocks["start"][first + index] > byte:
+            return None
+        return first + index
 
     def words_in(self, start: int, end: int, source: str = "") -> pl.DataFrame:
         """The words of ``source`` that overlap the byte range ``start..end``.
@@ -994,35 +1020,34 @@ class SourceMap:
         An empty range (``start == end``) selects the words that contain
         ``start``.
         """
-        blocks = self._source_blocks(source)
-        first = int(blocks["next"].search_sorted(start, side="right"))
-        last = int(blocks["start"].search_sorted(max(end, start + 1), side="left"))
-        if first >= last:
+        first, count = self._block_rows.get(source, (0, 0))
+        hi = max(end, start + 1)
+        blocks = self.blocks
+        low_row = first + int(blocks["next"].slice(first, count).search_sorted(start, side="right"))
+        high_row = first + int(blocks["start"].slice(first, count).search_sorted(hi, side="left"))
+        if low_row >= high_row:
             return self.words.clear()
         ids = blocks["block_id"]
-        low = int(self.words["block_id"].search_sorted(ids[first], side="left"))
-        high = int(self.words["block_id"].search_sorted(ids[last - 1], side="right"))
-        hi = max(end, start + 1)
+        word_ids = self.words["block_id"]
+        low = int(word_ids.search_sorted(ids[low_row], side="left"))
+        high = int(word_ids.search_sorted(ids[high_row - 1], side="right"))
         return self.words.slice(low, high - low).filter((pl.col("start") < hi) & (pl.col("end") > start))
 
     def block_at(self, byte: int, source: str = "") -> dict | None:
         """The block whose ``start..next`` contains ``byte``, as a dict, or None."""
-        blocks = self._source_blocks(source)
-        index = int(blocks["next"].search_sorted(byte, side="right"))
-        if index >= blocks.height or blocks["start"][index] > byte:
-            return None
-        return blocks.row(index, named=True)
+        row = self._block_row(byte, source)
+        return None if row is None else self.blocks.row(row, named=True)
 
     def iter_batches(self, batch_size: int = 100_000) -> "Iterator[tuple[pl.DataFrame, pl.DataFrame]]":
-        """``(blocks, words)`` for at most ``batch_size`` blocks at a time, in block order."""
+        """``(blocks, words)`` for at most ``batch_size`` blocks at a time, in block order.
+
+        Each batch is mapped when it is asked for, so iterating a large
+        program holds one batch at a time.
+        """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
-        word_ids = self.words["block_id"]
-        for offset in range(0, self.blocks.height, batch_size):
-            blocks = self.blocks.slice(offset, batch_size)
-            low = int(word_ids.search_sorted(blocks["block_id"][0], side="left"))
-            high = int(word_ids.search_sorted(blocks["block_id"][-1], side="right"))
-            yield blocks, self.words.slice(low, high - low)
+        for chunks in self._source.batches(batch_size):
+            yield _map_frames(chunks)
 
 
 def nc_source_map(
@@ -1033,11 +1058,16 @@ def nc_source_map(
     """Parse a program without executing it and return its :class:`SourceMap`.
 
     Every line of the main program and of each subprogram in ``subprograms``
-    is mapped, including lines that never run. A line that does not parse,
-    or that the interpreter refuses as written (a block without spaces
-    between its words, #140), keeps its range with kind ``unparsed`` and the
-    reason in ``diagnostic``. A block with a skip marker (``/``) is mapped
-    with a ``skip`` word and a diagnostic, because the interpreter refuses it.
+    is mapped, including lines that never run. ``kind`` says what the grammar
+    reads the line as; ``unparsed`` is a line it cannot read, which has no
+    words. ``diagnostic`` holds the error the interpreter raises for the
+    block before it evaluates a value: the parse error, an unbalanced control
+    structure, or a block refused as written (a skip marker ``/``, words
+    without spaces between them (#140), a second call, an unknown G code,
+    ...). A refused block keeps its kind and its words. Pass the
+    ``subprograms`` of the run: a word that is a supplied subprogram's name is
+    a call. A null diagnostic does not say that the block runs: values,
+    variables, axis names and jump destinations are checked when it does.
 
     ``block_id`` numbers the main program's lines first, then each
     subprogram's lines, by upper-cased name; :func:`nc_to_batches` with
@@ -1049,5 +1079,4 @@ def nc_source_map(
     main program are mapped, with the ids a full map gives them.
     """
     program, input_is_path = _normalize_input(input)
-    blocks, words = _nc_source_map(program, _subprogram_texts(subprograms), lines, input_is_path)
-    return SourceMap(pl.DataFrame(blocks), pl.DataFrame(words))
+    return SourceMap(_nc_source_map(program, _subprogram_texts(subprograms), lines, input_is_path))

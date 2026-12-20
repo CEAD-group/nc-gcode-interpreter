@@ -112,6 +112,8 @@ pub struct Extensions {
 pub(crate) struct Subprogram {
     pub source: SourceText,
     pub line_offsets: Arc<[usize]>,
+    /// The `block_id` of line 1, when the run numbers its blocks (#163).
+    pub first_block: Option<u32>,
 }
 
 type Blocks<'a> = Pair<'a, Rule>;
@@ -138,9 +140,12 @@ impl ParsedBody {
                         pest::error::LineColLocation::Pos(pos) => pos.0,
                         pest::error::LineColLocation::Span(start, _) => start.0,
                     };
+                    let written = crate::block_ids::lines(text)
+                        .nth(line - 1)
+                        .map_or("", |range| &text[range.start..range.end]);
                     format!(
                         "line {line} of the subprogram does not parse: {}",
-                        crate::interpreter::describe_parse_error(&e)
+                        crate::interpreter::line_parse_message(written, &e)
                     )
                 })?
                 .next()
@@ -186,6 +191,8 @@ pub(crate) struct ExtState {
     pub include_frame: bool,
     pub include_frame_events: bool,
     pub omit_comment_rows: bool,
+    /// Stamp each row with the `block_id` of its line (#163).
+    pub number_blocks: bool,
     pub work_offsets: Option<Arc<HashMap<String, [f64; 6]>>>,
     external_names: Arc<HashSet<String>>,
     provider: Option<SharedProvider>,
@@ -224,11 +231,32 @@ impl Extensions {
 }
 
 impl ExtState {
-    pub fn new(extensions: Extensions) -> Self {
-        let subprograms = extensions
-            .subprograms
+    /// The extension state of a run of the main program `main`.
+    pub fn new(extensions: Extensions, main: &str) -> Result<Self, crate::errors::ParsingError> {
+        let texts: Vec<(String, String)> = extensions.subprograms.into_iter().collect();
+        // Resolved once here, so a call only reads the id of its subprogram's line 1.
+        let mut first_blocks: Vec<Option<u32>> = vec![None; texts.len()];
+        if extensions.include_block_ids {
+            let counts: Vec<(&str, usize)> = texts
+                .iter()
+                .map(|(name, text)| (name.as_str(), crate::block_ids::line_count(text)))
+                .collect();
+            let numbered =
+                crate::block_ids::first_block_ids(crate::block_ids::line_count(main), &counts).ok_or_else(|| {
+                    crate::errors::ParsingError::InvalidInput {
+                        field: "include_block_ids".to_string(),
+                        message: "the program and its subprograms have more lines than a block id can number"
+                            .to_string(),
+                    }
+                })?;
+            for (index, first) in numbered {
+                first_blocks[index] = Some(first);
+            }
+        }
+        let subprograms = texts
             .into_iter()
-            .map(|(name, text)| {
+            .zip(first_blocks)
+            .map(|((name, text), first_block)| {
                 let source = SourceText::from(text);
                 let line_offsets: Arc<[usize]> = source
                     .as_str()
@@ -236,7 +264,12 @@ impl ExtState {
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>()
                     .into();
-                (name.to_uppercase(), Subprogram { source, line_offsets })
+                let subprogram = Subprogram {
+                    source,
+                    line_offsets,
+                    first_block,
+                };
+                (name.to_uppercase(), subprogram)
             })
             .collect();
         let (names, provider) = match extensions.external {
@@ -255,7 +288,8 @@ impl ExtState {
         if extensions.work_offsets.is_some() {
             modal_g.insert("gg08_work_offset", "G500".to_string());
         }
-        ExtState {
+        Ok(ExtState {
+            number_blocks: extensions.include_block_ids,
             required: Arc::new(
                 extensions
                     .required_subprograms
@@ -276,7 +310,7 @@ impl ExtState {
             frames: Vec::new(),
             modal_g,
             parsed: HashMap::new(),
-        }
+        })
     }
 
     /// The parsed body of the supplied subprogram `name`, parsed on its first call.
