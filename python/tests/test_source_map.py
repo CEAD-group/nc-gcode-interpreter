@@ -315,7 +315,8 @@ def test_words_in_and_block_at():
     assert smap.words_in(source.index(b" F100"), source.index(b" F100") + 1).is_empty()
     assert smap.block_at(source.index(b"\nJERK"))["line"] == 1
     assert smap.block_at(source.index(b"JERK"))["line"] == 2
-    assert smap.block_at(len(source)) is None
+    assert smap.block_at(len(source))["line"] == 3
+    assert smap.block_at(len(source) + 1) is None
 
 
 def test_lines_maps_a_region_with_the_full_ids():
@@ -545,11 +546,69 @@ def test_lookups_search_within_their_source():
     before, after = blocks.row(65_535, named=True), blocks.row(65_536, named=True)
     across = smap.words_in(before["start"], after["end"])
     assert across["block_id"].unique().sort().to_list() == [65_535, 65_536]
-    assert smap.block_at(len(program.encode())) is None
+    assert smap.block_at(len(program.encode()))["block_id"] == 69_999
     # The same offsets in the subprogram are its own blocks.
     assert smap.block_at(0, source="SUB")["block_id"] == 70_000
     assert smap.block_at(sub.index("JERK"), source="SUB")["line"] == 2
     assert smap.words_in(0, len(sub), source="SUB")["address"].to_list() == ["N", "X", "JERKLIM", "M"]
     assert smap.words_in(sub.index("100"), sub.index("100"), source="SUB")["address"].to_list() == ["JERKLIM"]
-    assert smap.block_at(0, source="OTHER") is None
-    assert smap.words_in(0, 10, source="OTHER").is_empty()
+    assert smap.block_at(len(sub), source="SUB")["line"] == 3
+    # Names match as calls do, without regard to case.
+    assert smap.block_at(0, source="sub")["block_id"] == 70_000
+    assert smap.words_in(0, len(sub), source="Sub")["address"].to_list() == ["N", "X", "JERKLIM", "M"]
+    with pytest.raises(KeyError, match="OTHER"):
+        smap.block_at(0, source="OTHER")
+    with pytest.raises(KeyError, match="OTHER"):
+        smap.words_in(0, 10, source="OTHER")
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"])
+def test_the_caret_after_the_last_character_is_on_the_last_block(ending):
+    for source in ("", "SUB"):
+        text = "N10 G1\nX1" + ending
+        smap = nc_source_map(text if source == "" else "M30\n", subprograms={"SUB": text})
+        end = len(text)
+        assert smap.block_at(end, source)["line"] == 2
+        assert smap.block_at(end + 1, source) is None
+        expected = ["X"] if ending == "" else []
+        assert smap.words_in(end, end, source)["address"].to_list() == expected
+    assert nc_source_map("").block_at(0) is None
+    partial = nc_source_map("X1\nX2\nX3", lines=(1, 2))
+    assert partial.block_at(8) is None
+
+
+def test_a_subprogram_needs_a_name():
+    with pytest.raises(ValueError, match="an entry with an empty name"):
+        nc_source_map("X1\n", subprograms={"": "M17\n"})
+    with pytest.raises(ValueError, match="an entry with an empty name"):
+        nc_to_dataframe("X1\n", subprograms={"": "M17\n"})
+
+
+def test_a_batch_iterator_serves_one_thread_at_a_time():
+    import threading
+
+    program = "".join(f"N{i} G1 X{i} Y{i} F100 ; c\n" for i in range(200_000))
+    smap = nc_source_map(program)
+    iterator = smap._source.batches(2_000)
+    blocks, errors = [], []
+
+    def consume():
+        while True:
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                return
+            except RuntimeError as error:
+                # Another thread is mapping: the cursor is exclusive.
+                errors.append(error)
+                continue
+            blocks.append(sum(pl.DataFrame(b).height for b, _ in batch))
+
+    threads = [threading.Thread(target=consume, daemon=True) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+    assert not any(thread.is_alive() for thread in threads), "the iterator deadlocked"
+    assert sum(blocks) == 200_000
+    assert all("borrowed" in str(error) for error in errors)

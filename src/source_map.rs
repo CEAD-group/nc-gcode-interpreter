@@ -444,8 +444,8 @@ impl<'t> ChunkBuilder<'t> {
 /// Why a map cannot be made.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MapError {
-    /// Two subprogram names that differ only in case, upper-cased.
-    DuplicateSubprogram(String),
+    /// The subprogram names cannot be told apart or called; the reason.
+    Subprograms(String),
     /// More lines than a `block_id` can number.
     TooManyBlocks,
 }
@@ -453,12 +453,7 @@ pub enum MapError {
 impl std::fmt::Display for MapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MapError::DuplicateSubprogram(name) => {
-                write!(
-                    f,
-                    "subprograms has more than one entry for {name} (names are not case-sensitive)"
-                )
-            }
+            MapError::Subprograms(reason) => write!(f, "subprograms has {reason}"),
             MapError::TooManyBlocks => {
                 write!(
                     f,
@@ -523,13 +518,10 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
     /// Scan the sources. With `lines` (1-based, inclusive) only those lines
     /// of the main program are mapped, with the ids a full map gives them.
     pub fn new(main: T, subprograms: Vec<(String, T)>, lines: Option<(usize, usize)>) -> Result<Self, MapError> {
-        let mut registry = HashSet::new();
-        for (name, _) in &subprograms {
-            let upper = name.to_uppercase();
-            if !registry.insert(upper.clone()) {
-                return Err(MapError::DuplicateSubprogram(upper));
-            }
+        if let Some(reason) = crate::subprogram::subprogram_names_error(subprograms.iter().map(|(name, _)| name)) {
+            return Err(MapError::Subprograms(reason));
         }
+        let registry: HashSet<String> = subprograms.iter().map(|(name, _)| name.to_uppercase()).collect();
         let (mut names, mut texts): (Vec<String>, Vec<T>) = subprograms.into_iter().unzip();
         names.insert(0, String::new());
         texts.insert(0, main);
@@ -579,6 +571,11 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
     /// subprogram names as passed.
     pub fn source_names(&self) -> &[String] {
         &self.names
+    }
+
+    /// The byte length of each source, in id order.
+    pub fn source_lengths(&self) -> Vec<usize> {
+        self.sources.iter().map(|source| source.text.as_ref().len()).collect()
     }
 
     /// The number of mapped blocks of each source, in id order.
@@ -2057,7 +2054,15 @@ pub(crate) mod tests {
             ]
         );
         let duplicate = SourceMapper::new("X1", vec![("a".to_string(), ""), ("A".to_string(), "")], None);
-        assert_eq!(duplicate.err(), Some(MapError::DuplicateSubprogram("A".to_string())));
+        assert_eq!(
+            duplicate.err().map(|error| error.to_string()).as_deref(),
+            Some("subprograms has more than one entry for A (names are not case-sensitive)")
+        );
+        let unnamed = SourceMapper::new("X1", vec![(" ".to_string(), "")], None);
+        assert_eq!(
+            unnamed.err().map(|error| error.to_string()).as_deref(),
+            Some("subprograms has an entry with an empty name")
+        );
     }
 
     #[test]

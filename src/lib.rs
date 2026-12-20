@@ -592,10 +592,8 @@ mod python_bindings {
             omit_comment_rows: !comment_rows,
             include_block_ids,
         };
-        if let Some(name) = extensions.duplicate_subprogram() {
-            return Err(PyErr::new::<PyValueError, _>(format!(
-                "subprograms has more than one entry for {name} (names are not case-sensitive)"
-            )));
+        if let Some(reason) = crate::subprogram::subprogram_names_error(extensions.subprograms.keys()) {
+            return Err(PyErr::new::<PyValueError, _>(format!("subprograms has {reason}")));
         }
         let (result_sender, result_receiver) = mpsc::sync_channel::<Result<FinalState, ErrInfo>>(1);
         // Variable-change events are a small sparse side-table sent once at the
@@ -1379,6 +1377,11 @@ mod python_bindings {
             self.mapper.source_names().to_vec()
         }
 
+        /// The byte length of each source, in id order.
+        fn source_lengths(&self) -> Vec<usize> {
+            self.mapper.source_lengths()
+        }
+
         /// The number of mapped blocks of each source, in id order.
         fn block_counts(&self) -> Vec<usize> {
             self.mapper.block_counts()
@@ -1404,28 +1407,23 @@ mod python_bindings {
             SourceMapBatches {
                 mapper: self.mapper.clone(),
                 sources: self.sources.clone(),
-                state: std::sync::Mutex::new(BatchCursor {
-                    specs: self.mapper.plan(batch_size, STREAM_CHUNK_BLOCKS).into(),
-                    mapped: std::collections::VecDeque::new(),
-                }),
+                specs: self.mapper.plan(batch_size, STREAM_CHUNK_BLOCKS).into(),
+                mapped: std::collections::VecDeque::new(),
             }
         }
     }
 
-    /// Where a batch iterator stands.
-    struct BatchCursor {
-        /// The chunks not mapped yet.
-        specs: std::collections::VecDeque<crate::source_map::ChunkSpec>,
-        /// Chunks mapped ahead, each with whether it ends its batch.
-        mapped: std::collections::VecDeque<(crate::source_map::Chunk, bool)>,
-    }
-
-    /// The batches of a source map, mapped as they are asked for.
+    /// The batches of a source map, mapped as they are asked for. One caller
+    /// at a time: `__next__` borrows the iterator mutably, so a second thread
+    /// that calls it meanwhile gets a RuntimeError, like the other iterators.
     #[pyclass]
     struct SourceMapBatches {
         mapper: Arc<Mapper>,
         sources: arrow_array::ArrayRef,
-        state: std::sync::Mutex<BatchCursor>,
+        /// The chunks not mapped yet.
+        specs: std::collections::VecDeque<crate::source_map::ChunkSpec>,
+        /// Chunks mapped ahead, each with whether it ends its batch.
+        mapped: std::collections::VecDeque<(crate::source_map::Chunk, bool)>,
     }
 
     #[pymethods]
@@ -1434,28 +1432,28 @@ mod python_bindings {
             slf
         }
 
-        fn __next__(&self, py: Python<'_>) -> PyResult<Option<Vec<(ArrowBatch, ArrowBatch)>>> {
+        fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Vec<(ArrowBatch, ArrowBatch)>>> {
             use rayon::prelude::*;
-            let mut state = self.state.lock().expect("batch cursor mutex poisoned");
             let mut batch = Vec::new();
             loop {
-                if state.mapped.is_empty() {
+                if self.mapped.is_empty() {
                     // One chunk per thread at a time bounds what is mapped ahead.
-                    let ahead = rayon::current_num_threads().max(1).min(state.specs.len());
+                    let ahead = rayon::current_num_threads().max(1).min(self.specs.len());
                     if ahead == 0 {
                         break;
                     }
-                    let specs: Vec<_> = state.specs.drain(..ahead).collect();
+                    let specs: Vec<_> = self.specs.drain(..ahead).collect();
                     let mapper = self.mapper.clone();
+                    // No lock is held here: the mutable borrow keeps other callers out.
                     let chunks: Vec<_> = py.detach(move || {
                         specs
                             .par_iter()
                             .map(|spec| (mapper.map_chunk(spec), spec.ends_batch))
                             .collect()
                     });
-                    state.mapped.extend(chunks);
+                    self.mapped.extend(chunks);
                 }
-                let (chunk, ends_batch) = state.mapped.pop_front().expect("chunks were just mapped");
+                let (chunk, ends_batch) = self.mapped.pop_front().expect("chunks were just mapped");
                 batch.push(chunk_tables(chunk, &self.sources)?);
                 if ends_batch {
                     break;

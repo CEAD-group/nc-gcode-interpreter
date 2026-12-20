@@ -983,12 +983,25 @@ class SourceMap:
     def __init__(self, source: "SourceMapSource") -> None:
         self._source = source
         self._tables: tuple[pl.DataFrame, pl.DataFrame] | None = None
-        # The rows of each source in ``blocks``: (first row, row count).
-        self._block_rows: dict[str, tuple[int, int]] = {}
+        # Per source, by upper-cased name: (first row in ``blocks``, row count, byte length).
+        self._sources: dict[str, tuple[int, int, int]] = {}
         offset = 0
-        for name, count in zip(source.source_names(), source.block_counts(), strict=True):
-            self._block_rows[name] = (offset, count)
+        for name, count, length in zip(
+            source.source_names(), source.block_counts(), source.source_lengths(), strict=True
+        ):
+            self._sources[name.upper()] = (offset, count, length)
             offset += count
+
+    def _rows_of(self, source: str, byte: int) -> tuple[int, int, int]:
+        """The first row and row count of ``source`` in ``blocks``, and ``byte`` as a byte of it."""
+        try:
+            first, count, length = self._sources[source.upper()]
+        except KeyError:
+            raise KeyError(f"the map has no source named {source!r}") from None
+        # A caret after the last character is on the last byte's block.
+        if byte == length and byte > 0:
+            byte -= 1
+        return first, count, byte
 
     def _load(self) -> tuple[pl.DataFrame, pl.DataFrame]:
         if self._tables is None:
@@ -1007,7 +1020,7 @@ class SourceMap:
 
     def _block_row(self, byte: int, source: str) -> int | None:
         """The row in ``blocks`` of the block of ``source`` whose ``start..next`` contains ``byte``."""
-        first, count = self._block_rows.get(source, (0, 0))
+        first, count, byte = self._rows_of(source, byte)
         # Blocks tile their source, so ``next`` is sorted within it.
         index = int(self.blocks["next"].slice(first, count).search_sorted(byte, side="right"))
         if index >= count or self.blocks["start"][first + index] > byte:
@@ -1017,13 +1030,16 @@ class SourceMap:
     def words_in(self, start: int, end: int, source: str = "") -> pl.DataFrame:
         """The words of ``source`` that overlap the byte range ``start..end``.
 
-        An empty range (``start == end``) selects the words that contain
-        ``start``.
+        ``source`` is ``""`` for the main program or a subprogram name, in
+        any case; a name the map does not have raises ``KeyError``. An empty
+        range (``start == end``) selects the words that contain ``start``. A
+        ``start`` equal to the length of the source, the caret after its last
+        character, counts as its last byte.
         """
-        first, count = self._block_rows.get(source, (0, 0))
-        hi = max(end, start + 1)
+        first, count, low_byte = self._rows_of(source, start)
+        hi = max(end, low_byte + 1)
         blocks = self.blocks
-        low_row = first + int(blocks["next"].slice(first, count).search_sorted(start, side="right"))
+        low_row = first + int(blocks["next"].slice(first, count).search_sorted(low_byte, side="right"))
         high_row = first + int(blocks["start"].slice(first, count).search_sorted(hi, side="left"))
         if low_row >= high_row:
             return self.words.clear()
@@ -1031,18 +1047,30 @@ class SourceMap:
         word_ids = self.words["block_id"]
         low = int(word_ids.search_sorted(ids[low_row], side="left"))
         high = int(word_ids.search_sorted(ids[high_row - 1], side="right"))
-        return self.words.slice(low, high - low).filter((pl.col("start") < hi) & (pl.col("end") > start))
+        return self.words.slice(low, high - low).filter((pl.col("start") < hi) & (pl.col("end") > low_byte))
 
     def block_at(self, byte: int, source: str = "") -> dict | None:
-        """The block whose ``start..next`` contains ``byte``, as a dict, or None."""
+        """The block of ``source`` whose ``start..next`` contains ``byte``, as a dict.
+
+        ``source`` is ``""`` for the main program or a subprogram name, in
+        any case; a name the map does not have raises ``KeyError``. A
+        ``byte`` equal to the length of the source, the caret after its last
+        character, counts as its last byte, so it is on the last block
+        whether or not the text ends with a line end. ``None`` for a byte
+        outside the source, in a byte order mark, or on a line that
+        ``lines=`` left out.
+        """
         row = self._block_row(byte, source)
         return None if row is None else self.blocks.row(row, named=True)
 
     def iter_batches(self, batch_size: int = 100_000) -> "Iterator[tuple[pl.DataFrame, pl.DataFrame]]":
         """``(blocks, words)`` for at most ``batch_size`` blocks at a time, in block order.
 
-        Each batch is mapped when it is asked for, so iterating a large
-        program holds one batch at a time.
+        Batches are mapped as they are asked for, in chunks of 8192 blocks.
+        One chunk per worker thread is mapped ahead, so besides the batch it
+        yields the iterator holds up to that many chunks, not the whole map.
+        The iterator serves one consumer: a second thread that asks for a
+        batch while one is being mapped gets a ``RuntimeError``.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")

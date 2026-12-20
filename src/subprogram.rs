@@ -218,16 +218,23 @@ impl std::fmt::Debug for ExtState {
     }
 }
 
-impl Extensions {
-    /// Names are case-insensitive: two `subprograms` keys for one name would
-    /// shadow each other.
-    pub fn duplicate_subprogram(&self) -> Option<String> {
-        let mut seen = HashSet::new();
-        self.subprograms
-            .keys()
-            .map(|name| name.to_uppercase())
-            .find(|name| !seen.insert(name.clone()))
+/// Why `names` cannot be the subprograms of a run or a map, or `None`. Names
+/// are case-insensitive, so two that differ only in case would shadow each
+/// other, and no call can name an empty one.
+pub fn subprogram_names_error<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.trim().is_empty() {
+            return Some("an entry with an empty name".to_string());
+        }
+        let upper = name.to_uppercase();
+        if !seen.insert(upper.clone()) {
+            return Some(format!(
+                "more than one entry for {upper} (names are not case-sensitive)"
+            ));
+        }
     }
+    None
 }
 
 impl ExtState {
