@@ -117,12 +117,22 @@ fn assignment_words(item: &Pair<Rule>, registry: &Registry, locate: Locate) -> R
 /// The name of the assignment target or operand `pair` (a `variable` or
 /// `variable_array`), uppercased, when the external provider serves it.
 pub(crate) fn served_name(pair: &Pair<Rule>, registry: &Registry) -> Option<String> {
+    let name_pair;
     let name = match pair.as_rule() {
-        Rule::variable => pair.as_str().trim().to_uppercase(),
-        Rule::variable_array => pair.clone().into_inner().next()?.as_str().to_uppercase(),
+        Rule::variable => pair.as_str().trim(),
+        Rule::variable_array => {
+            name_pair = pair.clone().into_inner().next()?;
+            name_pair.as_str()
+        }
         _ => return None,
     };
-    (registry.is_external)(&name).then_some(name)
+    // Most names are written in capitals, and every assignment of a block comes here.
+    let upper = if name.bytes().any(|byte| !byte.is_ascii() || byte.is_ascii_lowercase()) {
+        std::borrow::Cow::Owned(name.to_uppercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
+    (registry.is_external)(&upper).then(|| upper.into_owned())
 }
 
 /// The actual-position system variable an array reference names (`$AA_IW[X]`).
@@ -666,9 +676,12 @@ pub(crate) fn function_call(name: &str, actual: usize) -> Result<(), FunctionErr
     }
 }
 
+/// The most indices a variable of the program has (manual 4.1.1.1).
+pub(crate) const MAX_INDICES: usize = 3;
+
 /// Refuse the operands under `pair` that no run can evaluate: a function the
-/// evaluator does not have or with the wrong number of arguments, and a read
-/// of FGREF. Also run on the defaults of a PROC header when a call binds them.
+/// evaluator does not have or with the wrong number of arguments, a read of
+/// FGREF, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
 pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
     // Both need a bracket; most words have none.
     if !pair.as_str().bytes().any(|byte| byte == b'(' || byte == b'[') {
@@ -677,6 +690,19 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
     for operand in pair.clone().descendants() {
         match operand.as_rule() {
             Rule::arith_fun => function_word(&operand, locate)?,
+            Rule::variable_array => {
+                let indices = operand
+                    .clone()
+                    .into_inner()
+                    .nth(1)
+                    .map_or(0, |indices| indices.into_inner().count());
+                if indices > MAX_INDICES && served_name(&operand, registry).is_none() {
+                    // Without a location, as before the check held this rule.
+                    return Err(ParsingError::ParseError {
+                        message: "Invalid number of indices for variable array".to_string(),
+                    });
+                }
+            }
             Rule::primary => {
                 let read = operand.clone().into_inner().next();
                 if let Some(array) = read.filter(|read| reads_fgref(read, registry)) {

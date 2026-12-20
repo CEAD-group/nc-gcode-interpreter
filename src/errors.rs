@@ -443,6 +443,89 @@ impl ParsingError {
     }
 }
 
+/// Why an error of a run is not a diagnostic of the source map (#163): what
+/// the run knows that the text of the block and the names given to the run
+/// (subprograms, required subprograms, M function replacements, external
+/// variables) do not say. Every error the interpreter raises outside the
+/// parser, the structure scan and the block check names one of these where
+/// it is made. A rule that none of them describes belongs in the block check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// A value the run computed: an undefined variable, a division by zero,
+    /// an index, a count or a factor out of range, a string that is no number.
+    Value,
+    /// Whether an operand is a number or a string. Literals, the declared
+    /// types and the provider's answers decide it together, in the evaluator.
+    Type,
+    /// The machine of the run: its axes, the axis index map, the work offsets.
+    Machine,
+    /// What the external provider answers, and what a program may do with a
+    /// variable it serves. Raised where the variable is accessed.
+    Provider,
+    /// The text of a called subprogram (its PROC header, a line that does
+    /// not parse) and how deep the calls are nested.
+    Callee,
+    /// Where the run is: a jump destination, a loop that does not end.
+    Flow,
+    /// The modal state when the block runs: the feed, the active frame.
+    Modal,
+    /// The program stops itself: SETAL under `stop_on_setal`.
+    Alarm,
+    /// The names the whole run assigned without declaring them, reported at its end.
+    Undeclared,
+    /// An input of the run that no block names: a definition file, `variables`,
+    /// `start`, the subprogram names, the flatten tolerance.
+    Input,
+    /// The consumer closed the row stream.
+    Stream,
+    /// A state the grammar or the block check rules out. Reaching it is a bug
+    /// of the interpreter, and no program may produce it.
+    Internal,
+}
+
+/// Where an error of a run comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The text of one line and the names given to the run decide it: a
+    /// parse error, the structure scan or the block check. The source map
+    /// reports the same error as the diagnostic of that line.
+    Text,
+    /// The run found it.
+    Run(Cause),
+}
+
+/// An error of the interpreter with its origin. The public functions return
+/// the [`ParsingError`]; the origin is for the differential test.
+#[derive(Debug)]
+pub struct RunError {
+    pub error: ParsingError,
+    pub origin: Origin,
+}
+
+impl ParsingError {
+    /// This error as one of the parser, the structure scan or the block check.
+    pub(crate) fn in_text(self) -> RunError {
+        RunError {
+            error: self,
+            origin: Origin::Text,
+        }
+    }
+
+    /// This error as one the run found, for the reason `cause`.
+    pub(crate) fn at_run(self, cause: Cause) -> RunError {
+        RunError {
+            error: self,
+            origin: Origin::Run(cause),
+        }
+    }
+}
+
+impl From<RunError> for ParsingError {
+    fn from(error: RunError) -> ParsingError {
+        error.error
+    }
+}
+
 impl From<ParsingError> for std::io::Error {
     fn from(err: ParsingError) -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::Other, err.to_string())

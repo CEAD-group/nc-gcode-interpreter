@@ -21,7 +21,7 @@
 //! python/tests/test_stage1.py re-runs programs with the fast path
 //! disabled and asserts identical output.
 
-use crate::errors::ParsingError;
+use crate::errors::{Cause, ParsingError, RunError};
 use crate::interpret_rules::{
     canonical_block_number, insert_m_key, interpret_block, is_end_of_program_m_code, resolve_jump, scan_jump_targets,
     BlockFlow,
@@ -132,7 +132,7 @@ fn record_tool_number(key: &str, value: f64, output: &mut Output) {
 
 /// One type per name (mirrors `interpret_assignment`): assigning a number to
 /// an existing STRING variable is a hard error, also on the fast path.
-fn reject_string_variable(key: &str, state: &State, line_no: usize) -> Result<(), ParsingError> {
+fn reject_string_variable(key: &str, state: &State, line_no: usize) -> Result<(), RunError> {
     if state.string_table.contains_key(key) {
         let preview = state.get_line(line_no).unwrap_or("").to_string();
         return Err(ParsingError::with_context(
@@ -140,7 +140,8 @@ fn reject_string_variable(key: &str, state: &State, line_no: usize) -> Result<()
             preview,
             "assignment".to_string(),
             format!("'{key}' is a STRING variable; it cannot be assigned a number"),
-        ));
+        )
+        .at_run(Cause::Type));
     }
     Ok(())
 }
@@ -148,7 +149,7 @@ fn reject_string_variable(key: &str, state: &State, line_no: usize) -> Result<()
 /// Interpret a structure-free program line by line. Mirrors
 /// `interpret_blocks` for a flat block list: jumps resolve against the
 /// line index; an unresolved jump propagates to the caller.
-pub fn interpret_lines(input: &str, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
+pub fn interpret_lines(input: &str, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     if input.len() >= streaming_min_bytes() && preflight_streaming(input, state)? {
         return interpret_streaming(input, output, state);
     }
@@ -242,8 +243,11 @@ pub fn interpret_lines(input: &str, output: &mut Output, state: &mut State) -> R
                     let block = blocks
                         .next()
                         .filter(|block| block.line_col().0 == index + 1)
-                        .ok_or_else(|| ParsingError::ParseError {
-                            message: format!("Line {} produced no block in the sparse parse", index + 1),
+                        .ok_or_else(|| {
+                            ParsingError::ParseError {
+                                message: format!("Line {} produced no block in the sparse parse", index + 1),
+                            }
+                            .at_run(Cause::Internal)
                         })?;
                     let block = block.into();
                     if has_jumps {
@@ -277,7 +281,7 @@ pub fn interpret_lines(input: &str, output: &mut Output, state: &mut State) -> R
 /// controls, so a remaining control node is a jump and needs the indexed driver.
 /// Byte chunks are scanned in parallel; the lowest line that fails to parse or
 /// holds a jump decides, exactly as a sequential scan would.
-fn preflight_streaming(input: &str, state: &State) -> Result<bool, ParsingError> {
+fn preflight_streaming(input: &str, state: &State) -> Result<bool, RunError> {
     let threads = rayon::current_num_threads().max(1);
     let parts = if input.len() < STREAM_PARALLEL_MIN_BYTES || threads <= 1 {
         1
@@ -301,7 +305,7 @@ struct PreflightScan {
     verdict: Option<PreflightVerdict>,
 }
 
-fn preflight_streaming_in(input: &str, state: &State, parts: usize) -> Result<bool, ParsingError> {
+fn preflight_streaming_in(input: &str, state: &State, parts: usize) -> Result<bool, RunError> {
     let stats = std::env::var("NC_STAGE1_STATS").is_ok();
     let start = std::time::Instant::now();
     let chunks = chunk_at_newlines(input, parts);
@@ -320,7 +324,8 @@ fn preflight_streaming_in(input: &str, state: &State, parts: usize) -> Result<bo
                 parse_single_line(line, total + local, state)?;
                 return Err(ParsingError::ParseError {
                     message: format!("Line {} failed to parse in the preflight scan", total + local + 1),
-                });
+                }
+                .at_run(Cause::Internal));
             }
         }
         total += scan.lines;
@@ -396,7 +401,7 @@ fn chunk_at_newlines(input: &str, parts: usize) -> Vec<Range<usize>> {
 /// O(chunk) decoding/parse storage, independent of the number of lines.
 /// Input ownership, diagnostic line offsets and the selected output sink are
 /// separate: collecting output still necessarily grows with the program.
-fn interpret_streaming(input: &str, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
+fn interpret_streaming(input: &str, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     if input.len() < STREAM_PARALLEL_MIN_BYTES || rayon::current_num_threads() <= 1 {
         let mut arena = Vec::new();
         for (index, line) in input.lines().enumerate() {
@@ -487,7 +492,7 @@ fn execute_streamed(
     arena: &[Word],
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     match decoded {
         DecodeResult::Blank => Ok(BlockFlow::Continue),
         DecodeResult::Trivial(decoded, _) if !needs_extension(decoded, arena, state) => {
@@ -499,7 +504,7 @@ fn execute_streamed(
     }
 }
 
-fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<Pair<'i, Rule>, ParsingError> {
+fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<Pair<'i, Rule>, RunError> {
     let mut parsed = NCParser::parse(Rule::single_line, line).map_err(|e| {
         let (local_line, column) = match e.line_col {
             pest::error::LineColLocation::Pos(pos) => pos,
@@ -516,6 +521,7 @@ fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<
             context: "line parsing".to_string(),
             message: crate::interpreter::line_parse_message(state.get_line(line_no).unwrap_or_default(), &e),
         }
+        .in_text()
     })?;
     let block = parsed
         .next()
@@ -574,7 +580,7 @@ fn run_lines(
     targets: &HashMap<String, Vec<usize>>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     let mut index = 0;
     let mut jumps_taken = 0;
     while index < execs.len() {
@@ -599,7 +605,8 @@ fn run_lines(
                         if jumps_taken >= state.iteration_limit {
                             return Err(ParsingError::LoopLimit {
                                 limit: state.iteration_limit.to_string(),
-                            });
+                            }
+                            .at_run(Cause::Flow));
                         }
                     }
                     index = destination;
@@ -637,7 +644,7 @@ fn execute_decoded(
     arena: &[Word],
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     if !line.has_content || (line.comment_only && state.ext.omit_comment_rows) {
         return Ok(BlockFlow::Continue);
     }
@@ -725,7 +732,8 @@ fn execute_decoded(
                                     line_no: line.line_no,
                                     preview,
                                     name: name.into_owned(),
-                                });
+                                }
+                                .at_run(Cause::Value));
                             }
                         };
                         ident_value * *factor
@@ -850,7 +858,7 @@ fn sparse_source(lines: &[&str], decode_results: &[Vec<DecodeResult>], input_byt
 /// Parse the sparse program and return its blocks, one per grammar-bound
 /// line in order. A parse error is reported at its whole-file line and
 /// column, with the original line as preview.
-fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::iterators::Pairs<'i, Rule>, ParsingError> {
+fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::iterators::Pairs<'i, Rule>, RunError> {
     let mut parsed = NCParser::parse(Rule::sparse_lines, sparse).map_err(|e| {
         let (line_no, col) = match &e.line_col {
             pest::error::LineColLocation::Pos(pos) => *pos,
@@ -867,11 +875,15 @@ fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::itera
             context: "line parsing".to_string(),
             message: crate::interpreter::line_parse_message(state.get_line(line_no).unwrap_or_default(), &e),
         }
+        .in_text()
     })?;
     Ok(parsed
         .next()
-        .ok_or_else(|| ParsingError::ParseError {
-            message: "The sparse parse produced no program".to_string(),
+        .ok_or_else(|| {
+            ParsingError::ParseError {
+                message: "The sparse parse produced no program".to_string(),
+            }
+            .at_run(Cause::Internal)
         })?
         .into_inner())
 }
@@ -920,7 +932,7 @@ fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
 /// `identifier`. A word that collides with one of these is not a variable or
 /// a call in the full grammar (the line takes a control-flow rule or fails
 /// to parse), so the fast path must reject it to the grammar.
-const RESERVED_WORDS: &[&str] = &[
+pub(crate) const RESERVED_WORDS: &[&str] = &[
     "IF", "ELSE", "ENDIF", "GOTOB", "GOTOF", "GOTOC", "GOTOS", "GOTO", "CASE", "OF", "DEFAULT", "LOOP", "FOR", "WHILE",
     "REPEAT", "LABEL", "TO", "UNTIL", "ENDWHILE", "ENDFOR", "ENDLOOP", "PROC", "EXTERN", "RET", "REDEF", "PCALL",
 ];
@@ -1862,7 +1874,7 @@ M30
         let result = super::interpret_lines(program, &mut output, &mut state);
         std::env::remove_var("NC_STREAM_MIN_BYTES");
         let error = result.unwrap_err();
-        assert!(matches!(error, ParsingError::ParsingContext { line_no: 3, .. }));
+        assert!(matches!(error.error, ParsingError::ParsingContext { line_no: 3, .. }));
         assert!(rx.try_recv().is_err(), "syntax failure must not emit earlier rows");
     }
 
@@ -1912,7 +1924,7 @@ M30
         for (program, expected) in &cases {
             state.set_input(program);
             for parts in [1, 2, 7, 64, 5000] {
-                let got = super::preflight_streaming_in(program, &state, parts).map_err(|e| match e {
+                let got = super::preflight_streaming_in(program, &state, parts).map_err(|e| match e.error {
                     ParsingError::ParsingContext { line_no, .. } => line_no,
                     other => panic!("unexpected error {other:?}"),
                 });
@@ -2190,122 +2202,218 @@ M30
         }
     }
 
-    /// The error of running `program` with `subprograms`, as `(kind, details)`.
-    fn refusal(program: &str, subprograms: &[(&str, &str)], stage1: bool) -> Option<(&'static str, String)> {
-        std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
-        let extensions = crate::subprogram::Extensions {
-            subprograms: subprograms
-                .iter()
-                .map(|(name, text)| (name.to_string(), text.to_string()))
-                .collect(),
-            ..Default::default()
-        };
-        let result =
-            crate::interpreter::nc_to_table_with(program, None, None, None, 100, false, None, true, None, extensions);
-        std::env::remove_var("NC_STAGE1");
-        result.err().map(|error| (error.kind(), error.details()))
+    /// The names a run and its map are given.
+    struct Names {
+        subprograms: &'static [(&'static str, &'static str)],
+        required: &'static [&'static str],
+        m_functions: &'static [(u32, &'static str)],
+        external: &'static [&'static str],
     }
 
-    /// The error kinds of what a run finds only when it executes a block.
-    const RUN_STATE_KINDS: [&str; 5] = [
-        "axis_used_as_variable",
-        "feed_not_programmed",
-        "jump_target_not_found",
-        "missing_axis_mapping",
-        "parse_context",
+    const NAMES: [Names; 3] = [
+        Names {
+            subprograms: &[],
+            required: &[],
+            m_functions: &[],
+            external: &[],
+        },
+        Names {
+            subprograms: &[
+                ("A1B", "M17\n"),
+                ("foo", "PROC FOO(REAL A=1)\nM17\n"),
+                ("N10G55", "M17\n"),
+            ],
+            required: &[],
+            m_functions: &[],
+            external: &[],
+        },
+        Names {
+            subprograms: &[("foo", "M17\n"), ("BAR", "X=\nM17\n")],
+            required: &["TC", "CALLED"],
+            m_functions: &[(6, "TC"), (3, "FOO")],
+            external: &["PLC", "$AA_IW", "R1"],
+        },
     ];
+
+    struct Zero;
+
+    impl crate::subprogram::ExternalVariables for Zero {
+        fn read(
+            &mut self,
+            _: &str,
+            _: &[crate::subprogram::ExternalIndex],
+        ) -> Result<f64, crate::subprogram::ExternalError> {
+            Ok(0.0)
+        }
+
+        fn write(
+            &mut self,
+            _: &str,
+            _: &[crate::subprogram::ExternalIndex],
+            _: f64,
+        ) -> Result<(), crate::subprogram::ExternalError> {
+            Ok(())
+        }
+    }
+
+    impl Names {
+        /// The error of running `program` with these names.
+        fn run(&self, program: &str, stage1: bool) -> Option<crate::errors::RunError> {
+            let strings = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+            let extensions = crate::subprogram::Extensions {
+                subprograms: self
+                    .subprograms
+                    .iter()
+                    .map(|(name, text)| (name.to_string(), text.to_string()))
+                    .collect(),
+                required_subprograms: strings(self.required),
+                m_functions: self
+                    .m_functions
+                    .iter()
+                    .map(|(number, name)| (*number, name.to_string()))
+                    .collect(),
+                external: (!self.external.is_empty()).then(|| {
+                    (
+                        strings(self.external),
+                        Box::new(Zero) as Box<dyn crate::subprogram::ExternalVariables>,
+                    )
+                }),
+                ..Default::default()
+            };
+            std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+            let result = crate::interpreter::run_table(
+                program.into(),
+                None,
+                None,
+                None,
+                100,
+                false,
+                None,
+                true,
+                None,
+                extensions,
+            );
+            std::env::remove_var("NC_STAGE1");
+            result.err()
+        }
+
+        /// The diagnostics of the lines of `program`, mapped with these names.
+        fn diagnostics(&self, program: &str) -> Vec<Option<String>> {
+            let strings = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+            let texts = self
+                .subprograms
+                .iter()
+                .map(|(name, text)| (name.to_string(), *text))
+                .collect();
+            let mapper = crate::source_map::SourceMapper::new(program, texts, None)
+                .expect("names are distinct")
+                .with_names(crate::source_map::RunNames {
+                    required_subprograms: strings(self.required),
+                    m_function_subprograms: self
+                        .m_functions
+                        .iter()
+                        .map(|(number, name)| (*number, name.to_string()))
+                        .collect(),
+                    external_variables: strings(self.external),
+                });
+            let lines = crate::block_ids::lines(program).count();
+            let chunks = mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS);
+            let diagnostics = chunks.iter().flat_map(|chunk| {
+                (0..chunk.blocks.line.len()).map(|row| chunk.blocks.diagnostic.get(row).map(str::to_string))
+            });
+            // The main program is mapped first.
+            diagnostics.take(lines).collect()
+        }
+    }
+
+    /// The differential test of #163. The origin every error carries from
+    /// where it is made says whether the map must report it: an error of the
+    /// text is the diagnostic of its line, and an error of the run names the
+    /// cause the text does not hold. An internal error is a bug.
+    fn assert_error_is_mapped(
+        program: &str,
+        error: &crate::errors::RunError,
+        diagnostics: &[Option<String>],
+    ) -> crate::errors::Origin {
+        use crate::errors::{Cause, Origin};
+        match error.origin {
+            Origin::Run(Cause::Internal) => panic!("{program:?} reaches an internal error: {}", error.error),
+            Origin::Run(_) => {}
+            Origin::Text => match error.error.location() {
+                Some(location) => assert_eq!(
+                    diagnostics[location.line - 1].as_deref(),
+                    Some(error.error.details().as_str()),
+                    "line {} of {program:?}",
+                    location.line
+                ),
+                // An error without a line is on one of the lines the map refuses.
+                None => assert!(
+                    diagnostics.contains(&Some(error.error.details())),
+                    "{program:?} has no diagnostic: {}",
+                    error.error
+                ),
+            },
+        }
+        error.origin
+    }
 
     #[test]
     fn the_error_of_a_program_is_the_diagnostic_of_its_line() {
-        // #163: in a program of several lines the run stops on one of them; when the
-        // map has a diagnostic for that line it is the error, whichever driver ran.
+        // #163: a program of several lines stops on one of them, whichever driver ran.
         let _guard = env_lock();
         let soup = crate::source_map::tests::soup_lines(6_000, 0xE703_7ED1_A0B4_28DB);
-        let mut matched = 0;
+        let mut origins = std::collections::BTreeMap::new();
         for lines in soup.chunks(4) {
             let program = lines.join("\n");
-            let mapper = crate::source_map::SourceMapper::new(program.as_str(), Vec::new(), None).unwrap();
-            let chunks = mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS);
-            for stage1 in [false, true] {
-                std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
-                let result = nc_to_table(&program, None, None, None, 100, false, None, true, None);
-                std::env::remove_var("NC_STAGE1");
-                let Err(error) = result else { continue };
-                let Some(line) = error.location().map(|location| location.line) else {
-                    assert!(RUN_STATE_KINDS.contains(&error.kind()), "{program:?}: {error}");
-                    continue;
-                };
-                match chunks[0].blocks.diagnostic.get(line - 1) {
-                    Some(diagnostic) if !RUN_STATE_KINDS.contains(&error.kind()) || error.details() == diagnostic => {
-                        matched += 1;
-                        assert_eq!(error.details(), diagnostic, "line {line} of {program:?}");
+            for names in &NAMES {
+                let diagnostics = names.diagnostics(&program);
+                for stage1 in [false, true] {
+                    if let Some(error) = names.run(&program, stage1) {
+                        let origin = assert_error_is_mapped(&program, &error, &diagnostics);
+                        *origins.entry(format!("{origin:?}")).or_insert(0) += 1;
                     }
-                    // A value error of an earlier pass over the same line.
-                    Some(_) => {}
-                    None => assert!(
-                        RUN_STATE_KINDS.contains(&error.kind()),
-                        "line {line} of {program:?} has no diagnostic: {error}"
-                    ),
                 }
             }
         }
-        assert!(matched > 1_000, "{matched} matched");
+        assert!(origins["Text"] > 3_000 && origins.len() > 1, "{origins:?}");
     }
 
     #[test]
     fn map_diagnostics_are_the_refusals_of_the_interpreter() {
-        // #163: each line as a program. A diagnostic is the error the run raises, and
-        // a run that fails without one fails on a value, a name or a jump destination.
+        // #163: each line as a program. A line with a diagnostic does not run, and
+        // its error is the diagnostic: no value is evaluated before the block check.
         let _guard = env_lock();
         let soup = crate::source_map::tests::soup_lines(6_000, 0xA076_1D64_78BD_642F);
         let lines: Vec<&str> = crate::source_map::tests::fixture_lines()
             .into_iter()
             .chain(soup.iter().map(String::as_str))
             .collect();
-        let registries: [&[(&str, &str)]; 2] = [&[], &[("A1B", "M17\n"), ("foo", "M17\n"), ("N10G55", "M17\n")]];
         let (mut refused, mut ran) = (0, 0);
-        let mut seen = std::collections::BTreeSet::new();
+        let mut causes = std::collections::BTreeSet::new();
         for line in lines {
-            for subprograms in registries {
-                let texts = subprograms
-                    .iter()
-                    .map(|(name, text)| (name.to_string(), *text))
-                    .collect();
-                let mapper = crate::source_map::SourceMapper::new(line, texts, None).expect("names are distinct");
-                let chunks = mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS);
-                let diagnostic = chunks
-                    .first()
-                    .and_then(|chunk| chunk.blocks.diagnostic.get(0))
-                    .map(str::to_string);
+            for names in &NAMES {
+                let diagnostics = names.diagnostics(line);
                 for stage1 in [false, true] {
-                    let error = refusal(line, subprograms, stage1);
-                    match (&diagnostic, &error) {
-                        (Some(expected), Some((_, details))) => {
-                            refused += 1;
-                            assert_eq!(details, expected, "{line:?} with {} subprograms", subprograms.len());
+                    let error = names.run(line, stage1);
+                    let origin = error
+                        .as_ref()
+                        .map(|error| assert_error_is_mapped(line, error, &diagnostics));
+                    match (diagnostics.first().cloned().flatten(), origin) {
+                        (Some(_), Some(crate::errors::Origin::Text)) => refused += 1,
+                        (Some(expected), Some(origin)) => {
+                            panic!("{line:?} fails with {origin:?} before the refusal: {expected}")
                         }
                         (Some(expected), None) => panic!("{line:?} runs, but the map says: {expected}"),
-                        (None, Some((kind, details))) => {
-                            seen.insert((*kind, details.clone(), line));
+                        (None, Some(origin)) => {
+                            causes.insert(format!("{origin:?}"));
                         }
                         (None, None) => ran += 1,
                     }
                 }
             }
         }
-        // Without a diagnostic a run fails only on what it finds when it executes.
-        for (kind, details, line) in &seen {
-            assert!(
-                RUN_STATE_KINDS.contains(kind),
-                "{line:?} fails without a diagnostic: {details}"
-            );
-            // The block check words its refusals as unsupported or as a call error.
-            assert!(
-                !details.contains("in the same block") && !details.contains("not supported"),
-                "{line:?} is refused as written, without a diagnostic: {details}"
-            );
-        }
-        assert!(refused > 1_000 && ran > 500, "{refused} refused, {ran} ran");
+        assert!(refused > 3_000 && ran > 1_500, "{refused} refused, {ran} ran");
+        assert!(causes.len() >= 6, "{causes:?}");
     }
 
     fn run_comment_rows(program: &str, stage1: bool, omit_comment_rows: bool) -> Table {

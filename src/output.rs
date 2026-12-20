@@ -7,7 +7,7 @@
 //! wrapper turns it into a polars DataFrame, and the CLI writes CSV directly
 //! with the `csv` crate.
 
-use crate::errors::ParsingError;
+use crate::errors::{Cause, ParsingError, RunError};
 use crate::frame::FrameKind;
 use crate::modal_groups::{MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
 use crate::state::BLOCK_ADDRESSES;
@@ -361,7 +361,7 @@ impl BatchStreamSink {
     /// rows have accumulated. Variable-only rows carry no output cells and are
     /// dropped from the batch table, but their variable changes are still
     /// recorded into the sparse event log when `record_variables` is on.
-    fn accept(&mut self, mut row: Row) -> Result<Option<Row>, ParsingError> {
+    fn accept(&mut self, mut row: Row) -> Result<Option<Row>, RunError> {
         if self.record_variables {
             for (name, value) in &row.variable_changes {
                 let id = match self.name_ids.get(name) {
@@ -412,7 +412,7 @@ impl BatchStreamSink {
     /// Build and send the buffered rows as one [`Table`], threading the
     /// forward-fill carry into the next batch. A no-op when the buffer is empty
     /// (no trailing empty batch). Returns `StreamClosed` if the consumer hung up.
-    pub(crate) fn emit(&mut self) -> Result<(), ParsingError> {
+    pub(crate) fn emit(&mut self) -> Result<(), RunError> {
         if self.buffer.is_empty() {
             return Ok(());
         }
@@ -431,13 +431,13 @@ impl BatchStreamSink {
         // the buffer so the outer vector is not reallocated each batch either.
         self.buffer = rows;
         match self.send.as_mut() {
-            Some(send) => send(table).map_err(|_| ParsingError::StreamClosed),
-            None => Err(ParsingError::StreamClosed),
+            Some(send) => send(table).map_err(|_| ParsingError::StreamClosed.at_run(Cause::Stream)),
+            None => Err(ParsingError::StreamClosed.at_run(Cause::Stream)),
         }
     }
 
     /// Send the trailing batch and the variable events, then release the channel.
-    fn close(&mut self) -> Result<(), ParsingError> {
+    fn close(&mut self) -> Result<(), RunError> {
         self.emit()?;
         self.send_events();
         self.send = None;
@@ -916,7 +916,7 @@ impl OutputRows {
         );
     }
 
-    pub fn finish_block_frame(&mut self, state: &mut crate::state::State, line_no: usize) -> Result<(), ParsingError> {
+    pub fn finish_block_frame(&mut self, state: &mut crate::state::State, line_no: usize) -> Result<(), RunError> {
         self.arc_frame = state.finish_block_frame(&mut self.current.cells, line_no, self.flattener.is_some())?;
         Ok(())
     }
@@ -988,11 +988,13 @@ impl OutputRows {
     /// is installed, and returning an emptied row the sink no longer needs
     /// (batch path) so the caller can reuse its allocation as the next
     /// `current`. `None` when nothing is available to recycle.
-    fn deliver(&mut self, row: Row) -> Result<Option<Row>, ParsingError> {
+    fn deliver(&mut self, row: Row) -> Result<Option<Row>, RunError> {
         if let Some(mut flattener) = self.flattener.take() {
             let mut flattened = std::mem::take(&mut self.flattened);
             if let Some(frame) = self.arc_frame.take() {
-                flattener.push_framed_arc(row, &mut flattened, frame)?;
+                flattener
+                    .push_framed_arc(row, &mut flattened, frame)
+                    .map_err(|error| error.at_run(Cause::Modal))?;
             } else {
                 flattener.push(row, &mut flattened);
             }
@@ -1024,7 +1026,7 @@ impl OutputRows {
 
     /// Route a finished row to the sink: collected, streamed row-at-a-time, or
     /// fed to the worker-side batch producer.
-    fn deliver_to_sink(&mut self, row: Row) -> Result<Option<Row>, ParsingError> {
+    fn deliver_to_sink(&mut self, row: Row) -> Result<Option<Row>, RunError> {
         match &mut self.sink {
             RowSink::Collect(rows) => {
                 rows.push(row);
@@ -1032,13 +1034,16 @@ impl OutputRows {
             }
             // The receiver hung up: the consumer stopped iterating. Abort
             // interpretation instead of running the rest of the program.
-            RowSink::Stream(sender) => sender.send(row).map(|_| None).map_err(|_| ParsingError::StreamClosed),
+            RowSink::Stream(sender) => sender
+                .send(row)
+                .map(|_| None)
+                .map_err(|_| ParsingError::StreamClosed.at_run(Cause::Stream)),
             RowSink::Batch(sink) => sink.accept(row),
             RowSink::SharedBatch(sink) => sink.lock().expect("batch sink mutex poisoned").accept(row),
         }
     }
 
-    fn flush(&mut self) -> Result<(), ParsingError> {
+    fn flush(&mut self) -> Result<(), RunError> {
         if self.current.cells.is_empty()
             && self.current.variable_changes.is_empty()
             && self.current.frame_events.is_empty()
@@ -1056,7 +1061,12 @@ impl OutputRows {
         rekey_g4_dwell(&mut row);
         // Track before seeding: seeded values are start state, not words of this block.
         if let Err(error) = self.modal.track(&row.cells) {
-            return Err(self.track_error(&row, error));
+            let cause = match error {
+                TrackError::MissingFeed(_) => Cause::Modal,
+                // Which words are axis words is the machine's.
+                TrackError::DwellNotAlone => Cause::Machine,
+            };
+            return Err(self.track_error(&row, error).at_run(cause));
         }
         if !self.seed.is_empty() && !row.cells.is_empty() {
             for (key, value) in self.seed.drain(..) {
@@ -1087,7 +1097,7 @@ impl OutputRows {
     }
 
     /// Begin the row for the block at `line_no`, flushing the previous row.
-    pub fn start_row(&mut self, line_no: usize) -> Result<(), ParsingError> {
+    pub fn start_row(&mut self, line_no: usize) -> Result<(), RunError> {
         self.flush()?;
         let first_block = match &self.call_context {
             Some(context) => {
@@ -1106,8 +1116,11 @@ impl OutputRows {
             let id = first_block
                 .zip(line_no.checked_sub(1))
                 .and_then(|(first, index)| u32::try_from(index).ok()?.checked_add(first));
-            self.current.block_id = Some(id.ok_or_else(|| ParsingError::ParseError {
-                message: format!("internal error: line {line_no} of the running source has no block id"),
+            self.current.block_id = Some(id.ok_or_else(|| {
+                ParsingError::ParseError {
+                    message: format!("internal error: line {line_no} of the running source has no block id"),
+                }
+                .at_run(Cause::Internal)
             })?);
         }
         Ok(())
@@ -1197,7 +1210,7 @@ impl OutputRows {
 
     /// As [`OutputRows::finish`], storing the modal state of the last row in
     /// `state` for the final state.
-    pub(crate) fn finish_into(mut self, state: &mut crate::state::State) -> Result<Vec<Row>, ParsingError> {
+    pub(crate) fn finish_into(mut self, state: &mut crate::state::State) -> Result<Vec<Row>, RunError> {
         self.flush()?;
         // A run that ends on a suppressing block, or without any block, still owes its last
         // frame. It follows the last row, so that row is flushed first.
@@ -1237,12 +1250,12 @@ impl OutputRows {
     /// Flush the trailing row and return the collected rows (empty when
     /// streaming).
     #[allow(dead_code)] // tests and the experiments finish without a state
-    pub fn finish(self) -> Result<Vec<Row>, ParsingError> {
+    pub fn finish(self) -> Result<Vec<Row>, RunError> {
         self.finish_with_events().map(|(rows, _)| rows)
     }
 
     /// As [`finish`](Self::finish), with the frame events a batch sink recorded.
-    fn finish_with_events(mut self) -> Result<(Vec<Row>, Option<FrameEvents>), ParsingError> {
+    fn finish_with_events(mut self) -> Result<(Vec<Row>, Option<FrameEvents>), RunError> {
         self.flush()?;
         // A program ending inside a spline still owes its buffered curve.
         if let Some(mut flattener) = self.flattener.take() {

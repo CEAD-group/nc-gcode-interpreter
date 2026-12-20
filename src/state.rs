@@ -1,4 +1,4 @@
-use crate::errors::ParsingError;
+use crate::errors::{Cause, ParsingError, RunError};
 use crate::frame::{self, FrameKind, Matrix3, Plane};
 use crate::interpreter::SourceText;
 use crate::output::CellMap;
@@ -542,8 +542,8 @@ impl State {
     pub fn change_frame_as(
         &mut self,
         kind: Option<FrameKind>,
-        change: impl FnOnce(&mut Self) -> Result<(), ParsingError>,
-    ) -> Result<(), ParsingError> {
+        change: impl FnOnce(&mut Self) -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
         let before = self.reported_frame();
         self.change_frame(change)?;
         if kind.is_some() && self.reported_frame() != before {
@@ -631,7 +631,7 @@ impl State {
         self.settable = pose;
     }
 
-    pub fn select_work_offset(&mut self, code: &str, line_no: usize, restart: bool) -> Result<(), ParsingError> {
+    pub fn select_work_offset(&mut self, code: &str, line_no: usize, restart: bool) -> Result<(), RunError> {
         let Some(table) = self.ext.work_offsets.as_ref() else {
             return Ok(());
         };
@@ -645,6 +645,7 @@ impl State {
                     "work offset".to_string(),
                     format!("work offset {code} is not defined in work_offsets"),
                 )
+                .at_run(Cause::Machine)
             })?
         };
         if self.settable == pose {
@@ -665,7 +666,7 @@ impl State {
         &mut self,
         words: impl Iterator<Item = &'a str>,
         line_no: usize,
-    ) -> Result<Option<SuppressedFrame>, ParsingError> {
+    ) -> Result<Option<SuppressedFrame>, RunError> {
         let mut suppress = false;
         for word in words {
             let code = crate::modal_groups::normalize_g_command(word);
@@ -695,7 +696,7 @@ impl State {
         Ok(Some(saved))
     }
 
-    pub(crate) fn end_offset_block(&mut self, saved: Option<SuppressedFrame>) -> Result<(), ParsingError> {
+    pub(crate) fn end_offset_block(&mut self, saved: Option<SuppressedFrame>) -> Result<(), RunError> {
         if let Some(saved) = saved {
             self.change_frame_as(Some(FrameKind::Restore), |state| {
                 state.settable = saved.settable;
@@ -753,10 +754,7 @@ impl State {
     /// is not a motion, the control re-derives the workpiece coordinates of the
     /// point it is at (`$AA_IW` changes, `$AA_IM` does not), so the locals are
     /// recomputed from the machine position taken before `change`.
-    pub fn change_frame(
-        &mut self,
-        change: impl FnOnce(&mut Self) -> Result<(), ParsingError>,
-    ) -> Result<(), ParsingError> {
+    pub fn change_frame(&mut self, change: impl FnOnce(&mut Self) -> Result<(), RunError>) -> Result<(), RunError> {
         let (machine, positioned) = self.machine_snapshot();
         let others: Vec<(String, f64)> = self
             .axes
@@ -791,7 +789,7 @@ impl State {
         absolute: bool,
         line_no: usize,
         preview: &str,
-    ) -> Result<(), ParsingError> {
+    ) -> Result<(), RunError> {
         if absolute {
             self.reset_frame();
         }
@@ -804,12 +802,13 @@ impl State {
                     "{reason}. A Sinumerik frame holds one rotation with per-axis scale and mirror \
                      factors, and what the control makes of this chain is not modeled."
                 ),
-            });
+            }
+            .at_run(Cause::Modal));
         }
         self.check_rotation_axes(line_no, preview)
     }
 
-    fn check_rotation_axes(&self, line_no: usize, preview: &str) -> Result<(), ParsingError> {
+    fn check_rotation_axes(&self, line_no: usize, preview: &str) -> Result<(), RunError> {
         // A geometry axis that is not configured cannot report the motion a
         // rotation would give it, so the frame must not mix it with another.
         for (index, key) in self.geometry_keys.iter().enumerate() {
@@ -823,7 +822,8 @@ impl State {
                         frame::AXIS_NAMES[index],
                         self.axis_identifiers.join(", ")
                     ),
-                ));
+                )
+                .at_run(Cause::Machine));
             }
         }
         Ok(())
@@ -833,20 +833,15 @@ impl State {
     /// system, so a geometry-axis delta is rotated into machine components
     /// (manual 3.12.2.1: the additive reference point is the last programmed
     /// frame; 3.12.2.4 example 2 programs ATRANS X5 after AROT Y30).
-    pub fn add_translation(
-        &mut self,
-        axis: &str,
-        delta: f64,
-        line_no: usize,
-        preview: &str,
-    ) -> Result<(), ParsingError> {
+    pub fn add_translation(&mut self, axis: &str, delta: f64, line_no: usize, preview: &str) -> Result<(), RunError> {
         if !self.is_axis(axis) {
             return Err(ParsingError::UnexpectedAxis {
                 axis: axis.to_string(),
                 axes: self.axis_identifiers.join(", "),
                 line_no,
                 preview: preview.to_string(),
-            });
+            }
+            .at_run(Cause::Machine));
         }
         match frame::geometry_index(axis).filter(|_| self.rotated) {
             Some(column) => {
@@ -877,7 +872,7 @@ impl State {
         delta: f64,
         line_no: usize,
         preview: &str,
-    ) -> Result<(), ParsingError> {
+    ) -> Result<(), RunError> {
         // The frame's own linear part gives the offset in parent coordinates.
         let (linear, _) = self.programmable_geometry();
         self.add_translation(axis, delta, line_no, preview)?;
@@ -1083,7 +1078,7 @@ impl State {
         last: &mut CellMap,
         line_no: usize,
         flattening: bool,
-    ) -> Result<Option<Matrix3>, ParsingError> {
+    ) -> Result<Option<Matrix3>, RunError> {
         if !self.rotated {
             return Ok(None);
         }
@@ -1124,7 +1119,8 @@ impl State {
                        an ellipse are not flattened, and a mirrored arc would need its G2/G3 \
                        direction reversed."
                     .to_string(),
-            });
+            }
+            .at_run(Cause::Modal));
         };
         let transformed = frame::apply(&self.rotation, offsets);
         for (index, key) in self.arc_offset_keys.iter().enumerate() {
@@ -1141,7 +1137,7 @@ impl State {
     /// Updates an axis value in local coordinates (without translation). The
     /// machine coordinate for the output row is derived separately by
     /// [`State::insert_machine_axis`].
-    pub fn update_axis(&mut self, key: &str, local_value: f64) -> Result<(), ParsingError> {
+    pub fn update_axis(&mut self, key: &str, local_value: f64) -> Result<(), RunError> {
         // Store the local coordinate. Get-mut first: after the first block that
         // moves an axis, the key already exists, so the common path overwrites
         // in place and allocates no String (HashMap::insert would take the key
@@ -1178,19 +1174,23 @@ impl State {
     }
 
     /// Gets the array index for an axis, if a mapping exists
-    pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, ParsingError> {
+    pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, RunError> {
         if let Some(map) = &self.axis_index_map {
-            map.get(axis).copied().ok_or_else(|| ParsingError::MissingAxisMapping {
-                line_no,
-                preview: preview.to_string(),
-                axis: axis.to_string(),
+            map.get(axis).copied().ok_or_else(|| {
+                ParsingError::MissingAxisMapping {
+                    line_no,
+                    preview: preview.to_string(),
+                    axis: axis.to_string(),
+                }
+                .at_run(Cause::Machine)
             })
         } else {
             Err(ParsingError::MissingAxisMapping {
                 line_no,
                 preview: preview.to_string(),
                 axis: axis.to_string(),
-            })
+            }
+            .at_run(Cause::Machine))
         }
     }
 

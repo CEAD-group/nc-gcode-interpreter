@@ -1,5 +1,5 @@
 //interpreter.rs
-use crate::errors::ParsingError;
+use crate::errors::{Cause, ParsingError, RunError};
 use crate::interpret_rules::{interpret_blocks, BlockFlow};
 use crate::output::{OutputRows, Row, Table};
 use crate::start::StartInputs;
@@ -109,6 +109,36 @@ pub fn nc_to_table_with(
     flatten_tolerance: Option<f64>,
     extensions: Extensions,
 ) -> Result<(Table, state::State), ParsingError> {
+    run_table(
+        input.into(),
+        inputs,
+        axis_identifiers,
+        extra_axes,
+        iteration_limit,
+        disable_forward_fill,
+        axis_index_map,
+        allow_undefined_variables,
+        flatten_tolerance,
+        extensions,
+    )
+    .map_err(ParsingError::from)
+}
+
+/// [`nc_to_table_with`], with the origin of its error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_table(
+    source: SourceText,
+    inputs: Option<&StartInputs>,
+    axis_identifiers: Option<Vec<String>>,
+    extra_axes: Option<Vec<String>>,
+    iteration_limit: usize,
+    disable_forward_fill: bool,
+    axis_index_map: Option<HashMap<String, usize>>,
+    allow_undefined_variables: bool,
+    flatten_tolerance: Option<f64>,
+    extensions: Extensions,
+) -> Result<(Table, state::State), RunError> {
+    let input_error = |error: ParsingError| error.at_run(Cause::Input);
     let mut state = build_state(
         axis_identifiers,
         extra_axes,
@@ -117,25 +147,24 @@ pub fn nc_to_table_with(
         allow_undefined_variables,
     );
     if let Some(reason) = crate::subprogram::subprogram_names_error(extensions.subprograms.keys()) {
-        return Err(ParsingError::with_context(
+        return Err(input_error(ParsingError::with_context(
             0,
             String::new(),
             "subprograms".to_string(),
             reason,
-        ));
+        )));
     }
-    let source: SourceText = input.into();
-    state.ext = crate::subprogram::ExtState::new(extensions, source.as_str())?;
+    state.ext = crate::subprogram::ExtState::new(extensions, source.as_str()).map_err(input_error)?;
     // Definitions, variables and start are global: applied before the main
     // program opens its own level.
-    let seed = apply_inputs(inputs, &mut state)?;
+    let seed = apply_inputs(inputs, &mut state).map_err(input_error)?;
     state.ext.begin_main();
     let mut output = OutputRows::collect();
     if state.ext.number_blocks {
         output.number_blocks();
     }
     output.seed_first_row(seed);
-    install_flattener(&mut output, &state, flatten_tolerance)?;
+    install_flattener(&mut output, &state, flatten_tolerance).map_err(input_error)?;
     output.set_source(source.clone(), state.is_axis("F"));
     interpret_source(source, &mut state, &mut output)?;
     let rows = output.finish_into(&mut state)?;
@@ -422,7 +451,7 @@ pub fn nc_to_batch_stream_with(
     // Raised after the last row, so the error names every undeclared name of the run.
     if reject_undeclared {
         if let Some(error) = state.undeclared_error() {
-            return Err(error);
+            return Err(error.at_run(Cause::Undeclared).into());
         }
     }
     Ok(state)
@@ -431,21 +460,17 @@ pub fn nc_to_batch_stream_with(
 /// Interpret a file, pushing rows into `output`.
 #[cfg(test)]
 fn interpret_file(input: &str, state: &mut State, output: &mut OutputRows) -> Result<(), ParsingError> {
-    interpret_source(SourceText::from(input), state, output)
+    Ok(interpret_source(SourceText::from(input), state, output)?)
 }
 
 /// As [`interpret_file`], sharing `source` with the state's diagnostics.
-pub(crate) fn interpret_source(
-    source: SourceText,
-    state: &mut State,
-    output: &mut OutputRows,
-) -> Result<(), ParsingError> {
+pub(crate) fn interpret_source(source: SourceText, state: &mut State, output: &mut OutputRows) -> Result<(), RunError> {
     state.set_source(source.clone());
     let input = source.as_str();
 
     // Validate control-structure nesting first: a PEG reports an unclosed
     // IF/WHILE at the end of the file; the line scan reports the opener.
-    let shape = crate::structure_scan::check_structures(input)?;
+    let shape = crate::structure_scan::check_structures(input).map_err(ParsingError::in_text)?;
 
     // Stage-1 fast path: structure-free programs (all CAM output) are
     // interpreted line by line - trivial lines through the byte decoder,
@@ -472,14 +497,21 @@ pub(crate) fn interpret_source(
                 context: "initial file parsing".to_string(),
                 message: line_parse_message(state.get_line(line).unwrap_or_default(), &e),
             }
+            .in_text()
         })?
         .next()
-        .ok_or_else(|| ParsingError::ParseError {
-            message: "No blocks found".to_string(),
+        .ok_or_else(|| {
+            ParsingError::ParseError {
+                message: "No blocks found".to_string(),
+            }
+            .at_run(Cause::Internal)
         })?;
 
-    let blocks = file.into_inner().next().ok_or_else(|| ParsingError::ParseError {
-        message: "No inner blocks found".to_string(),
+    let blocks = file.into_inner().next().ok_or_else(|| {
+        ParsingError::ParseError {
+            message: "No inner blocks found".to_string(),
+        }
+        .at_run(Cause::Internal)
     })?;
 
     // Experimental: the explicit-stack VM (#47) runs the same structured path
@@ -688,7 +720,7 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::structure_head_kw | Rule::structure_line | Rule::structure_word => "a control-structure keyword",
         Rule::head_end => "the end of the line",
         Rule::relational_operator => "a comparison operator",
-        Rule::if_statement | Rule::if_goto_statement | Rule::if_head | Rule::block_if_kw => "IF",
+        Rule::if_statement | Rule::if_goto_statement | Rule::if_head | Rule::block_if_kw | Rule::if_word => "IF",
         Rule::while_statement | Rule::while_head | Rule::while_kw => "WHILE",
         Rule::for_statement | Rule::for_head | Rule::for_kw => "FOR",
         Rule::repeat_until_statement | Rule::repeat_kw => "REPEAT",

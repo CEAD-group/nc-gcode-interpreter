@@ -1,5 +1,5 @@
 use crate::block_check::{Checked, GeometryFamily};
-use crate::errors::ParsingError;
+use crate::errors::{Cause, Origin, ParsingError, RunError};
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
 use crate::state::{ColKind, State};
@@ -41,7 +41,7 @@ pub struct JumpRequest {
 }
 
 impl JumpRequest {
-    pub fn into_not_found_error(self, state: &State) -> ParsingError {
+    pub fn into_not_found_error(self, state: &State) -> RunError {
         // When the destination exists as written, "did you mean" would
         // absurdly suggest the very name the user typed; the actual problem
         // is the search direction or the scope it is defined in.
@@ -71,6 +71,7 @@ impl JumpRequest {
             search_direction: self.direction.search_description().to_string(),
             hint,
         }
+        .at_run(Cause::Flow)
     }
 }
 
@@ -220,10 +221,11 @@ pub(crate) const FRAME_KEYWORDS: &[&str] = &[
 pub(crate) const ORIENTATION_FRAME_COMMANDS: &[&str] = &[
     "TOFRAME", "TOFRAMEX", "TOFRAMEY", "TOFRAMEZ", "TOROT", "TOROTX", "TOROTY", "TOROTZ", "PAROT",
 ];
-fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, ParsingError> {
+fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     let inner_pair = primary.into_inner().next().expect("Error");
     match inner_pair.as_rule() {
-        Rule::value => parse_value_literal(inner_pair.as_str()).ok_or_else(|| invalid_literal(&inner_pair, state)),
+        Rule::value => parse_value_literal(inner_pair.as_str())
+            .ok_or_else(|| invalid_literal(&inner_pair, state).at_run(Cause::Internal)),
         Rule::variable => {
             let (line_no, preview) = get_error_context(&inner_pair, state);
             if let Some((name, indices)) = external_target(&inner_pair, state)? {
@@ -239,7 +241,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                         preview.clone(),
                         "expression evaluation".to_string(),
                         format!("'{key}' is a STRING variable; string values cannot be used in numeric expressions (string expressions are not supported)"),
-                    ))
+                    ).at_run(Cause::Type))
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!("Warning: Variable '{}' is undefined, initializing to 0.0", key));
                     state.note_undefined_read(&key, line_no);
@@ -250,7 +252,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                         line_no,
                         preview,
                         name: key,
-                    })
+                    }.at_run(Cause::Value))
                 }
             })
         }
@@ -264,7 +266,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                 return Ok(value);
             }
             if crate::block_check::is_fgref(&inner_pair) {
-                return Err(unchecked(&inner_pair, "a read of FGREF", state));
+                return Err(unchecked(&inner_pair, "a read of FGREF", state).at_run(Cause::Internal));
             }
             interpret_variable_array(inner_pair, state).and_then(|keys| {
                 let key = &keys[keys.len() - 1];
@@ -284,7 +286,8 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                         line_no,
                         preview,
                         variable: key.clone(),
-                    })
+                    }
+                    .at_run(Cause::Value))
                 }
             })
         }
@@ -298,7 +301,8 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                 inner_pair.as_str()
             ),
             state,
-        )),
+        )
+        .at_run(Cause::Type)),
         _ => {
             let (line_no, preview) = get_error_context(&inner_pair, state);
             Err(ParsingError::UnexpectedRule {
@@ -307,11 +311,12 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                 line_no,
                 preview,
                 message: format!("Unexpected rule in interpret_primary: {:?}", inner_pair.as_rule()),
-            })
+            }
+            .at_run(Cause::Internal))
         }
     }
 }
-fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     let (line_no, preview) = get_error_context(&pair, state);
     // String functions consume some arguments as text, so they are
     // dispatched from the raw pairs before the numeric arguments below are
@@ -330,7 +335,8 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
                 preview,
                 "expression".to_string(),
                 format!("'{func_upper}' returns a string; it cannot be used where a number is required"),
-            ));
+            )
+            .at_run(Cause::Type));
         }
         _ => {}
     }
@@ -377,13 +383,14 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
                     preview,
                     context: "BOUND".to_string(),
                     message: format!("BOUND minimum ({}) is greater than maximum ({})", min, max),
-                });
+                }
+                .at_run(Cause::Value));
             }
             Ok(value.clamp(min, max))
         }
         "LN" => Ok(args[0].ln()),
         "EXP" => Ok(args[0].exp()),
-        _ => Err(unlisted_function(&func_upper, line_no, preview)),
+        _ => Err(unlisted_function(&func_upper, line_no, preview).at_run(Cause::Internal)),
     }
 }
 
@@ -404,7 +411,7 @@ fn function_parts<'i>(
     call: Pair<'i, Rule>,
     line_no: usize,
     preview: &str,
-) -> Result<(String, Vec<Pair<'i, Rule>>), ParsingError> {
+) -> Result<(String, Vec<Pair<'i, Rule>>), RunError> {
     let mut pairs = call.into_inner();
     let name = pairs
         .next()
@@ -416,7 +423,7 @@ fn function_parts<'i>(
         .map(|arguments| arguments.into_inner().map(unwrap_lone_operand).collect())
         .unwrap_or_default();
     if crate::block_check::function_call(&name, arguments.len()).is_err() {
-        return Err(unlisted_function(&name, line_no, preview.to_string()));
+        return Err(unlisted_function(&name, line_no, preview.to_string()).at_run(Cause::Internal));
     }
     Ok((name, arguments))
 }
@@ -424,7 +431,7 @@ fn function_parts<'i>(
 /// Evaluate an expression with the operator priorities of the Sinumerik NC
 /// language: *, /, DIV and MOD bind more strongly than + and -; operators of
 /// equal priority evaluate left to right; unary minus binds most strongly.
-fn evaluate_expression(expression: Pair<Rule>, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_expression(expression: Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     let pairs: Vec<Pair<Rule>> = expression.into_inner().collect();
     let mut pos = 0;
     let value = evaluate_comparison(&pairs, &mut pos, state)?;
@@ -436,7 +443,8 @@ fn evaluate_expression(expression: Pair<Rule>, state: &mut State) -> Result<f64,
             line_no,
             preview,
             message: format!("Unexpected trailing rule in expression: {:?}", pair.as_rule()),
-        });
+        }
+        .at_run(Cause::Internal));
     }
     Ok(value)
 }
@@ -447,7 +455,7 @@ fn evaluate_expression(expression: Pair<Rule>, state: &mut State) -> Result<f64,
 /// right; truth semantics are 0 = FALSE, anything else = TRUE (4.1.3.2).
 /// All tiers produce f64 (BOOL results as 1.0/0.0, like the control's
 /// implicit type conversion).
-fn evaluate_comparison(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_comparison(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let rhs_is_text = lone_primary(pairs, *pos + 2).is_some_and(|p| primary_is_string(&p, state));
     let mut lhs = comparison_operand(pairs, pos, state, rhs_is_text)?;
     while let Some(pair) = pairs.get(*pos) {
@@ -469,7 +477,8 @@ fn evaluate_comparison(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State)
                         "comparison",
                         format!("strings compare with == and <> only, not {other}"),
                         state,
-                    ))
+                    )
+                    .at_run(Cause::Type))
                 }
             },
             _ => {
@@ -478,7 +487,8 @@ fn evaluate_comparison(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State)
                     "comparison",
                     "a string cannot be compared with a number".to_string(),
                     state,
-                ))
+                )
+                .at_run(Cause::Type))
             }
         };
         lhs = Operand::Number(result as u8 as f64);
@@ -492,7 +502,8 @@ fn evaluate_comparison(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State)
                 "expression evaluation",
                 format!("the string \"{text}\" cannot be used as a number; strings only compare with == and <>"),
                 state,
-            ))
+            )
+            .at_run(Cause::Type))
         }
     }
 }
@@ -546,7 +557,7 @@ fn comparison_operand(
     pos: &mut usize,
     state: &mut State,
     want_text: bool,
-) -> Result<Operand, ParsingError> {
+) -> Result<Operand, RunError> {
     if let Some(operand) = lone_primary(pairs, *pos) {
         if primary_is_string(&operand, state) {
             *pos += 1;
@@ -577,7 +588,7 @@ fn comparison_operand(
 /// CHAR/INT (with automatic conversion); a fractional, non-finite or
 /// out-of-range REAL has no defined bit pattern, and `as i64` would silently
 /// truncate/saturate it - loud error instead.
-fn bit_operand(value: f64, operator: &Pair<Rule>, state: &State) -> Result<i64, ParsingError> {
+fn bit_operand(value: f64, operator: &Pair<Rule>, state: &State) -> Result<i64, RunError> {
     if !value.is_finite() || value.fract() != 0.0 || value.abs() >= 9_007_199_254_740_992.0 {
         let (line_no, preview) = get_error_context(operator, state);
         return Err(ParsingError::with_context(
@@ -588,12 +599,13 @@ fn bit_operand(value: f64, operator: &Pair<Rule>, state: &State) -> Result<i64, 
                 "{} requires integer operands (manual 4.1.3.2: types CHAR/INT), got {value}",
                 operator.as_str()
             ),
-        ));
+        )
+        .at_run(Cause::Value));
     }
     Ok(value as i64)
 }
 
-fn evaluate_or(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_or(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_xor(pairs, pos, state)?;
     while matches!(pairs.get(*pos).map(|p| p.as_rule()), Some(Rule::op_or)) {
         *pos += 1;
@@ -603,7 +615,7 @@ fn evaluate_or(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Resu
     Ok(lhs)
 }
 
-fn evaluate_xor(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_xor(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_and(pairs, pos, state)?;
     while matches!(pairs.get(*pos).map(|p| p.as_rule()), Some(Rule::op_xor)) {
         *pos += 1;
@@ -613,7 +625,7 @@ fn evaluate_xor(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Res
     Ok(lhs)
 }
 
-fn evaluate_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_b_or(pairs, pos, state)?;
     while matches!(pairs.get(*pos).map(|p| p.as_rule()), Some(Rule::op_and)) {
         *pos += 1;
@@ -623,7 +635,7 @@ fn evaluate_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Res
     Ok(lhs)
 }
 
-fn evaluate_b_or(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_b_or(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_b_xor(pairs, pos, state)?;
     while matches!(pairs.get(*pos).map(|p| p.as_rule()), Some(Rule::op_b_or)) {
         let operator = pairs[*pos].clone();
@@ -634,7 +646,7 @@ fn evaluate_b_or(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Re
     Ok(lhs)
 }
 
-fn evaluate_b_xor(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_b_xor(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_b_and(pairs, pos, state)?;
     while matches!(pairs.get(*pos).map(|p| p.as_rule()), Some(Rule::op_b_xor)) {
         let operator = pairs[*pos].clone();
@@ -645,7 +657,7 @@ fn evaluate_b_xor(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
     Ok(lhs)
 }
 
-fn evaluate_b_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_b_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_additive(pairs, pos, state)?;
     while matches!(pairs.get(*pos).map(|p| p.as_rule()), Some(Rule::op_b_and)) {
         let operator = pairs[*pos].clone();
@@ -656,7 +668,7 @@ fn evaluate_b_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
     Ok(lhs)
 }
 
-fn evaluate_additive(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_additive(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_multiplicative(pairs, pos, state)?;
     while let Some(pair) = pairs.get(*pos) {
         match pair.as_rule() {
@@ -674,7 +686,7 @@ fn evaluate_additive(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -
     Ok(lhs)
 }
 
-fn evaluate_multiplicative(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_multiplicative(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_unary(pairs, pos, state)?;
     while let Some(pair) = pairs.get(*pos) {
         match pair.as_rule() {
@@ -697,7 +709,8 @@ fn evaluate_multiplicative(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut St
                         preview,
                         context: "integer division".to_string(),
                         message: "Integer division (DIV) by zero".to_string(),
-                    });
+                    }
+                    .at_run(Cause::Value));
                 }
                 // DIV divides the REAL operands and truncates the result
                 // (manual 4.1.3.1: 7 DIV 4.1 = 1); operands are NOT
@@ -714,7 +727,7 @@ fn evaluate_multiplicative(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut St
     Ok(lhs)
 }
 
-fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut prefixes: Vec<Rule> = Vec::new();
     while let Some(rule) = pairs
         .get(*pos)
@@ -736,6 +749,7 @@ fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
             context: "evaluate_unary".to_string(),
             message: "Expected an operand at end of expression".to_string(),
         }
+        .at_run(Cause::Internal)
     })?;
     if pair.as_rule() != Rule::primary {
         let (line_no, preview) = get_error_context(pair, state);
@@ -745,7 +759,8 @@ fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
             line_no,
             preview,
             message: format!("Expected an operand, found {:?}", pair.as_rule()),
-        });
+        }
+        .at_run(Cause::Internal));
     }
     *pos += 1;
     let mut value = interpret_primary(pair.clone(), state)?;
@@ -774,12 +789,12 @@ fn interpret_g_command(
     g_command: Pair<Rule>,
     _checked: Checked,
     state: &mut State,
-) -> Result<(&'static str, String), ParsingError> {
+) -> Result<(&'static str, String), RunError> {
     // Normalize both case and padding: downstream frame/curve handling
     // compares canonical codes, so g02 and G018 must become G2 and G18.
     let code = crate::modal_groups::normalize_g_command(g_command.as_str().trim());
     let Some((group, modal)) = crate::modal_groups::classify_g_command(&code) else {
-        return Err(unchecked(&g_command, "an unknown G code", state));
+        return Err(unchecked(&g_command, "an unknown G code", state).at_run(Cause::Internal));
     };
     // The frame model needs the active plane for RPL and the arc check.
     if group == "gg06_plane_select" {
@@ -806,7 +821,7 @@ fn interpret_tool_selection(
     tool_selection: Pair<Rule>,
     output: &mut Output,
     _state: &mut State,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     // Get the last HashMap from the output vector to insert the tool selection.
     let last = output.last_mut().expect("Output vector should not be empty");
 
@@ -833,7 +848,8 @@ fn interpret_tool_selection(
                     line_no: pair.line_col().0,
                     preview: String::from("(state not available)"),
                     message: format!("Unexpected rule in interpret_tool_selection: {:?}", pair.as_rule()),
-                });
+                }
+                .at_run(Cause::Internal));
             }
         }
     }
@@ -862,7 +878,7 @@ pub(crate) fn declared_base(item: &Pair<Rule>, state: &State) -> Option<String> 
 fn external_target(
     pair: &Pair<Rule>,
     state: &mut State,
-) -> Result<Option<(String, Vec<crate::subprogram::ExternalIndex>)>, ParsingError> {
+) -> Result<Option<(String, Vec<crate::subprogram::ExternalIndex>)>, RunError> {
     use crate::subprogram::ExternalIndex;
     if !state.ext.has_external() {
         return Ok(None);
@@ -896,7 +912,8 @@ fn external_target(
                         "external variable",
                         format!("index {value} of '{name}' is not an integer"),
                         state,
-                    ));
+                    )
+                    .at_run(Cause::Value));
                 }
                 indices.push(ExternalIndex::Int(value as i64));
             }
@@ -916,7 +933,7 @@ fn is_index_keyword(text: &str) -> bool {
 }
 
 /// The terms of a frame chain, arguments evaluated in program order.
-fn frame_terms(chain: Pair<Rule>, state: &mut State) -> Result<Vec<crate::subprogram::FrameTerm>, ParsingError> {
+fn frame_terms(chain: Pair<Rule>, state: &mut State) -> Result<Vec<crate::subprogram::FrameTerm>, RunError> {
     use crate::subprogram::{FrameArgument, FrameTerm};
     let mut terms = Vec::new();
     for term in chain.into_inner() {
@@ -952,16 +969,17 @@ fn external_result<T>(
     name: &str,
     line_no: usize,
     preview: String,
-) -> Result<T, ParsingError> {
+) -> Result<T, RunError> {
     use crate::subprogram::ExternalError;
     result.map_err(|error| match error {
-        ExternalError::Closed => ParsingError::StreamClosed,
+        ExternalError::Closed => ParsingError::StreamClosed.at_run(Cause::Stream),
         ExternalError::Failed(message) => ParsingError::with_context(
             line_no,
             preview,
             "external variable".to_string(),
             format!("the provider failed on '{name}': {message}"),
-        ),
+        )
+        .at_run(Cause::Provider),
     })
 }
 
@@ -1014,7 +1032,7 @@ enum BoundValue {
 }
 
 /// The numeric value of a call argument or parameter default.
-fn evaluate_call_number(arg: &Pair<Rule>, state: &mut State) -> Result<f64, ParsingError> {
+fn evaluate_call_number(arg: &Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     // A lone operand is a plain expression; anything else is a string construct.
     let mut operands = arg.clone().into_inner();
     if let (Some(operand), None) = (operands.next(), operands.next()) {
@@ -1029,7 +1047,8 @@ fn evaluate_call_number(arg: &Pair<Rule>, state: &mut State) -> Result<f64, Pars
         "subprogram call",
         format!("expected a number but got the string {}", arg.as_str().trim()),
         state,
-    ))
+    )
+    .at_run(Cause::Type))
 }
 
 /// Execute the subprogram `name` for the call `statement`: bind the PROC
@@ -1041,7 +1060,7 @@ fn call_subprogram(
     checked: Checked,
     output: &mut Output,
     state: &mut State,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     let (call_line, call_preview) = get_error_context(statement, state);
     run_subprogram(
         &call.name,
@@ -1063,7 +1082,7 @@ fn run_m_function_subprograms(
     checked: Checked,
     output: &mut Output,
     state: &mut State,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     for code in m_codes {
         let Some(number) = crate::block_check::m_function_number(code) else {
             continue;
@@ -1091,7 +1110,7 @@ fn run_subprogram(
     _checked: Checked,
     output: &mut Output,
     state: &mut State,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     let call_error = |message: String| {
         ParsingError::with_context(
             call_line,
@@ -1099,6 +1118,7 @@ fn run_subprogram(
             format!("call of subprogram {name}"),
             message,
         )
+        .at_run(Cause::Callee)
     };
     if state.ext.frames.len() > crate::subprogram::MAX_CALL_DEPTH {
         return Err(call_error(format!(
@@ -1223,10 +1243,10 @@ fn run_subprogram_pass(
     params: &[ProcParam],
     bound: &[BoundValue],
     call_line: usize,
-    call_error: &dyn Fn(String) -> ParsingError,
+    call_error: &dyn Fn(String) -> RunError,
     output: &mut Output,
     state: &mut State,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     state.enter_call(name);
     for (param, value) in params.iter().zip(bound) {
         state.declare_local(&param.name);
@@ -1313,8 +1333,9 @@ fn run_subprogram_pass(
     state.leave_call();
     match result {
         Ok(()) => {}
-        Err(ParsingError::StreamClosed) => return Err(ParsingError::StreamClosed),
-        Err(error) => return Err(call_error(error.to_string())),
+        // Neither is an error of the callee's text, so they keep their origin.
+        Err(error) if matches!(error.origin, Origin::Run(Cause::Stream | Cause::Internal)) => return Err(error),
+        Err(error) => return Err(call_error(error.error.to_string())),
     }
     // A VAR parameter is copied in and out, not aliased, so the order of the
     // two writes is lost.
@@ -1339,7 +1360,7 @@ fn restore_g_functions(
     output: &mut Output,
     state: &mut State,
     line_no: usize,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     let changed: Vec<(&'static str, String)> = state
         .ext
         .modal_g
@@ -1375,8 +1396,8 @@ fn bind_reference(
     param: &ProcParam,
     argument: Option<&Pair<Rule>>,
     state: &State,
-    call_error: &dyn Fn(String) -> ParsingError,
-) -> Result<BoundValue, ParsingError> {
+    call_error: &dyn Fn(String) -> RunError,
+) -> Result<BoundValue, RunError> {
     let Some(argument) = argument else {
         return Err(call_error(format!("VAR parameter {} needs an argument", param.name)));
     };
@@ -1467,7 +1488,7 @@ pub(crate) fn call_parts<'i>(statement: &Pair<'i, Rule>) -> CallParts<'i> {
 }
 
 /// The number of program runs set with `P<n>` or `P=<expr>` after a call.
-fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, ParsingError> {
+fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, RunError> {
     let value = match crate::block_check::literal_repetitions(&pair) {
         Some(literal) => literal,
         None => match pair.clone().into_inner().next() {
@@ -1476,7 +1497,7 @@ fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, Par
         },
     };
     crate::block_check::repetition_count(value)
-        .map_err(|message| annotate_error(&pair, "subprogram call", message, state))
+        .map_err(|message| annotate_error(&pair, "subprogram call", message, state).at_run(Cause::Value))
 }
 
 /// Call `check` with the names of the run, as the block check reads them.
@@ -1495,17 +1516,18 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
 }
 
 /// Refuse `block` when the static block check refuses it, located in the running source.
-pub(crate) fn check_block(block: &Pair<Rule>, state: &State) -> Result<Checked, ParsingError> {
+pub(crate) fn check_block(block: &Pair<Rule>, state: &State) -> Result<Checked, RunError> {
     with_registry(state, |registry| {
         crate::block_check::check_block(block, registry, &|pair| get_error_context(pair, state))
     })
+    .map_err(ParsingError::in_text)
 }
 
 /// `FGROUP(<axes>)` (manual 3.7.1): the comma-separated channel axes the path
 /// feed refers to, uppercased, or `""` for `FGROUP()` (the machine-data
 /// default). `None` when the call is not FGROUP. Every argument must be a
 /// configured axis name: FGROUP takes channel axis names only.
-fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, ParsingError> {
+fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, RunError> {
     let parts = call_parts(call);
     // Bare `FGROUP` without parentheses is not the predefined procedure.
     if !crate::block_check::is_fgroup(&parts) {
@@ -1521,7 +1543,8 @@ fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, 
                 axes: state.axis_identifiers.join(", "),
                 line_no,
                 preview,
-            });
+            }
+            .at_run(Cause::Machine));
         }
         axes.push(axis);
     }
@@ -1532,7 +1555,7 @@ fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, 
 /// actual value of each named axis, in pairs. `None` when the call is neither.
 /// The axis does not move; later absolute and incremental values start from
 /// the new value.
-fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(String, f64)>>, ParsingError> {
+fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(String, f64)>>, RunError> {
     let parts = call_parts(call);
     let name = parts.name.as_str();
     if !crate::block_check::is_preset(&parts) {
@@ -1563,7 +1586,8 @@ fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(
                 name,
                 format!("{name} on the geometry axis {axis} under an active rotation is not supported"),
                 state,
-            ));
+            )
+            .at_run(Cause::Modal));
         }
         presets.push((axis, evaluate_call_number(&pair[1], state)?));
     }
@@ -1575,7 +1599,7 @@ fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(
 /// `axis_index_map`: the reference radius is kept per axis, not as an array
 /// variable. The interpreter does not know which axes are rotary, so any
 /// configured axis is accepted.
-fn fgref_target(pair: &Pair<Rule>, state: &State) -> Result<Option<String>, ParsingError> {
+fn fgref_target(pair: &Pair<Rule>, state: &State) -> Result<Option<String>, RunError> {
     let mut inner = pair.clone().into_inner();
     let (Some(name), Some(indices)) = (inner.next(), inner.next()) else {
         return Ok(None);
@@ -1595,7 +1619,8 @@ fn fgref_target(pair: &Pair<Rule>, state: &State) -> Result<Option<String>, Pars
             axes: state.axis_identifiers.join(", "),
             line_no,
             preview,
-        });
+        }
+        .at_run(Cause::Machine));
     }
     Ok(Some(crate::output::fgref_column(&axis)))
 }
@@ -1631,7 +1656,7 @@ fn normalize_reserved_case(key: String, state: &State) -> String {
 /// Interpret one assignment. Returns the target key and `Some(value)` for a
 /// numeric assignment, or `None` when the RHS was a quoted string (stored in
 /// `state.string_table`; strings never reach the numeric pipeline).
-fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(String, Option<f64>), ParsingError> {
+fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(String, Option<f64>), RunError> {
     let (element_line_no, element_preview) = get_error_context(&element, state);
     // The assignment starts at its target, so this is the column of the name.
     let element_column = state.undeclared.is_some().then(|| element.line_col().1);
@@ -1639,20 +1664,19 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
 
     let variable_pair = inner_pairs
         .next()
-        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 0 })?;
+        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 0 }.at_run(Cause::Internal))?;
 
     let expression_pair = inner_pairs
         .next()
         .map(unwrap_lone_operand)
-        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 1 })?;
+        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 1 }.at_run(Cause::Internal))?;
 
     if expression_pair.as_rule() == Rule::frame_chain {
         let Some((name, indices)) = external_target(&variable_pair, state)? else {
-            return Err(unchecked(
-                &variable_pair,
-                "a frame value for a variable that is not served",
-                state,
-            ));
+            return Err(
+                unchecked(&variable_pair, "a frame value for a variable that is not served", state)
+                    .at_run(Cause::Internal),
+            );
         };
         let frame = frame_terms(expression_pair, state)?;
         external_result(
@@ -1676,7 +1700,8 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                 element_preview,
                 "external variable".to_string(),
                 format!("'{name}' is an external variable; a string cannot be assigned to it"),
-            ));
+            )
+            .at_run(Cause::Type));
         }
         let text = evaluate_string(expression_pair.clone(), state)?;
         // STRING[<index>] = <one char>: write a single character into a string
@@ -1691,7 +1716,8 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                 "a numeric value",
                 format!("cannot assign a string to '{key}'"),
                 state,
-            ));
+            )
+            .at_run(Cause::Type));
         }
         if state.symbol_table.contains_key(&key) {
             return Err(annotate_error(
@@ -1699,7 +1725,8 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                 "a numeric value",
                 format!("'{key}' is a numeric variable; it cannot be assigned a string"),
                 state,
-            ));
+            )
+            .at_run(Cause::Type));
         }
         state.note_assignment(&key, element_line_no, element_column);
         state.string_table.insert(key.clone(), text);
@@ -1711,11 +1738,10 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
         let value = match expression_pair.as_rule() {
             Rule::expression => evaluate_expression(expression_pair, state)?,
             _ => {
-                return Err(unchecked(
-                    &variable_pair,
-                    "an incremental value for a served variable",
-                    state,
-                ))
+                return Err(
+                    unchecked(&variable_pair, "an incremental value for a served variable", state)
+                        .at_run(Cause::Internal),
+                )
             }
         };
         external_result(
@@ -1734,7 +1760,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             // Uppercase: the rule matches case-insensitively (x100 == X100).
             let key = variable_pair.as_str().to_uppercase();
             let value = parse_value_literal(expression_pair.as_str())
-                .ok_or_else(|| invalid_literal(&expression_pair, state))?;
+                .ok_or_else(|| invalid_literal(&expression_pair, state).at_run(Cause::Internal))?;
             (key, value)
         }
         (Rule::variable, Rule::axis_increment) => {
@@ -1749,7 +1775,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
         }
         (Rule::variable_array, Rule::expression) => {
             if crate::block_check::actual_position_name(&variable_pair).is_some() {
-                return Err(unchecked(&variable_pair, "a write of an actual position", state));
+                return Err(unchecked(&variable_pair, "a write of an actual position", state).at_run(Cause::Internal));
             }
             if let Some(key) = fgref_target(&variable_pair, state)? {
                 // A modal per-axis setting, not a variable: it reaches only the output row.
@@ -1770,7 +1796,8 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                     "Unexpected rule in interpret_assignment: {:?}",
                     expression_pair.as_rule()
                 ),
-            })
+            }
+            .at_run(Cause::Internal))
         }
     };
 
@@ -1787,7 +1814,8 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             element_preview,
             "assignment".to_string(),
             format!("'{key}' is a STRING variable; it cannot be assigned a number"),
-        ));
+        )
+        .at_run(Cause::Type));
     } else {
         state.note_assignment(&key, element_line_no, element_column);
         state.symbol_table.insert(key.clone(), local_value);
@@ -1805,7 +1833,7 @@ fn interpret_string_char_write(
     variable_pair: Pair<Rule>,
     text: String,
     state: &mut State,
-) -> Result<(String, Option<f64>), ParsingError> {
+) -> Result<(String, Option<f64>), RunError> {
     // variable_array = { (nc_variable | identifier) ~ "[" ~ indices ~ "]" }
     let (line_no, preview) = get_error_context(&variable_pair, state);
     let mut inner = variable_pair.into_inner();
@@ -1822,7 +1850,8 @@ fn interpret_string_char_write(
                 "'{}' is a system variable; single-character write is only allowed for user-defined variables",
                 name_pair.as_str().to_uppercase()
             ),
-        ));
+        )
+        .at_run(Cause::Type));
     }
     let key = normalize_reserved_case(interpret_identifier(name_pair)?, state);
 
@@ -1836,7 +1865,8 @@ fn interpret_string_char_write(
             format!(
                 "'{key}' is not a STRING variable; only strings support single-character (STRING[i] = \"c\") writes"
             ),
-        ));
+        )
+        .at_run(Cause::Type));
     }
 
     // A string is one-dimensional: exactly one index (interpret_indices already
@@ -1851,7 +1881,8 @@ fn interpret_string_char_write(
                 preview,
                 "single-character string write".to_string(),
                 format!("single-character write into '{key}' requires exactly one index"),
-            ))
+            )
+            .at_run(Cause::Type))
         }
     };
 
@@ -1868,7 +1899,7 @@ fn interpret_string_char_write(
                 format!(
                     "single-character write into '{key}' expects exactly one character on the right-hand side, got \"{text}\""
                 ),
-            ))
+            ).at_run(Cause::Value))
         }
     };
 
@@ -1885,7 +1916,8 @@ fn interpret_string_char_write(
                 chars.len(),
                 chars.len().saturating_sub(1)
             ),
-        ));
+        )
+        .at_run(Cause::Value));
     }
     chars[index] = new_char;
     *current = chars.into_iter().collect();
@@ -1944,7 +1976,7 @@ fn expression_is_string(expression: &Pair<Rule>, state: &State) -> bool {
 /// Evaluate a string-valued construct to its text: a quoted literal, a `<<`
 /// concatenation, a string function, a STRING variable, or a number (which the
 /// `<<` operator converts to text).
-fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, ParsingError> {
+fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunError> {
     match pair.as_rule() {
         // "..." (string_value wraps an optional inner `string`; "" is empty).
         Rule::string_value => Ok(pair
@@ -2001,7 +2033,8 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, Parsin
                 line_no,
                 preview,
                 message: format!("cannot evaluate {other:?} as a string"),
-            })
+            }
+            .at_run(Cause::Internal))
         }
     }
 }
@@ -2039,7 +2072,7 @@ fn parse_nc_number(s: &str) -> Option<f64> {
 }
 
 /// String-returning functions (manual 4.1.4): SPRINT and SUBSTR.
-fn evaluate_string_function(arith_fun: Pair<Rule>, state: &mut State) -> Result<String, ParsingError> {
+fn evaluate_string_function(arith_fun: Pair<Rule>, state: &mut State) -> Result<String, RunError> {
     let (line_no, preview) = get_error_context(&arith_fun, state);
     let (name, raw_args) = function_parts(arith_fun, line_no, &preview)?;
     match name.as_str() {
@@ -2050,7 +2083,8 @@ fn evaluate_string_function(arith_fun: Pair<Rule>, state: &mut State) -> Result<
             preview,
             "string function".to_string(),
             format!("'{other}' is not a string-valued function"),
-        )),
+        )
+        .at_run(Cause::Type)),
     }
 }
 
@@ -2064,7 +2098,7 @@ fn evaluate_string_query_function(
     state: &mut State,
     line_no: usize,
     preview: &str,
-) -> Result<f64, ParsingError> {
+) -> Result<f64, RunError> {
     match name {
         "INDEX" | "RINDEX" => {
             let haystack = evaluate_string(raw_args[0].clone(), state)?;
@@ -2075,7 +2109,8 @@ fn evaluate_string_query_function(
                     preview.to_string(),
                     name.to_string(),
                     format!("{name} needs a non-empty search character"),
-                ));
+                )
+                .at_run(Cause::Value));
             };
             let chars: Vec<char> = haystack.chars().collect();
             let pos = if name == "INDEX" {
@@ -2118,6 +2153,7 @@ fn evaluate_string_query_function(
                     "NUMBER".to_string(),
                     format!("NUMBER(\"{s}\"): the string is not a valid number"),
                 )
+                .at_run(Cause::Value)
             })
         }
         "STRLEN" => {
@@ -2141,7 +2177,7 @@ fn evaluate_substr(
     state: &mut State,
     line_no: usize,
     preview: &str,
-) -> Result<String, ParsingError> {
+) -> Result<String, RunError> {
     let chars: Vec<char> = evaluate_string(raw_args[0].clone(), state)?.chars().collect();
     let start = eval_index_arg(&raw_args[1], state, line_no, preview)?.min(chars.len());
     let end = match raw_args.get(2) {
@@ -2159,9 +2195,9 @@ fn evaluate_sprint(
     state: &mut State,
     line_no: usize,
     preview: &str,
-) -> Result<String, ParsingError> {
+) -> Result<String, RunError> {
     let Some((fmt_arg, value_args)) = raw_args.split_first() else {
-        return Err(unlisted_function("SPRINT", line_no, preview.to_string()));
+        return Err(unlisted_function("SPRINT", line_no, preview.to_string()).at_run(Cause::Internal));
     };
     let fmt = evaluate_string(fmt_arg.clone(), state)?;
     let mut values = value_args.iter();
@@ -2187,15 +2223,16 @@ fn evaluate_sprint(
                 break;
             }
         }
-        let conv = chars
-            .next()
-            .ok_or_else(|| sprint_err(line_no, preview, "dangling '%' at end of SPRINT format".to_string()))?;
+        let conv = chars.next().ok_or_else(|| {
+            sprint_err(line_no, preview, "dangling '%' at end of SPRINT format".to_string()).at_run(Cause::Value)
+        })?;
         let arg = values.next().ok_or_else(|| {
             sprint_err(
                 line_no,
                 preview,
                 "SPRINT format has more conversions than arguments".to_string(),
             )
+            .at_run(Cause::Value)
         })?;
         format_sprint_spec(&mut out, &spec, conv, arg, state, line_no, preview)?;
     }
@@ -2216,7 +2253,7 @@ fn format_sprint_spec(
     state: &mut State,
     line_no: usize,
     preview: &str,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     let (width_str, prec_str) = match spec.split_once('.') {
         Some((w, p)) => (w, Some(p)),
         None => (spec, None),
@@ -2224,15 +2261,14 @@ fn format_sprint_spec(
     let width: usize = if width_str.is_empty() {
         0
     } else {
-        width_str
-            .parse()
-            .map_err(|_| sprint_err(line_no, preview, format!("invalid SPRINT field width '{width_str}'")))?
+        width_str.parse().map_err(|_| {
+            sprint_err(line_no, preview, format!("invalid SPRINT field width '{width_str}'")).at_run(Cause::Value)
+        })?
     };
     let prec: Option<usize> = match prec_str {
-        Some(p) => Some(
-            p.parse()
-                .map_err(|_| sprint_err(line_no, preview, format!("invalid SPRINT precision '{p}'")))?,
-        ),
+        Some(p) => Some(p.parse().map_err(|_| {
+            sprint_err(line_no, preview, format!("invalid SPRINT precision '{p}'")).at_run(Cause::Value)
+        })?),
         None => None,
     };
 
@@ -2269,11 +2305,10 @@ fn format_sprint_spec(
             } else {
                 let code = eval_number_arg(arg, state, line_no, preview)?.round();
                 if !(0.0..=255.0).contains(&code) {
-                    return Err(sprint_err(
-                        line_no,
-                        preview,
-                        format!("%c character code {code} is outside 0..255"),
-                    ));
+                    return Err(
+                        sprint_err(line_no, preview, format!("%c character code {code} is outside 0..255"))
+                            .at_run(Cause::Value),
+                    );
                 }
                 ((code as u8) as char).to_string()
             }
@@ -2283,7 +2318,8 @@ fn format_sprint_spec(
                 line_no,
                 preview,
                 format!("SPRINT conversion '%{other}' is not supported (supported: %d %f %s %x %b %c)"),
-            ))
+            )
+            .at_run(Cause::Value))
         }
     };
 
@@ -2308,7 +2344,7 @@ fn arg_is_string(arg: &Pair<Rule>, state: &State) -> bool {
 
 /// Evaluate a function argument that must be numeric; a quoted-string argument
 /// is a loud type error rather than a silent 0.
-fn eval_number_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview: &str) -> Result<f64, ParsingError> {
+fn eval_number_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview: &str) -> Result<f64, RunError> {
     if matches!(
         arg.as_rule(),
         Rule::string | Rule::string_value | Rule::string_expression
@@ -2318,13 +2354,14 @@ fn eval_number_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview:
             preview.to_string(),
             "function argument".to_string(),
             format!("expected a number but got the string {}", arg.as_str()),
-        ));
+        )
+        .at_run(Cause::Type));
     }
     evaluate_expression(arg.clone(), state)
 }
 
 /// Evaluate a 0-based, non-negative integer index argument (for SUBSTR).
-fn eval_index_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview: &str) -> Result<usize, ParsingError> {
+fn eval_index_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview: &str) -> Result<usize, RunError> {
     let n = eval_number_arg(arg, state, line_no, preview)?;
     if n < 0.0 || n.fract() != 0.0 {
         return Err(ParsingError::with_context(
@@ -2332,12 +2369,13 @@ fn eval_index_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview: 
             preview.to_string(),
             "string index".to_string(),
             format!("expected a non-negative integer index, got {n}"),
-        ));
+        )
+        .at_run(Cause::Value));
     }
     Ok(n as usize)
 }
 
-fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) -> Result<f64, ParsingError> {
+fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) -> Result<f64, RunError> {
     // axis_increment = { "IC" ~ "(" ~ expression ~ ")" }
     // Returns the new LOCAL coordinate. Since axes now store local coordinates,
     // we simply add the increment to the current local value.
@@ -2361,7 +2399,8 @@ fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) ->
                 "Unexpected rule in interpret_axis_increment: {:?}",
                 inner_pair.as_rule()
             ),
-        });
+        }
+        .at_run(Cause::Internal));
     }
     let increment = evaluate_expression(inner_pair, state)?;
     match state.get_axis_local(&key) {
@@ -2385,26 +2424,24 @@ fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) ->
 }
 /// Returns each target key with the value assigned to it, or `None` for
 /// keys a gap in the value array left untouched.
-fn interpret_assignment_multi(
-    element: Pair<Rule>,
-    state: &mut State,
-) -> Result<Vec<(String, Option<f64>)>, ParsingError> {
+fn interpret_assignment_multi(element: Pair<Rule>, state: &mut State) -> Result<Vec<(String, Option<f64>)>, RunError> {
     // assignment_multi =  { variable_array ~ "=" ~ (value_array | value_repeating) }
     let mut inner_pairs = element.into_inner();
     let variable_pair = inner_pairs
         .next()
-        .ok_or(ParsingError::InvalidElementCount { expected: 2, actual: 0 })?;
+        .ok_or(ParsingError::InvalidElementCount { expected: 2, actual: 0 }.at_run(Cause::Internal))?;
     let keys = declared_array_keys(variable_pair, state)?;
     let value_pair = inner_pairs
         .next()
-        .ok_or(ParsingError::InvalidElementCount { expected: 2, actual: 1 })?;
+        .ok_or(ParsingError::InvalidElementCount { expected: 2, actual: 1 }.at_run(Cause::Internal))?;
 
     let values = interpret_value_array(value_pair, state)?;
     if values.len() > keys.len() {
         return Err(ParsingError::InvalidElementCount {
             expected: keys.len(),
             actual: values.len(),
-        });
+        }
+        .at_run(Cause::Internal));
     }
     Ok(keys
         .into_iter()
@@ -2419,7 +2456,7 @@ fn interpret_assignment_multi(
         .collect())
 }
 /// The element keys a definition `NAME[n, m]` declares: indices 0..n-1.
-fn declared_array_keys(declaration: Pair<Rule>, state: &mut State) -> Result<Vec<String>, ParsingError> {
+fn declared_array_keys(declaration: Pair<Rule>, state: &mut State) -> Result<Vec<String>, RunError> {
     let sizes: Vec<String> = declaration
         .clone()
         .into_inner()
@@ -2442,10 +2479,12 @@ fn declared_array_keys(declaration: Pair<Rule>, state: &mut State) -> Result<Vec
 /// `NAME[n] = SET(v, ...)` or `REP(v[, count])` as a statement: the values go
 /// to consecutive elements starting at the indexed one, last index fastest
 /// (manual 4.1.1.9). Unlike a DEF initializer the index is a start position.
-fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<(), ParsingError> {
+fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<(), RunError> {
     let (line_no, preview) = get_error_context(&element, state);
-    let error =
-        |message: String| ParsingError::with_context(line_no, preview.clone(), "array assignment".to_string(), message);
+    let error = |message: String| {
+        ParsingError::with_context(line_no, preview.clone(), "array assignment".to_string(), message)
+            .at_run(Cause::Value)
+    };
     let mut parts = element.into_inner();
     let mut target = parts.next().expect("assignment_multi has a target").into_inner();
     let name = interpret_identifier(target.next().expect("variable_array has a name"))?;
@@ -2529,7 +2568,7 @@ fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut S
     }
     Ok(())
 }
-fn interpret_value_array(pair: Pair<Rule>, state: &mut State) -> Result<Vec<Option<f64>>, ParsingError> {
+fn interpret_value_array(pair: Pair<Rule>, state: &mut State) -> Result<Vec<Option<f64>>, RunError> {
     let mut values = Vec::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
@@ -2547,14 +2586,15 @@ fn interpret_value_array(pair: Pair<Rule>, state: &mut State) -> Result<Vec<Opti
                     line_no: inner.line_col().0,
                     preview: state.get_line(inner.line_col().0).unwrap_or("").to_string(),
                     message: format!("Unexpected rule in interpret_value_array: {:?}", inner.as_rule()),
-                })
+                }
+                .at_run(Cause::Internal))
             }
         }
     }
 
     Ok(values)
 }
-fn interpret_variable(pair: Pair<Rule>, state: &State) -> Result<String, ParsingError> {
+fn interpret_variable(pair: Pair<Rule>, state: &State) -> Result<String, RunError> {
     let inner = pair.clone().into_inner().next().ok_or_else(|| {
         annotate_error(
             &pair,
@@ -2562,6 +2602,7 @@ fn interpret_variable(pair: Pair<Rule>, state: &State) -> Result<String, Parsing
             "Expected inner pair, found none".to_string(),
             state,
         )
+        .at_run(Cause::Internal)
     })?;
     match inner.as_rule() {
         // A plain user variable, or a `$`-prefixed system variable such as
@@ -2575,12 +2616,13 @@ fn interpret_variable(pair: Pair<Rule>, state: &State) -> Result<String, Parsing
             "variable parsing",
             format!("Expected identifier, found '{:?}'", inner.as_rule()),
             state,
-        )),
+        )
+        .at_run(Cause::Internal)),
     }
 }
-fn interpret_variable_array(inner: Pair<Rule>, state: &mut State) -> Result<Vec<String>, ParsingError> {
+fn interpret_variable_array(inner: Pair<Rule>, state: &mut State) -> Result<Vec<String>, RunError> {
     // variable_array = { (nc_variable | identifier) ~ "[" ~ indices ~ "]" }
-    let mut inner_pairs = inner.into_inner();
+    let mut inner_pairs = inner.clone().into_inner();
     let identifier = interpret_identifier(inner_pairs.next().expect("Expected an identifier"))?;
     let indices_pair = inner_pairs.next().expect("Expected indices");
     let indices = interpret_indices(indices_pair, state)?;
@@ -2610,9 +2652,9 @@ fn interpret_variable_array(inner: Pair<Rule>, state: &mut State) -> Result<Vec<
             }
         }
         _ => {
-            return Err(ParsingError::ParseError {
-                message: "Invalid number of indices for variable array".to_string(),
-            })
+            return Err(
+                unchecked(&inner, "an array reference with more than three indices", state).at_run(Cause::Internal),
+            )
         }
     }
     Ok(variable_names)
@@ -2625,7 +2667,7 @@ fn interpret_variable_array(inner: Pair<Rule>, state: &mut State) -> Result<Vec<
 /// and such loops never terminated. Returns `Ok(None)` when the variable is
 /// not one of these two or the index is not a plain axis name - those fall
 /// through to the generic variable-array path.
-fn read_actual_position_sysvar(pair: &Pair<Rule>, state: &mut State) -> Result<Option<f64>, ParsingError> {
+fn read_actual_position_sysvar(pair: &Pair<Rule>, state: &mut State) -> Result<Option<f64>, RunError> {
     let Some(name) = crate::block_check::actual_position_name(pair) else {
         return Ok(None);
     };
@@ -2667,13 +2709,13 @@ fn read_actual_position_sysvar(pair: &Pair<Rule>, state: &mut State) -> Result<O
                     format!(
                         "{name}[{axis}] is read before axis {axis} has a position; set a start position (e.g. in start['axes']) or pass allow_undefined_variables"
                     ),
-                ))
+                ).at_run(Cause::Value))
             }
         }
     }
 }
 
-fn interpret_indices(pair: Pair<Rule>, state: &mut State) -> Result<Vec<f64>, ParsingError> {
+fn interpret_indices(pair: Pair<Rule>, state: &mut State) -> Result<Vec<f64>, RunError> {
     let mut indices = Vec::new();
     // Get error context before consuming pair
     let (pair_line_no, pair_preview) = get_error_context(&pair, state);
@@ -2697,7 +2739,8 @@ fn interpret_indices(pair: Pair<Rule>, state: &mut State) -> Result<Vec<f64>, Pa
                             preview: pair_preview,
                             axis: expr_str,
                             index: value as usize,
-                        });
+                        }
+                        .at_run(Cause::Machine));
                     }
                     indices.push(value);
                 }
@@ -2710,13 +2753,14 @@ fn interpret_indices(pair: Pair<Rule>, state: &mut State) -> Result<Vec<f64>, Pa
                     line_no,
                     preview,
                     message: "Expected a valid array index expression".to_string(),
-                });
+                }
+                .at_run(Cause::Internal));
             }
         }
     }
     Ok(indices)
 }
-fn interpret_identifier(pair: Pair<Rule>) -> Result<String, ParsingError> {
+fn interpret_identifier(pair: Pair<Rule>) -> Result<String, RunError> {
     let line_no = pair.line_col().0;
     let preview = pair.as_str().to_string();
 
@@ -2733,7 +2777,8 @@ fn interpret_identifier(pair: Pair<Rule>) -> Result<String, ParsingError> {
             preview,
             context: "identifier parsing".to_string(),
             message: format!("Found '{:?}' but expected an identifier", pair.as_rule()),
-        })
+        }
+        .at_run(Cause::Internal))
     }
 }
 /// The declared variable name on the left of a DEF initializer (`DEF <type>
@@ -2750,7 +2795,7 @@ fn definition_target_name(assignment: &Pair<Rule>, state: &State) -> Option<Stri
     };
     Some(normalize_reserved_case(name, state))
 }
-fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<(), ParsingError> {
+fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<(), RunError> {
     let pairs = element.into_inner();
     // Whether this DEF declares STRING[n] variables (the data_type pair
     // precedes the declared names in the grammar).
@@ -2772,7 +2817,8 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                         preview,
                         "definition".to_string(),
                         format!("'{base}' is an external variable; the program cannot define a variable of that name"),
-                    ));
+                    )
+                    .at_run(Cause::Provider));
                 }
                 state.declare_local(&base);
             }
@@ -2787,9 +2833,11 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                 // not a downstream type error on the value - is what surfaces.
                 if let Some(name) = definition_target_name(&pair, state) {
                     if state.is_axis(&name) {
-                        return Err(ParsingError::AxisUsedAsVariable { name, line_no, preview });
+                        return Err(ParsingError::AxisUsedAsVariable { name, line_no, preview }.at_run(Cause::Machine));
                     } else if state.is_block_address(&name) {
-                        return Err(ParsingError::ReservedNameUsedAsVariable { name, line_no, preview });
+                        return Err(
+                            ParsingError::ReservedNameUsedAsVariable { name, line_no, preview }.at_run(Cause::Machine)
+                        );
                     }
                 }
                 let declaring = std::mem::replace(&mut state.declaring, true);
@@ -2801,13 +2849,15 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                         name: res.0,
                         line_no,
                         preview,
-                    });
+                    }
+                    .at_run(Cause::Machine));
                 } else if state.is_block_address(res.0.as_str()) {
                     return Err(ParsingError::ReservedNameUsedAsVariable {
                         name: res.0,
                         line_no,
                         preview,
-                    });
+                    }
+                    .at_run(Cause::Machine));
                 }
                 match res.1 {
                     Some(value) => {
@@ -2817,7 +2867,8 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                                 preview,
                                 "interpret_definition".to_string(),
                                 format!("DEF STRING variable '{}' initialized with a number", res.0),
-                            ));
+                            )
+                            .at_run(Cause::Type));
                         }
                         output.record_variable_change(&res.0, value);
                     }
@@ -2831,7 +2882,8 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                                     "numeric variable '{}' initialized with a string (declare it DEF STRING[n])",
                                     res.0
                                 ),
-                            ));
+                            )
+                            .at_run(Cause::Type));
                         }
                     }
                 }
@@ -2851,13 +2903,15 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                         name: key,
                         line_no,
                         preview,
-                    });
+                    }
+                    .at_run(Cause::Machine));
                 } else if state.is_block_address(&key) {
                     return Err(ParsingError::ReservedNameUsedAsVariable {
                         name: key,
                         line_no,
                         preview,
-                    });
+                    }
+                    .at_run(Cause::Machine));
                 }
                 if is_string {
                     state.string_table.insert(key.clone(), String::new());
@@ -2886,12 +2940,13 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                 line_no: pair.line_col().0,
                 preview: state.get_line(pair.line_col().0).unwrap_or("").to_string(),
                 message: format!("Unexpected rule in interpret_definition: {:?}", pair.as_rule()),
-            })?,
+            }
+            .at_run(Cause::Internal))?,
         }
     }
     Ok(())
 }
-fn evaluate_condition(condition: Pair<Rule>, state: &mut State) -> Result<bool, ParsingError> {
+fn evaluate_condition(condition: Pair<Rule>, state: &mut State) -> Result<bool, RunError> {
     assert_eq!(
         condition.as_rule(),
         Rule::condition,
@@ -2906,7 +2961,7 @@ fn evaluate_condition(condition: Pair<Rule>, state: &mut State) -> Result<bool, 
             let result = evaluate_expression(expression.clone(), state)?;
             Ok(result != 0.0)
         }
-        _ => Err(ParsingError::InvalidCondition),
+        _ => Err(ParsingError::InvalidCondition.at_run(Cause::Internal)),
     }
 }
 /// Sinumerik REAL comparisons check for relative rather than absolute
@@ -2920,7 +2975,7 @@ fn reals_equal(lhs: f64, rhs: f64) -> bool {
     lhs == rhs || (lhs - rhs).abs() <= REAL_EQUALITY_RELATIVE_TOLERANCE * lhs.abs().max(rhs.abs())
 }
 
-fn evaluate_relational_operator(operator: Pair<Rule>, lhs: f64, rhs: f64) -> Result<bool, ParsingError> {
+fn evaluate_relational_operator(operator: Pair<Rule>, lhs: f64, rhs: f64) -> Result<bool, RunError> {
     match operator.as_str() {
         "<" => Ok(lhs < rhs && !reals_equal(lhs, rhs)),
         ">" => Ok(lhs > rhs && !reals_equal(lhs, rhs)),
@@ -2930,7 +2985,8 @@ fn evaluate_relational_operator(operator: Pair<Rule>, lhs: f64, rhs: f64) -> Res
         ">=" => Ok(lhs > rhs || reals_equal(lhs, rhs)),
         _ => Err(ParsingError::UnexpectedOperator {
             operator: operator.as_str().to_string(),
-        }),
+        }
+        .at_run(Cause::Internal)),
     }
 }
 /// The pairs of a structure statement that carry content, in order: those
@@ -2966,17 +3022,13 @@ pub(crate) fn structure_parts<'i>(statement: Pair<'i, Rule>) -> Vec<Pair<'i, Rul
     }
     parts
 }
-fn interpret_statement_if(
-    element: Pair<Rule>,
-    output: &mut Output,
-    state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+fn interpret_statement_if(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut pairs = structure_parts(element).into_iter().peekable();
 
     // Match the condition
     let condition = pairs
         .next()
-        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 1, actual: 0 })?;
+        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 1, actual: 0 }.at_run(Cause::Internal))?;
     if condition.as_rule() != Rule::condition {
         return Err(ParsingError::UnexpectedRule {
             rule: condition.as_rule(),
@@ -2984,7 +3036,8 @@ fn interpret_statement_if(
             line_no: condition.line_col().0,
             preview: state.get_line(condition.line_col().0).unwrap_or("").to_string(),
             message: format!("Unexpected rule in interpret_statement_if: {:?}", condition.as_rule()),
-        });
+        }
+        .at_run(Cause::Internal));
     }
 
     // Optionally match a comment
@@ -2998,7 +3051,7 @@ fn interpret_statement_if(
     // Match the true block
     let true_block = pairs
         .next()
-        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 1, actual: 0 })?;
+        .ok_or_else(|| ParsingError::InvalidElementCount { expected: 1, actual: 0 }.at_run(Cause::Internal))?;
     if true_block.as_rule() != Rule::blocks {
         return Err(ParsingError::UnexpectedRule {
             rule: true_block.as_rule(),
@@ -3006,7 +3059,8 @@ fn interpret_statement_if(
             line_no: true_block.line_col().0,
             preview: state.get_line(true_block.line_col().0).unwrap_or("").to_string(),
             message: format!("Unexpected rule in interpret_statement_if: {:?}", true_block.as_rule()),
-        });
+        }
+        .at_run(Cause::Internal));
     }
 
     // Optionally match the false block
@@ -3020,7 +3074,8 @@ fn interpret_statement_if(
                 line_no: next_pair.line_col().0,
                 preview: state.get_line(next_pair.line_col().0).unwrap_or("").to_string(),
                 message: format!("Unexpected rule in else block: {:?}", next_pair.as_rule()),
-            });
+            }
+            .at_run(Cause::Internal));
         }
     } else {
         None
@@ -3028,7 +3083,7 @@ fn interpret_statement_if(
 
     // Ensure no extra rules are present
     if pairs.next().is_some() {
-        return Err(ParsingError::InvalidElementCount { expected: 3, actual: 4 });
+        return Err(ParsingError::InvalidElementCount { expected: 3, actual: 4 }.at_run(Cause::Internal));
     }
 
     // Handle the comment
@@ -3051,7 +3106,7 @@ fn interpret_statement_while(
     element: Pair<Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     let mut pairs = structure_parts(element).into_iter();
     let condition = pairs.next().expect("Expected a pair, got none");
     let blocks = pairs.next().expect("Expected a pair, got none");
@@ -3068,7 +3123,8 @@ fn interpret_statement_while(
     if loop_count >= state.iteration_limit {
         return Err(ParsingError::LoopLimit {
             limit: state.iteration_limit.to_string(),
-        });
+        }
+        .at_run(Cause::Flow));
     }
     Ok(BlockFlow::Continue)
 }
@@ -3078,7 +3134,7 @@ fn interpret_statement_loop(
     element: Pair<Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     let mut pairs = structure_parts(element).into_iter();
     let blocks = pairs.next().expect("Expected a pair, got none");
     let mut loop_count = 0;
@@ -3091,15 +3147,12 @@ fn interpret_statement_loop(
         if loop_count >= state.iteration_limit {
             return Err(ParsingError::LoopLimit {
                 limit: state.iteration_limit.to_string(),
-            });
+            }
+            .at_run(Cause::Flow));
         }
     }
 }
-fn interpret_statement_for(
-    element: Pair<Rule>,
-    output: &mut Output,
-    state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+fn interpret_statement_for(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut pairs = structure_parts(element).into_iter();
 
     // Parse and execute the assignment statement
@@ -3112,7 +3165,8 @@ fn interpret_statement_for(
             assign_preview,
             "FOR statement".to_string(),
             format!("FOR counter '{variable_name}' cannot be initialized with a string"),
-        ));
+        )
+        .at_run(Cause::Type));
     };
     output.record_variable_change(&variable_name, initial_value);
 
@@ -3158,7 +3212,7 @@ fn interpret_statement_repeat_until(
     element: Pair<Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     let mut pairs = structure_parts(element).into_iter();
     let first_pair = pairs.next().expect("Expected a pair, got none");
     let blocks;
@@ -3182,7 +3236,8 @@ fn interpret_statement_repeat_until(
                             "Unexpected rule in interpret_statement_repeat_until: {:?}",
                             first_pair.as_rule()
                         ),
-                    });
+                    }
+                    .at_run(Cause::Internal));
                 }
             }
         }
@@ -3199,7 +3254,8 @@ fn interpret_statement_repeat_until(
                     "Unexpected rule in interpret_statement_repeat_until: {:?}",
                     first_pair.as_rule()
                 ),
-            });
+            }
+            .at_run(Cause::Internal));
         }
     }
     let condition = pairs.next().expect("Expected condition, got none");
@@ -3215,7 +3271,8 @@ fn interpret_statement_repeat_until(
         if loop_count >= state.iteration_limit {
             return Err(ParsingError::LoopLimit {
                 limit: state.iteration_limit.to_string(),
-            });
+            }
+            .at_run(Cause::Flow));
         }
         if evaluate_condition(condition.clone(), state)? {
             break;
@@ -3227,7 +3284,7 @@ fn interpret_statement_repeat_until(
 /// GOTOC is the exception: when its destination does not exist anywhere on
 /// the active scope chain, the alarm is suppressed and execution simply
 /// continues with the next block (manual 4.1.5.2).
-fn interpret_goto(pair: Pair<Rule>, state: &State) -> Result<BlockFlow, ParsingError> {
+fn interpret_goto(pair: Pair<Rule>, state: &State) -> Result<BlockFlow, RunError> {
     let (line_no, preview) = get_error_context(&pair, state);
     let mut pairs = pair.into_inner();
     let keyword_pair = pairs.next().expect("goto_statement starts with its keyword");
@@ -3247,7 +3304,8 @@ fn interpret_goto(pair: Pair<Rule>, state: &State) -> Result<BlockFlow, ParsingE
                 preview,
                 context: "jump statement".to_string(),
                 message: format!("Unexpected jump keyword '{}'", other),
-            })
+            }
+            .at_run(Cause::Internal))
         }
     };
 
@@ -3269,7 +3327,7 @@ fn interpret_goto(pair: Pair<Rule>, state: &State) -> Result<BlockFlow, ParsingE
 }
 
 /// IF <condition> GOTO... <target>: single-block conditional jump.
-fn interpret_if_goto(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, ParsingError> {
+fn interpret_if_goto(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut pairs = pair.into_inner();
     let condition = pairs.next().expect("if_goto_statement starts with a condition");
     let goto = pairs.next().expect("if_goto_statement contains a goto_statement");
@@ -3284,7 +3342,7 @@ fn interpret_if_goto(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, P
 /// jump to the arm whose constant equals the expression; without a matching
 /// arm the DEFAULT applies, and without a DEFAULT execution falls through to
 /// the next block (manual 4.1.5.3).
-fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, ParsingError> {
+fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut pairs = pair.into_inner();
     // Skip the atomic case_kw pair preceding the expression.
     let expression = pairs
@@ -3298,7 +3356,7 @@ fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, Pars
                 let mut arm_pairs = arm.clone().into_inner();
                 let constant_pair = arm_pairs.next().expect("case_arm starts with a value");
                 let constant = parse_value_literal(constant_pair.as_str().trim())
-                    .ok_or_else(|| invalid_literal(&constant_pair, state))?;
+                    .ok_or_else(|| invalid_literal(&constant_pair, state).at_run(Cause::Internal))?;
                 if reals_equal(value, constant) {
                     let goto = arm_pairs.next().expect("case_arm contains a goto_statement");
                     return interpret_goto(goto, state);
@@ -3319,7 +3377,7 @@ fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, Pars
     Ok(BlockFlow::Continue)
 }
 
-fn interpret_control(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
+fn interpret_control(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     // A control element is a single statement, except for conditional jumps
     // where several may share one block; the first satisfied jump wins.
     for pair in element.into_inner() {
@@ -3355,7 +3413,8 @@ fn interpret_control(element: Pair<Rule>, output: &mut Output, state: &mut State
                     "control statement",
                     format!("Unexpected rule in interpret_control: {:?}", pair.as_rule()),
                     state,
-                ))
+                )
+                .at_run(Cause::Internal))
             }
         };
         match flow {
@@ -3383,7 +3442,7 @@ pub(crate) fn insert_m_key(
     value: &str,
     line_no: usize,
     preview: String,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     let m_key = "M";
     let value = normalize_m_command(value);
     for _i in 1..=crate::block_check::MAX_M_CODES {
@@ -3398,7 +3457,8 @@ pub(crate) fn insert_m_key(
                 // If the key exists but is not a list, return an error
                 return Err(ParsingError::ParseError {
                     message: format!("M command key '{}' is not a list", m_key),
-                });
+                }
+                .at_run(Cause::Internal));
             }
         } else {
             // If the key doesn't exist, insert a new StrList with the first value
@@ -3412,7 +3472,8 @@ pub(crate) fn insert_m_key(
         preview,
         "internal error".to_string(),
         "a sixth M function reached the row, which the block check refuses".to_string(),
-    ))
+    )
+    .at_run(Cause::Internal))
 }
 /// M codes that end the program: M2/M02 and M30 end a main program, M17 a
 /// subprogram. Execution of one of these stops interpretation; the rest of
@@ -3427,7 +3488,7 @@ fn interpret_statement(
     checked: Checked,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     // Grammar:
     // statement           =  {
     //     g_command_numbered
@@ -3491,7 +3552,8 @@ fn interpret_statement(
                                 "alarm",
                                 format!("the program raised an alarm: {}", statement.as_str().trim()),
                                 state,
-                            ));
+                            )
+                            .at_run(Cause::Alarm));
                         }
                     } else {
                         // The call stays visible as a marker row ahead of the
@@ -3570,7 +3632,8 @@ fn interpret_statement(
                 line_no: statement.line_col().0,
                 preview: state.get_line(statement.line_col().0).unwrap_or("").to_string(),
                 message: format!("Unexpected rule in interpret_statement: {:?}", statement.as_rule()),
-            })?,
+            }
+            .at_run(Cause::Internal))?,
         }
     }
     Ok(flow)
@@ -3578,7 +3641,7 @@ fn interpret_statement(
 /// Evaluate the assignments of a frame instruction without moving any axis:
 /// the axis state is saved and restored around parsing, and each assignment
 /// must target a valid axis.
-fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(String, f64)>, ParsingError> {
+fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(String, f64)>, RunError> {
     let mut result = Vec::with_capacity(pairs.len());
     // Save the axis state once for the whole instruction; interpret_assignment
     // mutates it as a side effect and frame instructions must not move axes.
@@ -3593,7 +3656,8 @@ fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(S
                 pair_preview,
                 "frame instruction".to_string(),
                 format!("frame instruction cannot assign a string to '{key}'"),
-            ));
+            )
+            .at_run(Cause::Type));
         };
         if !state.is_axis(&key) {
             state.axes = saved_axes;
@@ -3602,7 +3666,8 @@ fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(S
                 axes: state.axis_identifiers.join(", "),
                 line_no: pair_line_no,
                 preview: pair_preview,
-            });
+            }
+            .at_run(Cause::Machine));
         }
         result.push((key, value));
     }
@@ -3613,7 +3678,7 @@ fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(S
 
 /// Evaluate the words of a G25, G26 or pole block without moving an axis:
 /// their values are no positions. `op` is the instruction, uppercase.
-fn values_without_motion(pairs: Vec<Pair<Rule>>, state: &mut State, op: &str) -> Result<(), ParsingError> {
+fn values_without_motion(pairs: Vec<Pair<Rule>>, state: &mut State, op: &str) -> Result<(), RunError> {
     let (others, takes) = crate::block_check::limit_words(op).unwrap_or((&[], ""));
     for pair in pairs {
         let (line_no, preview) = get_error_context(&pair, state);
@@ -3626,11 +3691,13 @@ fn values_without_motion(pairs: Vec<Pair<Rule>>, state: &mut State, op: &str) ->
                 preview,
                 "frame instruction".to_string(),
                 format!("{takes}, not '{key}'"),
-            ));
+            )
+            .at_run(Cause::Machine));
         }
         match value.as_rule() {
             Rule::value => {
-                parse_value_literal(value.as_str()).ok_or_else(|| invalid_literal(&value, state))?;
+                parse_value_literal(value.as_str())
+                    .ok_or_else(|| invalid_literal(&value, state).at_run(Cause::Internal))?;
             }
             Rule::expression => {
                 evaluate_expression(value, state)?;
@@ -3638,7 +3705,7 @@ fn values_without_motion(pairs: Vec<Pair<Rule>>, state: &mut State, op: &str) ->
             Rule::axis_increment => {
                 interpret_axis_increment(value, state, key)?;
             }
-            _ => return Err(unchecked(&pair, "a frame word without a numeric value", state)),
+            _ => return Err(unchecked(&pair, "a frame word without a numeric value", state).at_run(Cause::Internal)),
         }
     }
     Ok(())
@@ -3662,7 +3729,7 @@ fn geometry_words(
     pairs: Vec<Pair<Rule>>,
     state: &mut State,
     family: &GeometryFamily,
-) -> Result<GeometryWords, ParsingError> {
+) -> Result<GeometryWords, RunError> {
     let mut words = GeometryWords {
         values: [None; 3],
         rpl: None,
@@ -3677,6 +3744,7 @@ fn geometry_words(
                 format!("frame {}", family.what),
                 message,
             )
+            .at_run(Cause::Machine)
         };
         let mut inner = pair.clone().into_inner();
         let target = inner.next().expect("assignment has a target");
@@ -3685,11 +3753,10 @@ fn geometry_words(
         let value_pair = unwrap_lone_operand(inner.next().expect("assignment has a value"));
         let name = target.as_str().trim().to_uppercase();
         let value = match value_pair.as_rule() {
-            Rule::value => {
-                parse_value_literal(value_pair.as_str()).ok_or_else(|| invalid_literal(&value_pair, state))?
-            }
+            Rule::value => parse_value_literal(value_pair.as_str())
+                .ok_or_else(|| invalid_literal(&value_pair, state).at_run(Cause::Internal))?,
             Rule::expression => evaluate_expression(value_pair, state)?,
-            _ => return Err(unchecked(&pair, "a frame word without a numeric value", state)),
+            _ => return Err(unchecked(&pair, "a frame word without a numeric value", state).at_run(Cause::Internal)),
         };
         if family.rpl && name == "RPL" {
             words.rpl = Some(value);
@@ -3697,9 +3764,11 @@ fn geometry_words(
         }
         match frame::geometry_index(&name) {
             Some(index) if words.values[index].is_none() => words.values[index] = Some(value),
-            Some(_) => return Err(unchecked(&pair, "a geometry axis programmed twice", state)),
+            Some(_) => return Err(unchecked(&pair, "a geometry axis programmed twice", state).at_run(Cause::Internal)),
             None if !family.others => {
-                return Err(unchecked(&pair, "a word the frame instruction does not take", state))
+                return Err(
+                    unchecked(&pair, "a word the frame instruction does not take", state).at_run(Cause::Internal)
+                )
             }
             None if !state.is_axis(&name) => {
                 return Err(error(format!(
@@ -3725,12 +3794,12 @@ fn rotation_assignments(
     pairs: Vec<Pair<Rule>>,
     family: &GeometryFamily,
     state: &mut State,
-) -> Result<Matrix3, ParsingError> {
+) -> Result<Matrix3, RunError> {
     let words = geometry_words(pairs, state, family)?;
     let has_axis_angle = words.values.iter().any(Option::is_some);
     let angles = words.values.map(|angle| angle.unwrap_or(0.0));
     match words.rpl {
-        Some(_) if has_axis_angle => Err(unchecked(element, "RPL= with X/Y/Z angles", state)),
+        Some(_) if has_axis_angle => Err(unchecked(element, "RPL= with X/Y/Z angles", state).at_run(Cause::Internal)),
         // RPL=a is the rotation about the plane normal: Z in G17, Y in G18,
         // X in G19, with the same sign as ROT about that axis.
         Some(angle) => Ok(frame::axis_rotation(state.plane.normal_axis(), angle)),
@@ -3746,16 +3815,12 @@ fn solid_angle_rotation(
     pairs: Vec<Pair<Rule>>,
     family: &GeometryFamily,
     state: &mut State,
-) -> Result<Matrix3, ParsingError> {
+) -> Result<Matrix3, RunError> {
     let words = geometry_words(pairs, state, family)?;
     let programmed: Vec<usize> = (0..3).filter(|&index| words.values[index].is_some()).collect();
     match programmed[..] {
         [index] => Ok(frame::axis_rotation(index, words.values[index].unwrap_or(0.0))),
-        _ => Err(unchecked(
-            element,
-            "a solid-angle rotation without exactly one angle",
-            state,
-        )),
+        _ => Err(unchecked(element, "a solid-angle rotation without exactly one angle", state).at_run(Cause::Internal)),
     }
 }
 
@@ -3768,7 +3833,7 @@ fn scale_assignments(
     state: &mut State,
     line_no: usize,
     preview: &str,
-) -> Result<(Matrix3, Vec<(String, f64)>), ParsingError> {
+) -> Result<(Matrix3, Vec<(String, f64)>), RunError> {
     let words = geometry_words(pairs, state, family)?;
     let factors = words.values.map(|factor| factor.unwrap_or(1.0));
     let geometry = factors
@@ -3787,7 +3852,7 @@ fn scale_assignments(
             format!(
                 "the scale factor {factor} for axis {name} must be greater than 0 (mirroring is programmed with MIRROR/AMIRROR)"
             ),
-        ));
+        ).at_run(Cause::Value));
     }
     Ok((frame::scaling(factors), words.others))
 }
@@ -3795,11 +3860,7 @@ fn scale_assignments(
 /// MIRROR/AMIRROR: every programmed geometry axis changes direction. The
 /// value is not evaluated, which is the toggle behaviour of MD10612
 /// MIRROR_TOGGLE = 0, the default (manual 3.12.2.7).
-fn mirror_assignments(
-    pairs: Vec<Pair<Rule>>,
-    family: &GeometryFamily,
-    state: &mut State,
-) -> Result<Matrix3, ParsingError> {
+fn mirror_assignments(pairs: Vec<Pair<Rule>>, family: &GeometryFamily, state: &mut State) -> Result<Matrix3, RunError> {
     let words = geometry_words(pairs, state, family)?;
     Ok(frame::scaling(words.values.map(|value| {
         if value.is_some() {
@@ -3810,7 +3871,7 @@ fn mirror_assignments(
     })))
 }
 
-fn interpret_frame_op(element: Pair<Rule>, _checked: Checked, state: &mut State) -> Result<(), ParsingError> {
+fn interpret_frame_op(element: Pair<Rule>, _checked: Checked, state: &mut State) -> Result<(), RunError> {
     let (line_no, preview) = get_error_context(&element, state);
     let mut pairs = element.clone().into_inner();
     let kw = pairs.next().expect("frame_op must start with a frame keyword");
@@ -3964,7 +4025,7 @@ fn begin_offset_block(
     block: &Pair<Rule>,
     state: &mut State,
     line_no: usize,
-) -> Result<Option<crate::state::SuppressedFrame>, ParsingError> {
+) -> Result<Option<crate::state::SuppressedFrame>, RunError> {
     if state.ext.work_offsets.is_none() {
         return Ok(None);
     }
@@ -4003,7 +4064,7 @@ pub(crate) fn interpret_block(
     element: Pair<Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     match element.as_rule() {
         Rule::block => {
             // Start this block's output row, flushing the previous one.
@@ -4044,7 +4105,8 @@ pub(crate) fn interpret_block(
                             "block interpretation",
                             format!("Unexpected rule: {:?}", item.as_rule()),
                             state,
-                        ))
+                        )
+                        .at_run(Cause::Internal))
                     }
                 }
             }
@@ -4072,19 +4134,21 @@ pub(crate) fn interpret_block(
                 "blocks interpretation",
                 format!("Expected blocks, found {:?}", element.as_rule()),
                 state,
-            ));
+            )
+            .at_run(Cause::Internal));
         }
     }
 }
 
-pub fn interpret_blocks(blocks: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
+pub fn interpret_blocks(blocks: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     if blocks.as_rule() != Rule::blocks {
         return Err(annotate_error(
             &blocks,
             "blocks interpretation",
             format!("Expected blocks, found {:?}", blocks.as_rule()),
             state,
-        ));
+        )
+        .at_run(Cause::Internal));
     }
     let block_pairs: Vec<Pair<Rule>> = blocks.into_inner().collect();
     let targets = scan_jump_targets(&block_pairs);
@@ -4104,7 +4168,7 @@ fn run_blocks(
     targets: &HashMap<String, Vec<usize>>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
+) -> Result<BlockFlow, RunError> {
     let mut index = 0;
     let mut jumps_taken = 0;
     while index < block_pairs.len() {
@@ -4121,7 +4185,8 @@ fn run_blocks(
                         if jumps_taken >= state.iteration_limit {
                             return Err(ParsingError::LoopLimit {
                                 limit: state.iteration_limit.to_string(),
-                            });
+                            }
+                            .at_run(Cause::Flow));
                         }
                     }
                     index = destination;
