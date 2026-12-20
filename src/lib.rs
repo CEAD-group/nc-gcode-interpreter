@@ -17,10 +17,6 @@ mod structure_scan;
 pub mod subprogram;
 pub mod undeclared;
 
-// Names for what the run entry points return, which live in private modules.
-pub use errors::{ErrorLocation, ParsingError};
-pub use state::{FinalState, State};
-
 /// The crate version: `git describe` based in a checkout, the `Cargo.toml` version in a release.
 pub const VERSION: &str = env!("NC_GCODE_INTERPRETER_VERSION");
 

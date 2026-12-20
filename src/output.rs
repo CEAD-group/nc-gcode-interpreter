@@ -721,27 +721,6 @@ impl OutputRows {
     /// table drops variable-only rows), so this behaves like the collect path
     /// for parallelization purposes.
     #[allow(clippy::too_many_arguments)]
-    pub fn batch_stream(
-        sender: std::sync::mpsc::SyncSender<Table>,
-        batch_size: usize,
-        disable_forward_fill: bool,
-        record_variables: bool,
-        events_sender: std::sync::mpsc::Sender<VariableEvents>,
-    ) -> Self {
-        // Back-compatible entry point: never emits line_no.
-        Self::batch_stream_with_line_numbers(
-            sender,
-            batch_size,
-            disable_forward_fill,
-            record_variables,
-            events_sender,
-            false,
-        )
-    }
-
-    /// As [`batch_stream`](Self::batch_stream), but with the opt-in `line_no`
-    /// column. Separate constructor so `batch_stream`'s signature stays stable.
-    #[allow(clippy::too_many_arguments)]
     pub fn batch_stream_with_line_numbers(
         sender: std::sync::mpsc::SyncSender<Table>,
         batch_size: usize,

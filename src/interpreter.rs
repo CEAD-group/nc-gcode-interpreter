@@ -265,45 +265,6 @@ pub fn nc_to_row_stream_with_comment_rows(
 /// drop-to-cancel contract as `nc_to_row_stream`, backing the Python-facing
 /// `nc_to_batches` iterator.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-pub fn nc_to_batch_stream(
-    input: impl Into<SourceText>,
-    inputs: Option<&StartInputs>,
-    axis_identifiers: Option<Vec<String>>,
-    extra_axes: Option<Vec<String>>,
-    iteration_limit: usize,
-    disable_forward_fill: bool,
-    axis_index_map: Option<HashMap<String, usize>>,
-    allow_undefined_variables: bool,
-    flatten_tolerance: Option<f64>,
-    batch_size: usize,
-    sender: std::sync::mpsc::SyncSender<Table>,
-    include_variables: bool,
-    events_sender: std::sync::mpsc::Sender<crate::output::VariableEvents>,
-) -> Result<state::State, ParsingError> {
-    // Back-compatible entry point: never emits the opt-in line_no column.
-    nc_to_batch_stream_with_line_numbers(
-        input,
-        inputs,
-        axis_identifiers,
-        extra_axes,
-        iteration_limit,
-        disable_forward_fill,
-        axis_index_map,
-        allow_undefined_variables,
-        flatten_tolerance,
-        batch_size,
-        false,
-        sender,
-        include_variables,
-        events_sender,
-    )
-}
-
-/// As [`nc_to_batch_stream`], but with the opt-in `line_no` column. Separate
-/// function so `nc_to_batch_stream`'s signature stays stable for existing Rust
-/// callers.
-#[allow(clippy::too_many_arguments)]
 pub fn nc_to_batch_stream_with_line_numbers(
     input: impl Into<SourceText>,
     inputs: Option<&StartInputs>,

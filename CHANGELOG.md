@@ -16,8 +16,13 @@ released to PyPI.
   with `cargo build --release --features cli` and run all Rust tests with
   `cargo test --features cli`. The `cli` and `python` features cannot be
   combined.
-- The Rust library names the types its entry points return at the crate root:
-  `ParsingError`, `ErrorLocation`, `State` and `FinalState`, plus `VERSION`.
+- The Rust library has a `VERSION` constant at the crate root.
+
+### Removed
+
+- The Rust functions `interpreter::nc_to_batch_stream` and
+  `OutputRows::batch_stream`, which had no callers. Use the
+  `_with_line_numbers` variants.
 
 ## [v0.4.5] - 2026-12-08
 
