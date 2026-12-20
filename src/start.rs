@@ -429,6 +429,12 @@ fn set_variable(state: &mut State, key: &str, value: &VariableValue, snapshot: b
     if key.is_empty() {
         return Err("the name is empty".to_string());
     }
+    if let Some(setting) = AxisSetting::reserving(crate::subprogram::base_name(key)) {
+        return Err(format!(
+            "{key} is a reserved NC command (the per-axis setting {}), not a variable",
+            setting.spec().command
+        ));
+    }
     if state.is_axis(key) {
         return Err(format!("{key} is an axis; set axis positions in start['axes']"));
     }
@@ -652,11 +658,11 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
                     &format!("the keys '{first}' and '{key}' both name axis {axis}"),
                 ));
             }
-            setting
+            let value = setting
                 .check_value(*value)
                 .map_err(|message| invalid(&field, &message))?;
             let column = crate::output::intern_column(&setting.column(&axis));
-            seed.push((column, Value::Float(*value)));
+            seed.push((column, Value::Float(value)));
             seen.push((axis, key));
         }
     }

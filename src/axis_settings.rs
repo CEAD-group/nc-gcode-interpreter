@@ -30,13 +30,18 @@ pub enum ValueDomain {
 }
 
 impl ValueDomain {
-    pub fn contains(self, value: f64) -> bool {
+    /// The value the setting stores for `value`, `None` when the domain does not hold it.
+    pub fn stored(self, value: f64) -> Option<f64> {
         match self {
             // The manual types the value as INT (3.7.7) and as unsigned REAL (5.2.2), so a fraction is refused, not rounded.
             ValueDomain::WholePercent { min, max } => {
-                value.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(&value)
+                let whole = value.round();
+                // A REAL equal to a whole number by the control's own comparison (manual 4.1.3.6) is that number.
+                (crate::interpret_rules::reals_equal(value, whole)
+                    && (f64::from(min)..=f64::from(max)).contains(&whole))
+                .then_some(whole)
             }
-            ValueDomain::Unsigned => value.is_finite() && value >= 0.0,
+            ValueDomain::Unsigned => (value.is_finite() && value >= 0.0).then_some(value),
         }
     }
 }
@@ -196,14 +201,12 @@ impl AxisSetting {
         format!("{}{axis}]", self.spec().column_prefix)
     }
 
-    /// Check a programmed or start value. The message completes "<name> is invalid: ...".
-    pub fn check_value(self, value: f64) -> Result<(), String> {
+    /// The value to store for a programmed or start value. The message completes "<name> is invalid: ...".
+    pub fn check_value(self, value: f64) -> Result<f64, String> {
         let spec = self.spec();
-        if spec.domain.contains(value) {
-            Ok(())
-        } else {
-            Err(format!("the {} must be {}", spec.quantity, spec.domain))
-        }
+        spec.domain
+            .stored(value)
+            .ok_or_else(|| format!("the {} must be {}", spec.quantity, spec.domain))
     }
 }
 
@@ -278,6 +281,19 @@ mod tests {
         ] {
             assert_eq!(setting.check_value(value).is_ok(), valid, "{setting:?} {value}");
         }
+        // Rounding noise of a computed whole number is not a fraction.
+        for (value, stored) in [
+            (1.1 * 100.0, 110.0),
+            (0.29 * 100.0, 29.0),
+            (0.07 * 100.0, 7.0),
+            (50.0, 50.0),
+        ] {
+            assert_eq!(AxisSetting::Acc.check_value(value), Ok(stored), "{value}");
+        }
+        for fraction in [50.5, 100.0 / 3.0, 50.000001, 49.999999, 200.0000001, 0.9999999] {
+            assert!(AxisSetting::Acc.check_value(fraction).is_err(), "{fraction}");
+        }
+        assert_eq!(AxisSetting::Fgref.check_value(57.296), Ok(57.296));
         assert_eq!(
             AxisSetting::Velolim.check_value(0.0).unwrap_err(),
             "the percentage must be a whole number from 1 to 100"

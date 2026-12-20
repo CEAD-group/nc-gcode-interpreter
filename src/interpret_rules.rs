@@ -234,7 +234,10 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
             if let Some((name, indices)) = external_target(&inner_pair, state)? {
                 return external_result(state.ext.read(&name, &indices), &name, line_no, preview);
             }
+            let variable = inner_pair.clone();
             interpret_variable(inner_pair, state).and_then(|key| {
+                // Checked before the lookup, so no input can make a setting command readable.
+                reject_bare_axis_setting(&variable, &key, state)?;
                 if let Some(value) = state.symbol_table.get(&key).cloned() {
                     state.note_read(&key);
                     Ok(value)
@@ -1977,9 +1980,16 @@ fn reject_bare_axis_setting(variable: &Pair<Rule>, key: &str, state: &State) -> 
         line_no,
         preview,
         statement: format!("{} without an axis index", key.to_uppercase()),
-        hint: format!("It is a per-axis setting, not a variable: {command}[<axis>]=<value>."),
+        hint: format!(
+            "{} is a reserved NC command, not a variable; the per-axis setting is written {command}[<axis>]=<value>.",
+            key.to_uppercase()
+        ),
     })
 }
+
+/// The words that start a synchronized action; the grammar's `sync_action_kw`
+/// must match exactly these (a test holds the two together).
+pub(crate) const SYNCHRONIZED_ACTION_KEYWORDS: &[&str] = &["WHENEVER", "WHEN", "FROM", "EVERY", "DO"];
 
 /// Interpret one assignment and say what it wrote to.
 pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<Assigned, ParsingError> {
@@ -2132,16 +2142,19 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
             }
             if let Some((setting, key)) = axis_setting_target(&variable_pair, state)? {
                 // A modal per-axis setting, not a variable: it reaches only the output row.
-                let value = evaluate_expression(expression_pair, state)?;
-                if let Err(expected) = setting.check_value(value) {
-                    return Err(ParsingError::ValueOutOfRange {
-                        line_no: element_line_no,
-                        preview: element_preview,
-                        name: key,
-                        value,
-                        expected,
-                    });
-                }
+                let programmed = evaluate_expression(expression_pair, state)?;
+                let value = match setting.check_value(programmed) {
+                    Ok(value) => value,
+                    Err(expected) => {
+                        return Err(ParsingError::ValueOutOfRange {
+                            line_no: element_line_no,
+                            preview: element_preview,
+                            name: key,
+                            value: programmed,
+                            expected,
+                        })
+                    }
+                };
                 return Ok(Assigned::new(AssignmentTarget::AxisSetting(setting), key, Some(value)));
             }
             let keys = interpret_variable_array(variable_pair, state)?;
@@ -3394,12 +3407,12 @@ fn evaluate_condition(condition: Pair<Rule>, state: &mut State) -> Result<bool, 
 }
 /// Sinumerik REAL comparisons check for relative rather than absolute
 /// equality, with a relative tolerance of 10^-12 (NC programming manual,
-/// "Precision correction on comparison errors (TRUNC)"). This applies to
+/// 4.1.3.6 "Precision correction on comparison errors (TRUNC)"). This applies to
 /// ==, <>, <= and >=, and by default also excludes relatively-equal values
 /// from < and >.
 const REAL_EQUALITY_RELATIVE_TOLERANCE: f64 = 1e-12;
 
-fn reals_equal(lhs: f64, rhs: f64) -> bool {
+pub(crate) fn reals_equal(lhs: f64, rhs: f64) -> bool {
     lhs == rhs || (lhs - rhs).abs() <= REAL_EQUALITY_RELATIVE_TOLERANCE * lhs.abs().max(rhs.abs())
 }
 

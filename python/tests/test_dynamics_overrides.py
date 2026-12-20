@@ -478,6 +478,60 @@ def test_fraction_is_refused(monkeypatch, stage1, command, value):
     assert "the percentage must be a whole number from 1 to" in str(error)
 
 
+@STAGES
+@COMMANDS
+@pytest.mark.parametrize(
+    "prelude, value, stored",
+    [("", "1.1*90", 99.0), ("", "0.29*100", 29.0), ("R1=0.07\n", "R1*100", 7.0), ("R1=0.07\n", "100*R1+0", 7.0)],
+)
+def test_rounding_noise_of_a_computed_whole_number_is_accepted(monkeypatch, stage1, command, prelude, value, stored):
+    """A REAL equal to a whole number by the control's comparison (manual 4.1.3.6) is stored as that number."""
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    df, state = nc_to_dataframe(f"{prelude}{command}[X]={value}\nSOFT X1\n")
+    assert df[f"{command}[X]"].to_list()[-1] == stored
+    assert state[command.lower()] == {"X": stored}
+    again, _ = nc_to_dataframe("SOFT X2\n", start={command.lower(): {"X": float(eval(value, {"R1": 0.07}))}})
+    assert again[f"{command}[X]"].to_list() == [stored]
+
+
+@PATHS
+@pytest.mark.parametrize("name", ["ACC", "JERKLIM", "VELOLIM", "FGREF", "ACCLIMA", "jerklima"])
+def test_a_setting_command_is_no_variable_anywhere(monkeypatch, path, name):
+    set_path(monkeypatch, path)
+    for statement in (f"R1={name}", f"X={name}+1", f"IF {name}==1 GOTOF DONE", f"{name}=5"):
+        for options in ({}, {"allow_undefined_variables": True}):
+            error = error_of(f"X0\n{statement}\nDONE: X1\n", **options)
+            assert (error.kind, error.line) == ("unsupported_statement", 2), str(error)
+            assert f"{name.upper()} is a reserved NC command, not a variable" in str(error)
+    for inputs in (
+        {"start": {"symbol_table": {name: 5.0}}},
+        {"start": {"symbol_table": {f"{name}[1]": 5.0}}},
+        {"start": {"string_table": {name: "A"}}},
+        {"variables": {name: 5}},
+        {"variables": {name: 5}, "allow_undefined_variables": True},
+    ):
+        error = error_of("X0\n", **inputs)
+        assert error.kind == "invalid_input", str(error)
+        assert "is a reserved NC command" in str(error)
+
+
+@pytest.mark.parametrize("keyword", ["DO", "when", "Whenever", "FROM", "EVERY"])
+def test_subprogram_cannot_be_named_like_a_synchronized_action_keyword(keyword):
+    for inputs in (
+        {"subprograms": {keyword: "X1\nM17\n"}},
+        {"required_subprograms": [keyword]},
+        {"subprograms": {"TC": "X1\nM17\n"}, "m_function_subprograms": {6: keyword}},
+    ):
+        error = error_of("X0\n", **inputs)
+        assert error.kind == "invalid_input", str(error)
+        assert f"{keyword.upper()} is a keyword of synchronized actions" in str(error)
+        with pytest.raises(NcError) as exc:
+            list(nc_to_batches("X0\n", **inputs))
+        assert exc.value.kind == "invalid_input"
+    df, _ = nc_to_dataframe("X0\nDOIT\n", subprograms={"DOIT": "X1\nM17\n"})
+    assert df["X"].to_list()[-1] == 1.0
+
+
 def test_whole_number_written_as_a_real_is_accepted():
     df, _ = nc_to_dataframe("ACC[X]=50.0 JERKLIM[X]=0.5*100 VELOLIM[X]=200/4\nSOFT X1\n")
     assert df.select("ACC[X]", "JERKLIM[X]", "VELOLIM[X]").row(1) == (50.0, 50.0, 50.0)

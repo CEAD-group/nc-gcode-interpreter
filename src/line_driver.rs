@@ -948,10 +948,6 @@ fn is_frame_keyword(word: &str) -> bool {
         .any(|kw| kw.eq_ignore_ascii_case(word))
 }
 
-/// The grammar's `sync_action_kw`: such a word starts a synchronized action,
-/// which the grammar path refuses.
-const SYNCHRONIZED_ACTION_KEYWORDS: &[&str] = &["WHENEVER", "WHEN", "FROM", "EVERY", "DO"];
-
 fn is_reserved_word(word: &str) -> bool {
     RESERVED_WORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
 }
@@ -1356,7 +1352,7 @@ fn decode_line_inner<'a>(
                             || word.eq_ignore_ascii_case("PRESETON")
                             || word.eq_ignore_ascii_case("PRESETONS")
                             || WORD_OPERATORS.iter().any(|op| op.eq_ignore_ascii_case(word))
-                            || SYNCHRONIZED_ACTION_KEYWORDS
+                            || crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS
                                 .iter()
                                 .any(|kw| kw.eq_ignore_ascii_case(word))
                         {
@@ -2028,6 +2024,67 @@ M30
             warnings[2].starts_with("Warning [line 5]: JERKLIM[Y]=50 has no effect"),
             "{warnings:?}"
         );
+    }
+
+    /// The keyword list and the grammar's `sync_action_kw` are one vocabulary,
+    /// and the decoder declines every word of it.
+    #[test]
+    fn synchronized_action_keywords_match_the_grammar() {
+        use crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS;
+        use crate::types::{NCParser, Rule};
+        use pest::Parser;
+        let is_keyword = |word: &str| {
+            NCParser::parse(Rule::sync_action_kw, word).is_ok_and(|mut pairs| pairs.next().unwrap().as_str() == word)
+        };
+        for keyword in SYNCHRONIZED_ACTION_KEYWORDS {
+            for spelling in [keyword.to_string(), keyword.to_lowercase()] {
+                assert!(is_keyword(&spelling), "{spelling} must parse as sync_action_kw");
+                assert!(
+                    matches!(
+                        super::decode_line(&spelling, 1, &mut Vec::new()),
+                        super::DecodeResult::NeedsGrammar
+                    ),
+                    "the decoder must decline {spelling}"
+                );
+            }
+        }
+        // Keyword-like words, the grammar's reserved words and every prefix and extension of a keyword.
+        let mut soup: Vec<String> = [
+            "D",
+            "DOO",
+            "DONE",
+            "DO_",
+            "_DO",
+            "DO1",
+            "ID",
+            "IDS",
+            "WHE",
+            "WHEN_",
+            "WHENEVERY",
+            "WHENEVER1",
+            "FROMM",
+            "FRO",
+            "EVER",
+            "EVERYTHING",
+            "EVERYONE",
+            "UNTIL",
+            "THEN",
+            "WHILE",
+            "ALWAYS",
+            "ONCE",
+            "CANCEL",
+        ]
+        .map(String::from)
+        .to_vec();
+        soup.extend(super::RESERVED_WORDS.iter().map(|word| word.to_string()));
+        for keyword in SYNCHRONIZED_ACTION_KEYWORDS {
+            soup.extend((1..keyword.len()).map(|end| keyword[..end].to_string()));
+            soup.extend(["A", "0", "_"].map(|tail| format!("{keyword}{tail}")));
+        }
+        for word in soup {
+            let listed = SYNCHRONIZED_ACTION_KEYWORDS.contains(&word.as_str());
+            assert_eq!(is_keyword(&word), listed, "{word}");
+        }
     }
 
     #[test]

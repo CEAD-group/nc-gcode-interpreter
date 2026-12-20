@@ -222,6 +222,27 @@ impl Extensions {
 }
 
 impl ExtState {
+    /// Refuse a subprogram name the grammar reads as the start of a synchronized action: no call could reach it.
+    pub fn check_subprogram_names(&self) -> Result<(), crate::errors::ParsingError> {
+        let named = self
+            .subprograms
+            .keys()
+            .map(|name| ("subprograms", name))
+            .chain(self.required.iter().map(|name| ("required_subprograms", name)))
+            .chain(self.m_functions.values().map(|name| ("m_function_subprograms", name)));
+        for (field, name) in named {
+            if crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS.contains(&name.as_str()) {
+                return Err(crate::errors::ParsingError::InvalidInput {
+                    field: field.to_string(),
+                    message: format!(
+                        "{name} is a keyword of synchronized actions (manual 4.18) and cannot name a subprogram"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(extensions: Extensions) -> Self {
         let subprograms = extensions
             .subprograms

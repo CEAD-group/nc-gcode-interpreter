@@ -136,6 +136,7 @@ pub fn nc_to_table_with(
 
 /// Apply `definitions`, `variables` and `start`, returning the first-row seed.
 fn apply_inputs(inputs: Option<&StartInputs>, state: &mut State) -> Result<crate::start::Seed, ParsingError> {
+    state.ext.check_subprogram_names()?;
     match inputs {
         Some(inputs) => inputs.apply(state),
         None => Ok(Vec::new()),
@@ -1174,6 +1175,12 @@ X2
         let (table, _) = run_plain("ACC[X]=50.0 JERKLIM[X]=0.5*100\nX1").unwrap();
         assert_eq!(floats(&table, "ACC[X]"), &[Some(50.0), Some(50.0)]);
         assert_eq!(floats(&table, "JERKLIM[X]"), &[Some(50.0), Some(50.0)]);
+        // Rounding noise of the computation is not a fraction; the whole number is stored.
+        let (table, state) = run_plain("R1=0.07\nACC[X]=1.1*100 VELOLIM[X]=0.29*100 JERKLIM[X]=R1*100\nX1").unwrap();
+        for (column, value) in [("ACC[X]", 110.0), ("VELOLIM[X]", 29.0), ("JERKLIM[X]", 7.0)] {
+            assert_eq!(floats(&table, column).last(), Some(&Some(value)), "{column}");
+        }
+        assert_eq!(state.axis_settings[AxisSetting::Jerklim], vec![("X".to_string(), 7.0)]);
         // FGREF takes any radius of 0 or more.
         run_plain("FGREF[A]=1000 FGREF[B]=0 FGREF[C]=0.001").unwrap();
         let err = run_plain("X1\nFGREF[A]=-0.5").unwrap_err();
@@ -1219,7 +1226,11 @@ X2
             "JERKLIM[S1]=50",
             "JERKLIM[SPI(1)]=50",
             "FGREF[S1]=5",
-            // A command without its axis index is no variable.
+            // A command without its axis index is no variable, written or read.
+            "R1=ACC",
+            "X=JERKLIM+1",
+            "IF VELOLIMA==1 GOTOF END",
+            "R1=FGREF",
             "ACC=50",
             "JERKLIM=IC(5)",
             "VELOLIMA=50",

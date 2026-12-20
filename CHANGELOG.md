@@ -24,7 +24,9 @@ released to PyPI.
     rounded: the manual gives the type as INT in 3.7.7 and as unsigned REAL
     in 5.2.2, so what the control stores for a fraction is not established.
     A whole number written or computed as a REAL (`50.0`, `0.5*100`) is
-    accepted.
+    accepted. A computed value that equals a whole number by the relative
+    tolerance of 1e-12 the control uses to compare REAL values (manual
+    4.1.3.6), such as `1.1*100`, is stored as that whole number.
   - The index is resolved by one rule, shared with `FGREF`. A configured
     channel axis is taken, also one named like a spindle (`S1` in
     `axis_identifiers`). Otherwise a spindle (`S`, `S<n>`, `SPI(<n>)`) is an
@@ -42,9 +44,11 @@ released to PyPI.
   - `unsupported_statement` errors instead of a silently dropped value: the
     coupling variants `ACCLIMA`, `JERKLIMA` and `VELOLIMA` (manual 4.14.2.2),
     reading any of the settings (`R1=JERKLIM[X]`), `SET` or `REP` on them or
-    on `FGREF`, and a command without its axis index (`ACC=50`), which used
-    to become a variable.
-  - None of the commands, `FGREF` included, is a variable name. `DEF REAL
+    on `FGREF`, and a command without its axis index, written (`ACC=50`) or
+    read (`R1=ACC`), which used to be a variable.
+  - None of the commands, `FGREF` included, is a variable name. A
+    `variables` entry or a `start["symbol_table"]` or `start["string_table"]`
+    entry of such a name is an `invalid_input` error. `DEF REAL
     ACC[X]=50`, `DEF REAL FGREF[A]=50`, `DEF REAL ACC[5]` and `DEF INT
     JERKLIM` are `reserved_name_used_as_variable` errors; they used to be
     accepted, and a value given with an axis index was dropped.
@@ -68,8 +72,9 @@ released to PyPI.
   `DO` was taken as a call of an unknown subprogram and the actions after it
   ran as statements of the program (`ID=1 DO R1=5` set `R1`), and the forms
   with a condition were parse errors. `DO`, `WHEN`, `WHENEVER`, `FROM` and
-  `EVERY` are no subprogram names any more; they stay usable as variable
-  names.
+  `EVERY` are no subprogram names any more: one of them as a name in
+  `subprograms`, `required_subprograms` or `m_function_subprograms` is an
+  `invalid_input` error. They stay usable as variable names.
 - `FOR` takes a numeric variable of the program as its counter. A per-axis
   setting, an axis or a block address as counter (`FOR ACC[X]=1 TO 3`, `FOR
   Y=1 TO 3`) is an `unsupported_statement` error; before, the loop body was
