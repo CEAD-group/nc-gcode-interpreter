@@ -70,6 +70,12 @@ pub(crate) fn starts_with_a_din_word(name: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_digit()
 }
 
+/// Whether something follows the digits of the DIN word `name` starts with
+/// (`M2X`, `M3_`, `X10Y`, `N10G55`): only then are words written together.
+fn runs_past_a_din_word(name: &str) -> bool {
+    starts_with_a_din_word(name) && name[1..].bytes().any(|b| !b.is_ascii_digit())
+}
+
 /// What a name that is no valid name is used as.
 #[derive(Clone, Copy)]
 pub(crate) enum NameUse {
@@ -99,7 +105,7 @@ pub(crate) fn invalid_name_error(
              (manual 3.15.5)"
         }
     };
-    let hint = if !starts_with_a_din_word(name) {
+    let hint = if !runs_past_a_din_word(name) {
         format!("It is {not_a_name}.")
     } else if looks_like_mistyped_axis_word(name) && !is_word_run(name) {
         format!(
@@ -138,6 +144,12 @@ mod tests {
         }
         for name in ["Y2O", "X1Y", "R10", "AB12C3", "X"] {
             assert!(!is_word_run(name), "{name}");
+        }
+        for name in ["M2X", "M3_", "X10Y", "N10G55", "Y2O"] {
+            assert!(runs_past_a_din_word(name), "{name}");
+        }
+        for name in ["R10", "Q7", "L1", "X", "_1", "AB1C"] {
+            assert!(!runs_past_a_din_word(name), "{name}");
         }
         assert!(looks_like_mistyped_axis_word("Y2O"));
         assert!(!looks_like_mistyped_axis_word("R10"));

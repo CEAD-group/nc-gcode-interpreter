@@ -71,11 +71,9 @@ def refusal_on_both_paths(monkeypatch, program: str, **kwargs) -> NcError:
         ("N10_X5", "N10_X5", 1),
         ("F100_X5", "F100_X5", 1),
         ("B=-2_V", "B=-2_V", 1),
-        # the hint is there whenever the word starts with a DIN word
+        # the hint is there when something follows the digits of a DIN word
         ("M2X", "M2X", 1),
         ("M3_", "M3_", 1),
-        ("X=(5)N10", "N10", 1),
-        ("N10 N20", "N20", 1),
         # lowercase
         ("G1 X0 F100\nn10g55", "n10g55", 2),
         ("m3s1000", "m3s1000", 1),
@@ -117,19 +115,42 @@ def test_a_mistyped_axis_word_is_refused(monkeypatch, program, word):
     assert SEPARATE in str(error)
 
 
-@pytest.mark.parametrize("program, word", [("R10\nX1", "R10"), ("X1 Y", "Y"), ("Q7(1)", "Q7(1)"), ("_1", "_1")])
+@pytest.mark.parametrize(
+    "program, word",
+    [
+        ("R10\nX1", "R10"),
+        ("X1 Y", "Y"),
+        ("Q7(1)", "Q7(1)"),
+        ("_1", "_1"),
+        ("X=(5)N10", "N10"),
+        ("N10 N20", "N20"),
+        ("DEF REAL Q7\nQ7", "Q7"),
+    ],
+)
 def test_a_word_that_is_no_valid_name_is_not_called(monkeypatch, program, word):
     error = refusal_on_both_paths(monkeypatch, program)
     assert error.kind == "unsupported_statement"
     assert f"The word '{word}' is not supported" in str(error)
+    assert SEPARATE not in str(error)
     assert NO_NAME in str(error) and "manual 3.15.5" in str(error) and "L100" in str(error)
 
 
-@pytest.mark.parametrize("program, word", [("M30B=-2", "M30B"), ("X10Y=20", "X10Y"), ('Q7="a"', "Q7")])
-def test_an_undeclared_target_that_starts_with_a_din_word_is_not_assigned(monkeypatch, program, word):
+@pytest.mark.parametrize(
+    "program, word, separate",
+    [
+        ("M30B=-2", "M30B", True),
+        ("X10Y=20", "X10Y", True),
+        ('Q7="a"', "Q7", False),
+        ("Q7=5", "Q7", False),
+        ("P1=2", "P1", False),
+        ("L1=3", "L1", False),
+    ],
+)
+def test_an_undeclared_target_that_starts_with_a_din_word_is_not_assigned(monkeypatch, program, word, separate):
     error = refusal_on_both_paths(monkeypatch, program)
     assert error.kind == "unsupported_statement"
     assert f"The word '{word}' is not supported" in str(error)
+    assert (SEPARATE in str(error)) == separate
     assert NO_VARIABLE in str(error) and "manual 3.15.5" in str(error)
 
 
