@@ -23,6 +23,26 @@ released to PyPI.
   Before, a key was only found when the program wrote the axis exactly as
   the key. Two keys that name the same axis, such as `x` and `X`, are an
   `NcError` (kind `invalid_input`).
+- Configured axis names (`axis_identifiers`, `extra_axes`) are not
+  case-sensitive either (#170). Each is brought to its canonical upper-case
+  name once, so `extra_axes=["elx"]` is the axis `ELX` in every role. Before,
+  such an axis was an output column, but `TRANS ELX=2` failed with
+  "Unexpected axis", `FL[elx]` failed with "Undefined variable 'ELX'" and an
+  `axis_index_map` key for it was refused. What changes for a caller:
+  - the `translation` dict of the final state is keyed `ELX`, no longer `elx`
+    (`axes` and the output columns already were upper case);
+  - error texts that list the axes show the canonical names;
+  - a name given twice as written counts once, as before, but two spellings
+    of one axis (`extra_axes=["e"]` next to the default `E`, or `["elx",
+    "ELX"]`) are an `NcError` (kind `invalid_input`);
+  - an empty name or one with non-ASCII characters is an `NcError` (kind
+    `invalid_input`), because no program text could match it, and
+    `axis_index_map` keys fold ASCII case only.
+  These errors are raised by the call itself, before the run starts.
+- An exception raised while `nc_to_batches` or `nc_to_rows` converts a batch,
+  a row or an external-variable access for Python ends the run. Before, a
+  later `next()` could continue past the lost item or raise a second error
+  that hid the first.
 - The CLI's `--axis-index-map` refuses a malformed pair (`X:abc`, `X`,
   `:1`, or an axis given twice) with a usage error. Before, such a pair was
   dropped without a message.

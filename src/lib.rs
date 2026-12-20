@@ -190,18 +190,21 @@ mod python_bindings {
         })
     }
 
-    /// `axis_index_map` as the run uses it, checked on the calling thread so a
-    /// bad key raises before the run starts (#170).
+    /// Check the axis settings on the calling thread, so a bad axis name or
+    /// `axis_index_map` key raises before the run starts (#170). Returns the
+    /// map as the run uses it.
     fn checked_axis_index_map(
         py: Python<'_>,
         axis_identifiers: &Option<Vec<String>>,
         extra_axes: &Option<Vec<String>>,
         axis_index_map: Option<HashMap<String, usize>>,
     ) -> PyResult<Option<HashMap<String, usize>>> {
-        let Some(map) = axis_index_map else { return Ok(None) };
-        let axes = resolve_axis_identifiers(axis_identifiers.clone(), extra_axes.clone());
-        canonical_axis_index_map(&axes, map)
-            .map(Some)
+        resolve_axis_identifiers(axis_identifiers.clone(), extra_axes.clone())
+            .and_then(|axes| {
+                axis_index_map
+                    .map(|map| canonical_axis_index_map(&axes, map))
+                    .transpose()
+            })
             .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))
     }
 
@@ -866,6 +869,54 @@ mod python_bindings {
             }
             Ok(())
         }
+
+        /// The tuple `next()` yields for `row`, or `None` for a row the
+        /// stream leaves out.
+        fn row_item(&mut self, py: Python<'_>, row: Row) -> PyResult<Option<Py<PyAny>>> {
+            // Blocks that only assigned variables have no output
+            // cells; the batch table drops them, so the default
+            // stream does too.
+            if row.cells.is_empty() && !self.include_variables {
+                return Ok(None);
+            }
+            let dict = PyDict::new(py);
+            // A variable-only row stays an empty dict: it is a
+            // state event, not an output row, so it is not
+            // forward-filled into a fake duplicate of the
+            // previous position.
+            if !row.cells.is_empty() {
+                if self.forward_fill {
+                    for (&key, value) in row.cells.iter() {
+                        if is_forward_filled_column(key) {
+                            self.fill.insert(key, value.clone());
+                        }
+                    }
+                }
+                // Forward-filled columns first, then the row's own
+                // values (its fillable ones are already in `fill`).
+                for (&key, value) in &self.fill {
+                    dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
+                }
+                for (&key, value) in row.cells.iter() {
+                    if !self.forward_fill || !is_forward_filled_column(key) {
+                        dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
+                    }
+                }
+            }
+            let item = if self.include_variables {
+                // Last write wins when a block assigns the same
+                // variable twice; replaying these dicts row by row
+                // reconstructs the symbol table at any point.
+                let variables = PyDict::new(py);
+                for (key, value) in &row.variable_changes {
+                    variables.set_item(key, *value)?;
+                }
+                (row.line_no, dict, variables).into_pyobject(py)?.into_any().unbind()
+            } else {
+                (row.line_no, dict).into_pyobject(py)?.into_any().unbind()
+            };
+            Ok(Some(item))
+        }
     }
 
     #[pymethods]
@@ -891,51 +942,18 @@ mod python_bindings {
                     self.rows = Some(Mutex::new(receiver));
                 }
                 match received {
-                    Ok(row) => {
-                        // Blocks that only assigned variables have no output
-                        // cells; the batch table drops them, so the default
-                        // stream does too.
-                        if row.cells.is_empty() && !self.include_variables {
-                            continue;
+                    Ok(row) => match self.row_item(py, row) {
+                        Ok(Some(item)) => return Ok(Some(item)),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            // Hang up on the worker, so a later `next()` stops and does not skip this row.
+                            self.rows = None;
+                            if let Some(worker) = self.worker.take() {
+                                py.detach(move || worker.abandon());
+                            }
+                            return Err(error);
                         }
-                        let dict = PyDict::new(py);
-                        // A variable-only row stays an empty dict: it is a
-                        // state event, not an output row, so it is not
-                        // forward-filled into a fake duplicate of the
-                        // previous position.
-                        if !row.cells.is_empty() {
-                            if self.forward_fill {
-                                for (&key, value) in row.cells.iter() {
-                                    if is_forward_filled_column(key) {
-                                        self.fill.insert(key, value.clone());
-                                    }
-                                }
-                            }
-                            // Forward-filled columns first, then the row's own
-                            // values (its fillable ones are already in `fill`).
-                            for (&key, value) in &self.fill {
-                                dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
-                            }
-                            for (&key, value) in row.cells.iter() {
-                                if !self.forward_fill || !is_forward_filled_column(key) {
-                                    dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
-                                }
-                            }
-                        }
-                        let item = if self.include_variables {
-                            // Last write wins when a block assigns the same
-                            // variable twice; replaying these dicts row by row
-                            // reconstructs the symbol table at any point.
-                            let variables = PyDict::new(py);
-                            for (key, value) in &row.variable_changes {
-                                variables.set_item(key, *value)?;
-                            }
-                            (row.line_no, dict, variables).into_pyobject(py)?.into_any().unbind()
-                        } else {
-                            (row.line_no, dict).into_pyobject(py)?.into_any().unbind()
-                        };
-                        return Ok(Some(item));
-                    }
+                    },
                     // Channel closed: interpretation finished (or failed).
                     Err(_) => {
                         self.rows = None;
@@ -1032,9 +1050,10 @@ mod python_bindings {
                 .ok_or_else(|| PyErr::new::<PyValueError, _>("external variable access without a provider"))
         }
 
-        /// Answer the interpreter thread. A provider exception ends the run:
-        /// the worker is released with a failure and the exception propagates
-        /// to the caller of `next()` unchanged.
+        /// Answer the interpreter thread. A failed answer (a provider exception,
+        /// or a value that does not convert) ends the run: the worker is
+        /// released with a failure and the exception propagates to the caller
+        /// of `next()` unchanged.
         fn reply<T>(
             &mut self,
             py: Python<'_>,
@@ -1048,16 +1067,21 @@ mod python_bindings {
                 }
                 Err(error) => {
                     let _ = reply.send(Err(error.to_string()));
-                    // Drop the channel: the worker's error is superseded by this one.
-                    self.batches = None;
-                    self.events = None;
-                    // The provider's exception supersedes whatever the worker did after it.
-                    if let Some(worker) = self.worker.take() {
-                        py.detach(move || worker.abandon());
-                    }
-                    Err(error)
+                    Err(self.end_run(py, error))
                 }
             }
+        }
+
+        /// End the run because `error` is raised from `next()`: hang up on
+        /// the worker and wait for it, so this error is the one the caller
+        /// sees and a later `next()` just stops.
+        fn end_run(&mut self, py: Python<'_>, error: PyErr) -> PyErr {
+            self.batches = None;
+            self.events = None;
+            if let Some(worker) = self.worker.take() {
+                py.detach(move || worker.abandon());
+            }
+            error
         }
 
         fn new(
@@ -1134,20 +1158,21 @@ mod python_bindings {
                 // every batch that precedes it was returned from `next()`.
                 match message {
                     WorkerMessage::Batch(table) => {
-                        let batch = table_to_arrow_batch(table)?;
-                        return Ok(Some(Py::new(py, batch)?.into_any()));
+                        return table_to_arrow_batch(table)
+                            .and_then(|batch| Ok(Some(Py::new(py, batch)?.into_any())))
+                            .map_err(|error| self.end_run(py, error));
                     }
                     WorkerMessage::Read { name, indices, reply } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("read", (name, indices_to_py(py, &indices)?))
+                            .provider(py)
+                            .and_then(|provider| provider.call_method1("read", (name, indices_to_py(py, &indices)?)))
                             .and_then(|value| value.extract::<f64>());
                         self.reply(py, reply, answer)?;
                     }
                     WorkerMessage::ReadText { name, indices, reply } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("read", (name, indices_to_py(py, &indices)?))
+                            .provider(py)
+                            .and_then(|provider| provider.call_method1("read", (name, indices_to_py(py, &indices)?)))
                             .and_then(|value| value.extract::<String>());
                         self.reply(py, reply, answer)?;
                     }
@@ -1158,8 +1183,11 @@ mod python_bindings {
                         reply,
                     } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("write", (name, indices_to_py(py, &indices)?, frame_to_py(py, &frame)?))
+                            .provider(py)
+                            .and_then(|provider| {
+                                let arguments = (name, indices_to_py(py, &indices)?, frame_to_py(py, &frame)?);
+                                provider.call_method1("write", arguments)
+                            })
                             .map(|_| ());
                         self.reply(py, reply, answer)?;
                     }
@@ -1170,8 +1198,10 @@ mod python_bindings {
                         reply,
                     } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("write", (name, indices_to_py(py, &indices)?, value))
+                            .provider(py)
+                            .and_then(|provider| {
+                                provider.call_method1("write", (name, indices_to_py(py, &indices)?, value))
+                            })
                             .map(|_| ());
                         self.reply(py, reply, answer)?;
                     }

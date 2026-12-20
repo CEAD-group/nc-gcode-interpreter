@@ -211,10 +211,10 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
-/// The name an axis is known by: axis names in a program are not
-/// case-sensitive, and the configured axes are written in upper case.
+/// The name an axis is known by. Axis names are not case-sensitive and the
+/// grammar reads only ASCII names, so it is the ASCII upper case.
 pub(crate) fn canonical_axis_name(name: &str) -> String {
-    name.to_uppercase()
+    name.to_ascii_uppercase()
 }
 
 impl State {
@@ -222,7 +222,7 @@ impl State {
     ///
     /// # Arguments
     ///
-    /// * `axis_identifiers` - List of valid axis names (e.g., ["X", "Y", "Z", "E"])
+    /// * `axis_identifiers` - The axes by canonical name, as `resolve_axis_identifiers` gives them (e.g., ["X", "Y", "Z", "E"])
     /// * `iteration_limit` - Maximum number of iterations for loops
     /// * `axis_index_map` - Optional mapping of axis names to array indices (e.g., {"E": 4})
     pub fn new(
@@ -231,6 +231,7 @@ impl State {
         axis_index_map: Option<HashMap<String, usize>>,
         allow_undefined_variables: bool,
     ) -> Self {
+        debug_assert!(axis_identifiers.iter().all(|axis| *axis == canonical_axis_name(axis)));
         let mut symbols: HashMap<String, f64> = HashMap::new();
         symbols.insert("TRUE".to_string(), 1.0);
         symbols.insert("FALSE".to_string(), 0.0);
@@ -242,12 +243,11 @@ impl State {
 
         // Pre-resolve every output-column key to its interned &'static str
         // once, up front. Axis identifiers are case-insensitive on lookup, so
-        // the registry is keyed by the uppercased name.
+        // the registry is keyed by the canonical name the identifiers have.
         let mut output_keys: FxMap<String, (ColKind, &'static str)> = FxMap::default();
         for axis in &axis_identifiers {
-            let upper = axis.to_uppercase();
-            let interned = crate::output::intern_column(&upper);
-            output_keys.insert(upper, (ColKind::Axis, interned));
+            let interned = crate::output::intern_column(axis);
+            output_keys.insert(axis.clone(), (ColKind::Axis, interned));
         }
         for &block in BLOCK_ADDRESSES {
             // Block addresses are constants; a direct static lookup is enough,
@@ -265,11 +265,10 @@ impl State {
         }
 
         for axis in &axis_identifiers {
-            let axis = axis.to_uppercase();
             if NON_AXIS_ADDRESSES.contains(&axis.as_str()) {
                 continue;
             }
-            let column = crate::output::fgref_column(&axis);
+            let column = crate::output::fgref_column(axis);
             let interned = crate::output::intern_column(&column);
             output_keys.insert(column, (ColKind::Modal, interned));
         }
