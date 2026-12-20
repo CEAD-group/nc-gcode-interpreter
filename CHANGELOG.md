@@ -8,13 +8,28 @@ released to PyPI.
 
 ### Changed
 
-- A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
-  `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused
-  with an `unsupported_statement` error on its line when it runs (#140). It
-  was called as a subprogram with only a warning, so its words had no
-  effect. A subprogram called by its name starts with two letters or an
-  underscore and a letter (manual 4.2.1.2), so such a word cannot be a call.
-  `L10`, calls with arguments and other names are unchanged.
+- A block whose words are written without a blank between them is refused
+  with an `unsupported_statement` error on its line when it runs (#140). The
+  words are not split: a numeric extension must be followed by `=` or
+  another special character (manual 3.2.2.3), which suggests that the
+  controller reads `X10Y20` as two words, but this has not been checked on a
+  controller. Both execution paths raise the same error, which names the
+  word as written, for every form: `N10G55`, `N20G1X3`, `X10Y20`, a leading
+  M word (`M3S1000`, `M30X5`), decimal, negative and leading-dot values
+  (`X10.5Y20.5`, `X-10Y-20`, `X.5Y1`), the `=` forms (`X=10Y=20`),
+  lowercase, a frame instruction (`TRANS X10Y20`) and a word with
+  parentheses (`N10G55(1)`). `M3S1000` and `M30X5` were read
+  as two words; the others were called as a subprogram with a warning, so
+  their words had no effect, or gave a generic parse error. A word that ends
+  with a closing parenthesis still takes the next word without a blank
+  (`Z=IC(-10)E=IC(2)`).
+- A bare word is called only when it is a registered subprogram or a valid
+  name: one that starts with two letters or underscores (manual 3.15.5 and
+  4.2.1.2), or an L number such as `L100`. Any other word, with or without
+  arguments, is refused with an `unsupported_statement` error: an axis word
+  with a letter typo (`Y2O`), `R10`, a single letter. These were recorded as
+  subprogram calls. A registered subprogram takes precedence whatever its
+  name (`subprograms={"A1B": ...}`).
 
 ## [v0.4.5] - 2026-12-08
 

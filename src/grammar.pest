@@ -89,8 +89,24 @@ statement              =  {
   | assignment_multi
   | assignment
   | g_command
+  | (!call_shaped ~ unseparated_words)
   | non_returning_function_call
 }
+// The words of a block are separated by blanks (#140). A DIN word (manual
+// 3.2.2.1 and 3.2.2.3: an address letter and a number, or an address, "="
+// and a number) that runs into further characters is not split into words:
+// how the controller reads it has not been checked on a machine. The pair
+// spans the whole blank-delimited text and the interpreter refuses it when
+// the block runs. It is tried after every separated reading has failed,
+// which the word boundaries of value, g_command and m_command guarantee.
+// A word that ends with ")" is no DIN word: real programs follow it with
+// the next word (Z=IC(-10)E=IC(2)), and that keeps running.
+unseparated_words      = @{ din_word ~ (!(WHITESPACE | ";" | newline) ~ ANY)+ }
+din_word               = _{ ((ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ WHITESPACE* ~ "=" ~ WHITESPACE* ~ number) | (ASCII_ALPHA ~ number) }
+// Text that tokenises as one name (X10Y20, N10G55(1)) is a call: only the
+// interpreter knows the registered subprograms, so it applies the name rule.
+// Atomic, so no blank is skipped inside the name; never emitted (only used under `!`).
+call_shaped            = @{ (ASCII_ALPHANUMERIC | "_")+ ~ !(WHITESPACE* ~ "=") ~ (WHITESPACE | ";" | newline | EOI | "(") }
 // Fast path for the by-far most common statement in real programs: a bare
 // axis word like `X123.456`. Semantically identical to the first alternative
 // of `assignment`, but hoisted above `assignment_multi` so that flood lines
@@ -228,8 +244,10 @@ value_none       =  { "" }
 // Atomic: the interpreter only reads the full lexeme (as_str). Siemens
 // accepts X.5, Z-.5 and an explicit positive sign; at least one digit is
 // required, on either side of the decimal point. The exponent is written
-// <mantissa>EX<exponent> (8.2EX-3). Keep block numbers separate.
-value            = @{ ("+" | "-")? ~ (ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT*)? | "." ~ ASCII_DIGIT+) ~ (^"EX" ~ ("+" | "-")? ~ ASCII_DIGIT+)? ~ !ASCII_ALPHA }
+// <mantissa>EX<exponent> (8.2EX-3). Keep block numbers separate. A value
+// never runs into a letter: that is a word boundary (see unseparated_words).
+value            = @{ number ~ !ASCII_ALPHA }
+number           = _{ ("+" | "-")? ~ (ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT*)? | "." ~ ASCII_DIGIT+) ~ (^"EX" ~ ("+" | "-")? ~ ASCII_DIGIT+)? }
 op               = _{
     op_add | op_sub | op_mul | op_div | op_int_div | op_mod
   | op_b_and | op_b_xor | op_b_or
@@ -276,7 +294,7 @@ tool_selection = { ^"T" ~ "=" ~ string_value }
 // number of axis assignments, including none: a bare substituting frame
 // instruction like `TRANS` resets the frame component). The keyword is
 // atomic so that identifiers such as TRANSFORM cannot half-match.
-frame_op = { frame_kw ~ assignment* }
+frame_op = { frame_kw ~ (assignment | unseparated_words)* }
 // A frame value: CTRANS(X, 10) : CROT(Z, 90). Only assignable to a variable
 // the external provider serves.
 frame_chain = { frame_term ~ (":" ~ frame_term)* }
@@ -311,7 +329,9 @@ string                      = @{ (!"\"" ~ ANY)* }
 // builtins, globally available names
 nc_variable = { "$" ~ identifier }
 
-m_command = { ^"M" ~ ASCII_DIGIT+ }
+// Word-bounded like g_command, so M3S1000 is not read as M3 and S1000 (#140).
+// Blanks may follow the address letter (manual 3.2.2.3), not split the number.
+m_command = @{ ^"M" ~ WHITESPACE* ~ ASCII_DIGIT+ ~ !(ASCII_ALPHANUMERIC | "_") }
 
 // G commands are recognized by lexical shape only: `G<digits>` and the
 // grinding-frame form `GFRAME[<n>]`. Membership in the G vocabulary - and
