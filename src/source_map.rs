@@ -771,7 +771,7 @@ fn map_line_into(
     let parsed = match NCParser::parse(Rule::source_line, line) {
         Ok(mut pairs) => pairs.next().expect("source_line"),
         Err(error) => {
-            let diagnostic = structure_error.unwrap_or_else(|| crate::interpreter::describe_parse_error(&error));
+            let diagnostic = structure_error.unwrap_or_else(|| crate::interpreter::describe_line_error(line, &error));
             return (BlockKind::Unparsed, Some(diagnostic));
         }
     };

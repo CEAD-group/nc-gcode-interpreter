@@ -503,16 +503,33 @@ pub(crate) fn interpret_source(
 pub(crate) fn line_parse_message(line: &str, error: &pest::error::Error<Rule>) -> String {
     let line = line.trim_end_matches(['\r', '\n']);
     match NCParser::parse(Rule::source_line, line) {
-        Err(line_error) => describe_parse_error(&line_error),
+        Err(line_error) => describe_line_error(line, &line_error),
         Ok(_) => describe_parse_error(error),
     }
 }
 
-/// Turn a pest parse error into a human message: the expected-rule set is
-/// mapped to user-facing phrasing and deduplicated (all sixty G-group rules
-/// collapse into one "a G code" entry) instead of leaking grammar-internal
-/// rule names like `gg08_work_offset`.
+/// The message of `error`, which parsing `line` as a `source_line` gave.
+pub(crate) fn describe_line_error(line: &str, error: &pest::error::Error<Rule>) -> String {
+    use pest::error::ErrorVariant;
+    // A line that fails at its first character makes pest name only the entry
+    // rule; behind a blank it names what may start a line.
+    if matches!(&error.variant, ErrorVariant::ParsingError { positives, .. } if positives[..] == [Rule::source_line]) {
+        if let Err(indented) = NCParser::parse(Rule::source_line, &format!(" {line}")) {
+            return describe_error(&indented, "the end of the line");
+        }
+    }
+    describe_error(error, "the end of the line")
+}
+
+/// Turn a pest parse error of a whole text into a human message: the
+/// expected-rule set is mapped to user-facing phrasing and deduplicated
+/// instead of leaking grammar-internal rule names.
 pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
+    describe_error(error, "the end of the program")
+}
+
+/// `end` names the end of the parsed text: a line or a program.
+fn describe_error(error: &pest::error::Error<Rule>, end: &'static str) -> String {
     use pest::error::ErrorVariant;
     // `X1 ELSE X2` fails deep inside the statement rules ("expected a
     // number" for the E of ELSE); the misplaced keyword is the real cause.
@@ -531,16 +548,31 @@ pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
                 return message;
             }
             let mut expected: Vec<&'static str> = Vec::new();
-            // concat_operand wraps `string_value | expression`; list its parts
-            // so the message names what may actually appear there.
             let rules = positives.iter().flat_map(|rule| match rule {
+                // concat_operand wraps `string_value | expression`; list its parts
+                // so the message names what may actually appear there.
                 Rule::concat_operand => vec![Rule::expression, Rule::string_value],
                 // Never suggested: the interpreter refuses a block that has one.
                 Rule::skip_marker => vec![],
+                // Where a line may start, the heads and closers the line
+                // grammar lists one by one are the control statements.
+                Rule::structure_line
+                | Rule::structure_word
+                | Rule::block_if_kw
+                | Rule::while_kw
+                | Rule::for_kw
+                | Rule::until_kw
+                    if positives.contains(&Rule::control) =>
+                {
+                    vec![Rule::control]
+                }
                 other => vec![*other],
             });
             for rule in rules {
-                let description = describe_rule(rule);
+                let description = match rule {
+                    Rule::EOI => end,
+                    rule => describe_rule(rule),
+                };
                 if !expected.contains(&description) {
                     expected.push(description);
                 }
@@ -606,9 +638,17 @@ fn text_from_error_column(error: &pest::error::Error<Rule>) -> Option<String> {
     Some(format!("{shown}{ellipsis}"))
 }
 
+/// What the parser expected where `rule` is named. The match lists every
+/// rule, so a new grammar rule cannot get the wording of another by default.
 fn describe_rule(rule: Rule) -> &'static str {
     match rule {
-        Rule::file | Rule::blocks | Rule::block => "an NC block",
+        Rule::file
+        | Rule::single_line
+        | Rule::sparse_lines
+        | Rule::source_line
+        | Rule::blocks
+        | Rule::block
+        | Rule::block_number_set => "an NC block",
         Rule::newline => "a new line",
         Rule::EOI => "the end of the program",
         Rule::comment => "a comment (;...)",
@@ -620,21 +660,33 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::axis_increment => "an incremental value IC(...)",
         Rule::expression | Rule::primary => "an expression",
         Rule::value | Rule::integer => "a number",
-        Rule::identifier | Rule::variable => "a name",
+        Rule::identifier | Rule::variable | Rule::reserved => "a name",
         Rule::variable_array => "an array element",
         Rule::indices => "array indices",
         Rule::nc_variable => "a $-variable",
         Rule::arith_fun | Rule::arith_fun_name => "an arithmetic function",
-        Rule::function_arguments => "function arguments",
-        Rule::non_returning_function_call => "a subprogram call",
-        Rule::string_value | Rule::string => "a quoted string",
-        Rule::string_expression => "a string concatenation (<<)",
+        Rule::function_arguments | Rule::function_argument => "function arguments",
+        Rule::non_returning_function_call | Rule::call_target | Rule::pcall_kw => "a subprogram call",
+        Rule::call_path => "the path of a PCALL",
+        Rule::call_repetitions | Rule::call_repetitions_literal => "a repeat count (P...)",
+        Rule::string_value | Rule::string | Rule::QUOTE => "a quoted string",
+        Rule::string_expression | Rule::concat_operand => "a string concatenation (<<)",
         Rule::tool_selection => "a tool selection (T=\"...\")",
         Rule::definition => "a variable definition (DEF)",
         Rule::data_type => "a data type (REAL/INT/BOOL)",
+        Rule::def_attr | Rule::def_attr_word => "an attribute of a definition",
+        Rule::proc_header | Rule::proc_kw | Rule::extern_decl | Rule::extern_kw | Rule::redef_decl | Rule::redef_kw => {
+            "a declaration (PROC/EXTERN/REDEF)"
+        }
+        Rule::proc_params | Rule::proc_param | Rule::var_kw => "a parameter of the PROC header",
+        Rule::proc_array => "the array bounds of a parameter",
+        Rule::proc_attr => "an attribute of the PROC header (SAVE, ...)",
+        Rule::return_statement | Rule::ret_kw => "RET",
         Rule::control => "a control statement",
         Rule::condition => "a condition",
-        Rule::body_end_kw => "a control-structure keyword (ELSE/ENDIF/...)",
+        Rule::body_end_kw | Rule::structure_line_kw => "a control-structure keyword (ELSE/ENDIF/...)",
+        Rule::structure_head_kw | Rule::structure_line | Rule::structure_word => "a control-structure keyword",
+        Rule::head_end => "the end of the line",
         Rule::relational_operator => "a comparison operator",
         Rule::if_statement | Rule::if_goto_statement | Rule::if_head | Rule::block_if_kw => "IF",
         Rule::while_statement | Rule::while_head | Rule::while_kw => "WHILE",
@@ -648,7 +700,6 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::endwhile_kw => "ENDWHILE",
         Rule::endfor_kw => "ENDFOR",
         Rule::endloop_kw => "ENDLOOP",
-        Rule::structure_line | Rule::structure_word => "a control-structure keyword",
         Rule::skip_marker => "a block skip marker (/)",
         Rule::case_statement | Rule::case_kw => "CASE",
         Rule::case_arm => "a CASE arm (<constant> GOTO...)",
@@ -659,16 +710,20 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::goto_target => "a jump destination (label or block number)",
         Rule::label_def | Rule::label_name => "a jump label",
         Rule::block_number => "a block number",
-        Rule::frame_op | Rule::frame_kw => "a frame instruction (TRANS/ROT/...)",
+        Rule::frame_op | Rule::frame_kw | Rule::frame_g_code => "a frame instruction (TRANS/ROT/...)",
+        Rule::frame_chain | Rule::frame_term | Rule::frame_fun => "a frame value (CTRANS/CROT/...)",
         Rule::m_command => "an M code",
         Rule::g_command | Rule::g_command_numbered => "a G code",
-        Rule::op_add
+        Rule::op
+        | Rule::op_add
         | Rule::op_sub
         | Rule::op_mul
         | Rule::op_div
         | Rule::op_int_div
         | Rule::op_mod
+        | Rule::prefix
         | Rule::neg
+        | Rule::not_op
         | Rule::op_and
         | Rule::op_or
         | Rule::op_xor
@@ -677,8 +732,6 @@ fn describe_rule(rule: Rule) -> &'static str {
         | Rule::op_b_xor => "an operator",
         Rule::value_array | Rule::value_repeating | Rule::value_none => "SET/REP values",
         Rule::WHITESPACE => "whitespace",
-        // Everything not listed is one of the generated G-group rules.
-        _ => "a G code",
     }
 }
 

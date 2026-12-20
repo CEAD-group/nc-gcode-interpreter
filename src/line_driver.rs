@@ -2145,6 +2145,51 @@ M30
         );
     }
 
+    #[test]
+    fn line_errors_say_what_may_stand_at_the_error() {
+        // #163: both drivers and the map word a parse error with the line grammar.
+        let start = "expected the end of the line, or a control statement, or a comment (;...), or a jump label, \
+                     or a statement, or a declaration (PROC/EXTERN/REDEF), or a variable definition (DEF), \
+                     or a frame instruction (TRANS/ROT/...)";
+        let after_words = "expected the end of the line, or a comment (;...), or a statement";
+        let _guard = env_lock();
+        for (program, line, expected) in [
+            // At the first character pest names only the entry rule.
+            ("@\n", 1, start),
+            ("N10\n%\n", 2, start),
+            ("N10 @\n", 1, start),
+            ("X1 )\n", 1, after_words),
+            ("R1=1\nIF R1==1\nX1 )\nENDIF\n", 3, after_words),
+            (
+                "IF R1>2 G0 X1\nENDIF\n",
+                1,
+                "expected the end of the line, or a comment (;...), or a jump (GOTO/GOTOF/GOTOB/GOTOC), \
+                 or a comparison operator, or an operator",
+            ),
+            (
+                "X1\nN20 Y=\n",
+                2,
+                "expected an incremental value IC(...), or an expression, or a quoted string, \
+                 or a frame value (CTRANS/CROT/...)",
+            ),
+        ] {
+            for stage1 in ["0", "1"] {
+                std::env::set_var("NC_STAGE1", stage1);
+                let result = nc_to_table(program, None, None, None, 100, false, None, true, None);
+                std::env::remove_var("NC_STAGE1");
+                let error = result.err().unwrap_or_else(|| panic!("{program:?} parses"));
+                assert_eq!(error.location().map(|l| l.line), Some(line), "{program:?}");
+                assert_eq!(error.details(), expected, "{program:?} with NC_STAGE1={stage1}");
+            }
+            let wrong = program.lines().nth(line - 1).expect("the line exists");
+            assert_eq!(
+                crate::source_map::map_line(wrong).diagnostic.as_deref(),
+                Some(expected),
+                "{wrong:?}"
+            );
+        }
+    }
+
     /// The error of running `program` with `subprograms`, as `(kind, details)`.
     fn refusal(program: &str, subprograms: &[(&str, &str)], stage1: bool) -> Option<(&'static str, String)> {
         std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
