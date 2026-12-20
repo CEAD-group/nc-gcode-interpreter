@@ -8,13 +8,14 @@ released to PyPI.
 
 ### Changed
 
-- The CLI is a workspace package of its own, `nc-gcode-interpreter-cli` in
-  `cli/`, that uses the library crate. The library no longer depends on
-  `clap` and `serde_json`. The binary is still called `nc-gcode-interpreter`
-  and behaves as before, but a plain `cargo build` in the repository root now
-  builds the library only: build the CLI with
-  `cargo build --release -p nc-gcode-interpreter-cli` (or `--workspace`) and
-  run the Rust tests with `cargo test --workspace`.
+- The CLI binary is behind the cargo feature `cli` and uses the library crate
+  instead of compiling every module a second time. `clap` and `serde_json`
+  are optional dependencies of that feature, so the library no longer depends
+  on them. The binary is still called `nc-gcode-interpreter` and behaves as
+  before, but a plain `cargo build` now builds the library only: build the CLI
+  with `cargo build --release --features cli` and run all Rust tests with
+  `cargo test --features cli`. The `cli` and `python` features cannot be
+  combined.
 - The Rust library names the types its entry points return at the crate root:
   `ParsingError`, `ErrorLocation`, `State` and `FinalState`, plus `VERSION`.
 

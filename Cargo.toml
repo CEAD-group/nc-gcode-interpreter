@@ -7,11 +7,16 @@ edition = "2021"
 name = "nc_gcode_interpreter"
 crate-type = ["cdylib", "rlib"]
 
-# The CLI is its own package, so that it never links the `python` feature's
-# PyO3 code. `default-members` keeps a root `--features python` build off it.
-[workspace]
-members = ["cli"]
-default-members = ["."]
+# Behind the `cli` feature, so library and wheel builds skip the binary and its dependencies.
+[[bin]]
+name = "nc-gcode-interpreter"
+path = "src/main.rs"
+test = false
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [dependencies]
 csv = "1.4.0"
@@ -20,6 +25,8 @@ pest_derive = "2.8.6"
 thiserror = "2.0.18"
 rayon = "1.10"
 rustc-hash = "2.1"
+clap = { version = "4.6", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 # NOTE: keep every dependency version inline (`crate = { version = "..." }`),
 # NOT as a `[dependencies.crate]` block with a standalone `version = "..."`
@@ -49,6 +56,7 @@ self_cell = "1"
 [features]
 default = []
 bench-experiments = []
+cli = ["dep:clap", "dep:serde_json"]
 python = ["pyo3", "arrow-array", "arrow-schema", "arrow-data"]
 
 [[bench]]

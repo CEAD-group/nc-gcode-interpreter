@@ -1,4 +1,7 @@
 // main.rs
+#[cfg(feature = "python")]
+compile_error!("the `cli` and `python` features cannot be combined: the binary would link libpython");
+
 use clap::{Arg, ArgAction, Command};
 use std::collections::HashMap;
 use std::io::{self};
