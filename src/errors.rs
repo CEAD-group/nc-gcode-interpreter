@@ -83,8 +83,12 @@ Details: {message}
     InvalidCondition,
     #[error("Unexpected operator: {operator}")]
     UnexpectedOperator { operator: String },
-    #[error("Loop limit of {limit} reached")]
-    LoopLimit { limit: String },
+    #[error("Loop limit of {limit} reached on line {line_no}: {preview}")]
+    LoopLimit {
+        limit: String,
+        line_no: usize,
+        preview: String,
+    },
     #[error("row stream closed by the consumer")]
     StreamClosed,
     #[error(
@@ -349,6 +353,7 @@ impl ParsingError {
             | Self::UnmatchedStructure { line_no, preview, .. }
             | Self::UnknownGCommand { line_no, preview, .. }
             | Self::InvalidFunctionArity { line_no, preview, .. }
+            | Self::LoopLimit { line_no, preview, .. }
             | Self::FeedNotProgrammed { line_no, preview, .. }
             // Semantic/validation errors: the offending block is known at raise
             // time, so they anchor to a line (no column) like the others above.
@@ -359,7 +364,6 @@ impl ParsingError {
             | Self::InvalidElementCount { .. }
             | Self::InvalidCondition
             | Self::UnexpectedOperator { .. }
-            | Self::LoopLimit { .. }
             | Self::StreamClosed
             | Self::InvalidInput { .. } => None,
             Self::InDefinitionFile { error, .. } => error.location(),
@@ -548,7 +552,14 @@ mod tests {
                 ParsingError::UnexpectedOperator { operator: s() },
                 "unexpected_operator",
             ),
-            (ParsingError::LoopLimit { limit: s() }, "loop_limit"),
+            (
+                ParsingError::LoopLimit {
+                    limit: s(),
+                    line_no: 1,
+                    preview: s(),
+                },
+                "loop_limit",
+            ),
             (ParsingError::StreamClosed, "stream_closed"),
             (
                 ParsingError::TooManyMCommands {

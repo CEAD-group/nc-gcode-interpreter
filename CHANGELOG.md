@@ -4,6 +4,20 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Fixed
+
+- A `FOR` loop counts its passes against `iteration_limit` (#179), by the
+  rule that `WHILE`, `LOOP` and `REPEAT` already follow: a loop entry that
+  reaches `iteration_limit` passes raises `NcError` of kind `loop_limit`. A
+  body that sets its counter back (`FOR R1=1 TO 2` / `R1=1` / `ENDFOR`) no
+  longer runs without end. A `FOR` loop with `iteration_limit` passes or more
+  ran before and now raises as well; raise the limit for such a program.
+- A `loop_limit` error names its line (#179): `NcError.line` and `line_text`
+  hold the line of the `FOR`, `WHILE`, `LOOP` or `REPEAT` statement, or of the
+  backward jump, and the message ends with them. They were `None` before.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added
