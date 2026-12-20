@@ -143,6 +143,7 @@ enum DefinitionLine {
 /// are interpreted; line numbers in errors are those of the file. Returns
 /// whether the file switches the transformation off (TRAFOOF).
 fn read_definition_file(text: &str, state: &mut State) -> Result<bool, ParsingError> {
+    let text = crate::interpreter::without_byte_order_mark(text);
     let mut transformation_off = false;
     let mut kept = String::with_capacity(text.len());
     let mut declared = HashSet::new();

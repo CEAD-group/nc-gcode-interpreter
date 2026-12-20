@@ -227,8 +227,13 @@ impl ExtState {
             .subprograms
             .into_iter()
             .map(|(name, text)| {
-                let line_offsets: Arc<[usize]> = text.match_indices('\n').map(|(i, _)| i).collect::<Vec<_>>().into();
                 let source = SourceText::from(text);
+                let line_offsets: Arc<[usize]> = source
+                    .as_str()
+                    .match_indices('\n')
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>()
+                    .into();
                 (name.to_uppercase(), Subprogram { source, line_offsets })
             })
             .collect();
