@@ -8,7 +8,7 @@ released to PyPI.
 
 ### Added
 
-- `nc_source_map(program, subprograms=None, lines=None)` (#163) parses a
+- `nc_source_map(program, subprograms=None, lines=None, ...)` (#163) parses a
   program without executing it and returns a `SourceMap` with two polars
   tables. `blocks` has one row per line of the main program and of each
   subprogram (`block_id`, `source`, `line`, `start`, `end`, `next`, `kind`,
@@ -27,13 +27,21 @@ released to PyPI.
     it evaluates a value, in the same words: a parse error, an unbalanced
     control structure, or a block refused as written (a skip marker, words
     without spaces (#140), a second call in the block, an unknown G code, a
-    frame instruction after another statement, a sixth M code, `RET` with
-    arguments). A refused block keeps its kind and its words. Pass the
-    `subprograms` of the run, because a word that names a supplied
-    subprogram is a call.
+    frame instruction after another statement or with words it does not
+    take, a sixth M code, `RET` with arguments, an unknown function or a
+    wrong number of arguments, a read of `FGREF`). A refused block keeps its
+    kind and its words. Pass the names of the run (`subprograms`,
+    `required_subprograms`, `m_function_subprograms`, `external_variables`),
+    because they decide what a word is: a word that names a supplied
+    subprogram is a call, and an M function mapped to a subprogram that is
+    not supplied is refused.
   - A null diagnostic does not say that the block runs. Values, undefined
-    variables, axis names, jump destinations and the arguments of a
-    subprogram are checked when the block executes.
+    variables, variable types, axis names, jump destinations and the text
+    of a called subprogram are checked when the block executes.
+  - `words_in` and `block_at` take the `source` name without regard to case
+    and raise `KeyError` for a name the map does not have. An offset equal
+    to the length of the source is on its last block, as a caret at the end
+    of the text is.
   - The tables are built on first use, with `source`, `address` and `group`
     as categoricals. `iter_batches` maps the program batch by batch without
     building them. `words_in` and `block_at` search the sorted ranges of
@@ -58,9 +66,14 @@ released to PyPI.
   message of the grammar for that one line.
 
 - What a block may not contain (a second call, a frame instruction after
-  another statement, an unknown G code, a sixth M code, ...) is checked
-  before the values of the block are evaluated, so such a block now reports
-  that error and not an undefined variable in the same block.
+  another statement or with words it does not take, an unknown G code, a
+  sixth M code, an unknown function, a wrong number of arguments, a read of
+  `FGREF`, an omitted call argument, an M function whose subprogram is not
+  supplied, ...) is checked before the values of the block are evaluated, so
+  such a block now reports that error and not an undefined variable in the
+  same block. A block that is never reached is not checked.
+
+- A subprogram with an empty name is refused; it could not be called.
 
 - A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
   `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused
