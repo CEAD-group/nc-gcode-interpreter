@@ -583,7 +583,9 @@ fn describe_error(error: &pest::error::Error<Rule>, end: &'static str) -> String
             let rules = positives.iter().flat_map(|rule| match rule {
                 // concat_operand wraps `string_value | expression`; list its parts
                 // so the message names what may actually appear there.
-                Rule::concat_operand => vec![Rule::expression, Rule::string_value],
+                Rule::concat_operand | Rule::function_arguments => vec![Rule::expression, Rule::string_value],
+                // The empty place of an omitted argument is no text to expect.
+                Rule::omitted_argument => vec![],
                 // Never suggested: the interpreter refuses a block that has one.
                 Rule::skip_marker => vec![],
                 // Where a line may start, the heads and closers the line
@@ -697,7 +699,9 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::indices => "array indices",
         Rule::nc_variable => "a $-variable",
         Rule::arith_fun | Rule::arith_fun_name => "an arithmetic function",
-        Rule::function_arguments | Rule::function_argument => "function arguments",
+        Rule::function_arguments | Rule::function_argument | Rule::argument_slot | Rule::omitted_argument => {
+            "function arguments"
+        }
         Rule::non_returning_function_call | Rule::call_target | Rule::pcall_kw => "a subprogram call",
         Rule::call_path => "the path of a PCALL",
         Rule::call_repetitions | Rule::call_repetitions_literal => "a repeat count (P...)",

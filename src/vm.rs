@@ -455,16 +455,9 @@ fn enter_loop<'i>(stmt: Pair<'i, Rule>, state: &mut State) -> Result<ControlOutc
 fn enter_for<'i>(stmt: Pair<'i, Rule>, output: &mut Output, state: &mut State) -> Result<ControlOutcome<'i>, RunError> {
     let mut pairs = super::structure_parts(stmt).into_iter();
     let assignment = pairs.next().expect("for: assignment");
-    let (assign_line_no, assign_preview) = get_error_context(&assignment, state);
-    let (var, initial) = interpret_assignment(assignment, state)?;
+    let (var, initial) = interpret_assignment(assignment.clone(), state)?;
     let Some(initial) = initial else {
-        return Err(ParsingError::with_context(
-            assign_line_no,
-            assign_preview,
-            "FOR statement".to_string(),
-            format!("FOR counter '{var}' cannot be initialized with a string"),
-        )
-        .at_run(Cause::Type));
+        return Err(super::for_counter_string_error(&assignment, &var, state));
     };
     output.record_variable_change(&var, initial);
     let to_expr = pairs.next().expect("for: TO expression");

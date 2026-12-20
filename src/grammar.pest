@@ -325,10 +325,13 @@ pcall_kw                    = @{ ^"PCALL" ~ !(ASCII_ALPHANUMERIC | "_") }
 call_path                   = @{ ("/" ~ (ASCII_ALPHANUMERIC | "_")+)* ~ "/" }
 call_repetitions            =  { call_repetitions_literal | (^"P" ~ "=" ~ expression) }
 call_repetitions_literal    = @{ ^"P" ~ ASCII_DIGIT+ ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
-// Arguments may be left empty (`CYCLE(1,,3)`) except the last one. Each one
-// is parsed once: `(argument? ~ ",")* ~ argument` parsed the last argument
-// twice, doubling the work at every nesting level (#78).
-function_arguments          =  { ","* ~ function_argument ~ ("," ~ ","* ~ function_argument)* }
+// Arguments may be left empty (`CYCLE(1,,3)`) except the last one, and an
+// empty one leaves an `omitted_argument`. Each argument is parsed once:
+// `(argument? ~ ",")* ~ argument` parsed the last argument twice, doubling
+// the work at every nesting level (#78).
+function_arguments          =  { argument_slot ~ ("," ~ argument_slot)* }
+argument_slot               = _{ function_argument | omitted_argument }
+omitted_argument            =  { &"," }
 // An expression, a quoted string or a `<<` concatenation (see string_expression).
 function_argument           = _{ string_expression }
 // Atomic body: a maximal run of non-quote characters, taken verbatim with no

@@ -1848,6 +1848,20 @@ pub(crate) mod tests {
             "BAR",
             "PLC",
             "PLC=IC(1)",
+            "PLC=\"s\"",
+            "FOO(\"abc\",1)",
+            "FOO(\"a,,b\",1)",
+            "FOO(,1)",
+            "MSG(\"a\"<<AXNAME(\"X\"))",
+            "BAR(GETT(\"T\",1))",
+            "CYCLE(1,,3)",
+            "SIN(\"a\")",
+            "SIN(,1)",
+            "STRING[5]",
+            "STR1=1",
+            "VAR1=\"x\"",
+            "PW",
+            "$P_X[1]=\"c\"",
         ];
         let mut seed = seed;
         let mut next = |bound: usize| {

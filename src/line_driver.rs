@@ -2178,6 +2178,8 @@ M30
                 "expected the end of the line, or a comment (;...), or a jump (GOTO/GOTOF/GOTOB/GOTOC), \
                  or a comparison operator, or an operator",
             ),
+            ("A1B (\n", 1, "expected an expression, or a quoted string"),
+            ("R1=SIN(\n", 1, "expected an expression, or a quoted string"),
             (
                 "X1\nN20 Y=\n",
                 2,
@@ -2220,7 +2222,7 @@ M30
         Names {
             subprograms: &[
                 ("A1B", "M17\n"),
-                ("foo", "PROC FOO(REAL A=1)\nM17\n"),
+                ("foo", "PROC FOO(STRING[10] S1=\"x\", REAL A1=1)\nM17\n"),
                 ("N10G55", "M17\n"),
             ],
             required: &[],

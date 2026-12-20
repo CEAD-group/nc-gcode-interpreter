@@ -1,4 +1,4 @@
-use crate::block_check::{Checked, GeometryFamily};
+use crate::block_check::{lone_primary, CallTarget, Checked, FunctionKind, GeometryFamily, Written};
 use crate::errors::{Cause, Origin, ParsingError, RunError};
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
@@ -293,16 +293,13 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
         }
         Rule::expression => evaluate_expression(inner_pair, state),
         Rule::arith_fun => evaluate_arithmetic_function(inner_pair, state),
-        Rule::string_value => Err(annotate_error(
-            &inner_pair,
-            "expression evaluation",
-            format!(
-                "the string {} cannot be used as a number; strings only compare with == and <>",
-                inner_pair.as_str()
-            ),
-            state,
-        )
-        .at_run(Cause::Type)),
+        // The block check refuses a string beside an operator; here the place wants a number.
+        Rule::string_value => {
+            Err(
+                crate::block_check::string_as_number_error(&inner_pair, &|pair| get_error_context(pair, state))
+                    .at_run(Cause::Type),
+            )
+        }
         _ => {
             let (line_no, preview) = get_error_context(&inner_pair, state);
             Err(ParsingError::UnexpectedRule {
@@ -321,15 +318,15 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
     // String functions consume some arguments as text, so they are
     // dispatched from the raw pairs before the numeric arguments below are
     // evaluated (a string argument evaluated as a number would error).
-    let (func_upper, raw_args) = function_parts(pair, line_no, &preview)?;
-    match func_upper.as_str() {
+    let (func_upper, kind, raw_args) = function_parts(pair, line_no, &preview)?;
+    match kind {
         // Number-returning string functions (manual 4.1.4): evaluate their
         // string argument as text, not as a numeric expression.
-        "INDEX" | "RINDEX" | "MINDEX" | "MATCH" | "NUMBER" | "STRLEN" | "ISNUMBER" => {
+        FunctionKind::StringQuery => {
             return evaluate_string_query_function(&func_upper, &raw_args, state, line_no, &preview);
         }
         // String-returning functions have no meaning where a number is wanted.
-        "SPRINT" | "SUBSTR" => {
+        FunctionKind::StringValued => {
             return Err(ParsingError::with_context(
                 line_no,
                 preview,
@@ -338,7 +335,7 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
             )
             .at_run(Cause::Type));
         }
-        _ => {}
+        FunctionKind::Arithmetic => {}
     }
 
     // Numeric arguments; a string argument is a loud type error, not a
@@ -411,7 +408,7 @@ fn function_parts<'i>(
     call: Pair<'i, Rule>,
     line_no: usize,
     preview: &str,
-) -> Result<(String, Vec<Pair<'i, Rule>>), RunError> {
+) -> Result<(String, FunctionKind, Vec<Pair<'i, Rule>>), RunError> {
     let mut pairs = call.into_inner();
     let name = pairs
         .next()
@@ -422,10 +419,10 @@ fn function_parts<'i>(
         .next()
         .map(|arguments| arguments.into_inner().map(unwrap_lone_operand).collect())
         .unwrap_or_default();
-    if crate::block_check::function_call(&name, arguments.len()).is_err() {
+    let Ok(function) = crate::block_check::function_call(&name, arguments.len()) else {
         return Err(unlisted_function(&name, line_no, preview.to_string()).at_run(Cause::Internal));
-    }
-    Ok((name, arguments))
+    };
+    Ok((name, function.kind, arguments))
 }
 
 /// Evaluate an expression with the operator priorities of the Sinumerik NC
@@ -514,25 +511,13 @@ enum Operand {
     Text(String),
 }
 
-/// The operand of `primary` at `at`, if it stands alone as one side of a
-/// comparison (no prefix, no other operator). Plain expressions return None
-/// before any lookup, so only comparisons pay for the string check.
-fn lone_primary<'i>(pairs: &[Pair<'i, Rule>], at: usize) -> Option<Pair<'i, Rule>> {
-    let is_relational = |index: usize| pairs.get(index).map(|p| p.as_rule() == Rule::relational_operator);
-    let before = if at == 0 { None } else { is_relational(at - 1) };
-    let after = is_relational(at + 1);
-    if before == Some(false) || after == Some(false) || (before.is_none() && after.is_none()) {
-        return None;
-    }
-    let pair = pairs.get(at).filter(|p| p.as_rule() == Rule::primary)?;
-    pair.clone().into_inner().next()
-}
-
 /// Whether the operand of a `primary` yields a string: a literal, a STRING
 /// variable, SPRINT/SUBSTR, or one of those in parentheses.
 fn primary_is_string(operand: &Pair<Rule>, state: &State) -> bool {
+    if let Some(written) = crate::block_check::written_operand(operand) {
+        return written == Written::Text;
+    }
     match operand.as_rule() {
-        Rule::string_value => true,
         Rule::variable
             if state.ext.has_external() && state.ext.is_external(&operand.as_str().trim().to_uppercase()) =>
         {
@@ -541,10 +526,6 @@ fn primary_is_string(operand: &Pair<Rule>, state: &State) -> bool {
         Rule::variable => interpret_variable(operand.clone(), state)
             .map(|k| state.string_table.contains_key(&normalize_reserved_case(k, state)))
             .unwrap_or(false),
-        Rule::arith_fun => {
-            let name = operand.clone().into_inner().next().map(|n| n.as_str().to_uppercase());
-            matches!(name.as_deref(), Some("SPRINT") | Some("SUBSTR"))
-        }
         Rule::expression => expression_is_string(operand, state),
         _ => false,
     }
@@ -1525,16 +1506,15 @@ pub(crate) fn check_block(block: &Pair<Rule>, state: &State) -> Result<Checked, 
 
 /// `FGROUP(<axes>)` (manual 3.7.1): the comma-separated channel axes the path
 /// feed refers to, uppercased, or `""` for `FGROUP()` (the machine-data
-/// default). `None` when the call is not FGROUP. Every argument must be a
-/// configured axis name: FGROUP takes channel axis names only.
-fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, RunError> {
-    let parts = call_parts(call);
-    // Bare `FGROUP` without parentheses is not the predefined procedure.
-    if !crate::block_check::is_fgroup(&parts) {
-        return Ok(None);
-    }
+/// default). Every argument must be a configured axis name: FGROUP takes
+/// channel axis names only.
+fn interpret_fgroup(parts: &CallParts, state: &State) -> Result<String, RunError> {
     let mut axes: Vec<String> = Vec::new();
-    for argument in parts.arguments.into_iter().flat_map(|arguments| arguments.into_inner()) {
+    for argument in parts
+        .arguments
+        .iter()
+        .flat_map(|arguments| arguments.clone().into_inner())
+    {
         let axis = argument.as_str().trim().to_uppercase();
         if !is_channel_axis(&axis, state) {
             let (line_no, preview) = get_error_context(&argument, state);
@@ -1548,24 +1528,20 @@ fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, 
         }
         axes.push(axis);
     }
-    Ok(Some(axes.join(",")))
+    Ok(axes.join(","))
 }
 
 /// `PRESETON(<axis>, <value>, ...)` and `PRESETONS` (manual 4.8.5): the new
-/// actual value of each named axis, in pairs. `None` when the call is neither.
+/// actual value of each named axis, in pairs.
 /// The axis does not move; later absolute and incremental values start from
 /// the new value.
-fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(String, f64)>>, RunError> {
-    let parts = call_parts(call);
+fn interpret_preset(call: &Pair<Rule>, parts: &CallParts, state: &mut State) -> Result<Vec<(String, f64)>, RunError> {
     let name = parts.name.as_str();
-    if !crate::block_check::is_preset(&parts) {
-        return Ok(None);
-    }
     // The block check has refused a decorated call, omitted arguments and an odd count.
     let arguments: Vec<Pair<Rule>> = parts
         .arguments
-        .into_iter()
-        .flat_map(|arguments| arguments.into_inner())
+        .iter()
+        .flat_map(|arguments| arguments.clone().into_inner())
         .collect();
     let mut presets = Vec::new();
     for pair in arguments.chunks(2) {
@@ -1591,7 +1567,7 @@ fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(
         }
         presets.push((axis, evaluate_call_number(&pair[1], state)?));
     }
-    Ok(Some(presets))
+    Ok(presets)
 }
 
 /// The output key of an `FGREF[<axis>]` assignment target, `None` when the
@@ -1694,14 +1670,14 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
     let rhs_is_string = matches!(expression_pair.as_rule(), Rule::string_value | Rule::string_expression)
         || (expression_pair.as_rule() == Rule::expression && expression_is_string(&expression_pair, state));
     if rhs_is_string {
+        // The block check refuses text as written; a STRING variable is known only here.
         if let Some((name, _)) = external_target(&variable_pair, state)? {
-            return Err(ParsingError::with_context(
-                element_line_no,
-                element_preview,
-                "external variable".to_string(),
-                format!("'{name}' is an external variable; a string cannot be assigned to it"),
-            )
-            .at_run(Cause::Type));
+            return Err(
+                crate::block_check::string_to_served_error(&variable_pair, &name, &|pair| {
+                    get_error_context(pair, state)
+                })
+                .at_run(Cause::Type),
+            );
         }
         let text = evaluate_string(expression_pair.clone(), state)?;
         // STRING[<index>] = <one char>: write a single character into a string
@@ -1841,17 +1817,12 @@ fn interpret_string_char_write(
 
     // Single-character access is only allowed for user-defined variables, not
     // system variables (manual 4.1.4.8; a real control raises alarm 12620).
+    // The block check refuses text as written; a STRING variable is known only here.
     if name_pair.as_rule() == Rule::nc_variable {
-        return Err(ParsingError::with_context(
-            line_no,
-            preview,
-            "single-character string write".to_string(),
-            format!(
-                "'{}' is a system variable; single-character write is only allowed for user-defined variables",
-                name_pair.as_str().to_uppercase()
-            ),
-        )
-        .at_run(Cause::Type));
+        return Err(
+            crate::block_check::system_variable_character_error(&name_pair, &|pair| get_error_context(pair, state))
+                .at_run(Cause::Type),
+        );
     }
     let key = normalize_reserved_case(interpret_identifier(name_pair)?, state);
 
@@ -2074,7 +2045,7 @@ fn parse_nc_number(s: &str) -> Option<f64> {
 /// String-returning functions (manual 4.1.4): SPRINT and SUBSTR.
 fn evaluate_string_function(arith_fun: Pair<Rule>, state: &mut State) -> Result<String, RunError> {
     let (line_no, preview) = get_error_context(&arith_fun, state);
-    let (name, raw_args) = function_parts(arith_fun, line_no, &preview)?;
+    let (name, _, raw_args) = function_parts(arith_fun, line_no, &preview)?;
     match name.as_str() {
         "SPRINT" => evaluate_sprint(&raw_args, state, line_no, &preview),
         "SUBSTR" => evaluate_substr(&raw_args, state, line_no, &preview),
@@ -2345,10 +2316,8 @@ fn arg_is_string(arg: &Pair<Rule>, state: &State) -> bool {
 /// Evaluate a function argument that must be numeric; a quoted-string argument
 /// is a loud type error rather than a silent 0.
 fn eval_number_arg(arg: &Pair<Rule>, state: &mut State, line_no: usize, preview: &str) -> Result<f64, RunError> {
-    if matches!(
-        arg.as_rule(),
-        Rule::string | Rule::string_value | Rule::string_expression
-    ) {
+    // The block check refuses text for an arithmetic function; the other functions take it by position.
+    if crate::block_check::written_as_text(arg) {
         return Err(ParsingError::with_context(
             line_no,
             preview.to_string(),
@@ -2811,14 +2780,7 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
         if !state.ext.frames.is_empty() {
             if let Some(base) = declared_base(&pair, state) {
                 if state.ext.is_external(&base.to_uppercase()) {
-                    let (line_no, preview) = get_error_context(&pair, state);
-                    return Err(ParsingError::with_context(
-                        line_no,
-                        preview,
-                        "definition".to_string(),
-                        format!("'{base}' is an external variable; the program cannot define a variable of that name"),
-                    )
-                    .at_run(Cause::Provider));
+                    return Err(unchecked(&pair, "a definition of a served variable", state).at_run(Cause::Internal));
                 }
                 state.declare_local(&base);
             }
@@ -2835,11 +2797,13 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                     if state.is_axis(&name) {
                         return Err(ParsingError::AxisUsedAsVariable { name, line_no, preview }.at_run(Cause::Machine));
                     } else if state.is_block_address(&name) {
-                        return Err(
-                            ParsingError::ReservedNameUsedAsVariable { name, line_no, preview }.at_run(Cause::Machine)
-                        );
+                        return Err(unchecked(&pair, "a definition of a block address", state).at_run(Cause::Internal));
                     }
                 }
+                let item = pair.clone();
+                let definition_value_error = |name: &str| {
+                    crate::block_check::definition_value_error(&item, name, is_string, &|_| (line_no, preview.clone()))
+                };
                 let declaring = std::mem::replace(&mut state.declaring, true);
                 let res = interpret_assignment(pair, state);
                 state.declaring = declaring;
@@ -2852,38 +2816,19 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                     }
                     .at_run(Cause::Machine));
                 } else if state.is_block_address(res.0.as_str()) {
-                    return Err(ParsingError::ReservedNameUsedAsVariable {
-                        name: res.0,
-                        line_no,
-                        preview,
-                    }
-                    .at_run(Cause::Machine));
+                    return Err(unchecked(&item, "a definition of a block address", state).at_run(Cause::Internal));
                 }
                 match res.1 {
                     Some(value) => {
+                        // The block check refuses a value written as the other kind; a variable read is known only here.
                         if is_string {
-                            return Err(ParsingError::with_context(
-                                line_no,
-                                preview,
-                                "interpret_definition".to_string(),
-                                format!("DEF STRING variable '{}' initialized with a number", res.0),
-                            )
-                            .at_run(Cause::Type));
+                            return Err(definition_value_error(&res.0).at_run(Cause::Type));
                         }
                         output.record_variable_change(&res.0, value);
                     }
                     None => {
                         if !is_string {
-                            return Err(ParsingError::with_context(
-                                line_no,
-                                preview,
-                                "interpret_definition".to_string(),
-                                format!(
-                                    "numeric variable '{}' initialized with a string (declare it DEF STRING[n])",
-                                    res.0
-                                ),
-                            )
-                            .at_run(Cause::Type));
+                            return Err(definition_value_error(&res.0).at_run(Cause::Type));
                         }
                     }
                 }
@@ -2897,7 +2842,7 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
             }
             Rule::variable => {
                 let (line_no, preview) = get_error_context(&pair, state);
-                let key = interpret_variable(pair, state)?;
+                let key = interpret_variable(pair.clone(), state)?;
                 if state.is_axis(&key) {
                     return Err(ParsingError::AxisUsedAsVariable {
                         name: key,
@@ -2906,12 +2851,7 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                     }
                     .at_run(Cause::Machine));
                 } else if state.is_block_address(&key) {
-                    return Err(ParsingError::ReservedNameUsedAsVariable {
-                        name: key,
-                        line_no,
-                        preview,
-                    }
-                    .at_run(Cause::Machine));
+                    return Err(unchecked(&pair, "a definition of a block address", state).at_run(Cause::Internal));
                 }
                 if is_string {
                     state.string_table.insert(key.clone(), String::new());
@@ -2931,7 +2871,7 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
             Rule::data_type => {
                 // Numeric types (INT/REAL/BOOL) are all treated as f64;
                 // STRING[n] routes the declared names to the string table.
-                is_string = pair.as_str().to_uppercase().starts_with("STRING");
+                is_string = crate::block_check::is_string_type(&pair);
                 declared = crate::state::VarType::from_data_type(pair.as_str());
             }
             _ => Err(ParsingError::UnexpectedRule {
@@ -3152,21 +3092,21 @@ fn interpret_statement_loop(
         }
     }
 }
+/// A FOR counter that a STRING variable or function initializes.
+pub(crate) fn for_counter_string_error(assignment: &Pair<Rule>, name: &str, state: &State) -> RunError {
+    crate::block_check::for_counter_string_error(assignment, name, &|pair| get_error_context(pair, state))
+        .at_run(Cause::Type)
+}
+
 fn interpret_statement_for(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut pairs = structure_parts(element).into_iter();
 
     // Parse and execute the assignment statement
     let assignment = pairs.next().expect("Expected an assignment, got none");
-    let (assign_line_no, assign_preview) = get_error_context(&assignment, state);
-    let (variable_name, initial_value) = interpret_assignment(assignment, state)?;
+    let (variable_name, initial_value) = interpret_assignment(assignment.clone(), state)?;
+    // The block check refuses text as written; a STRING variable is known only here.
     let Some(initial_value) = initial_value else {
-        return Err(ParsingError::with_context(
-            assign_line_no,
-            assign_preview,
-            "FOR statement".to_string(),
-            format!("FOR counter '{variable_name}' cannot be initialized with a string"),
-        )
-        .at_run(Cause::Type));
+        return Err(for_counter_string_error(&assignment, &variable_name, state));
     };
     output.record_variable_change(&variable_name, initial_value);
 
@@ -3506,12 +3446,15 @@ fn interpret_statement(
         match statement.as_rule() {
             Rule::non_returning_function_call => {
                 let (line_no, _) = get_error_context(&statement, state);
-                if let Some(axes) = interpret_fgroup(&statement, state)? {
+                let call = call_parts(&statement);
+                let target = with_registry(state, |registry| crate::block_check::call_target(&call, registry));
+                if target == CallTarget::Fgroup {
+                    let axes = interpret_fgroup(&call, state)?;
                     last.insert(crate::output::intern_column(FGROUP_COLUMN), Value::Str(axes));
                     continue;
                 }
-                if let Some(presets) = interpret_preset(&statement, state)? {
-                    for (axis, value) in presets {
+                if target == CallTarget::Preset {
+                    for (axis, value) in interpret_preset(&statement, &call, state)? {
                         let Some((ColKind::Axis, skey)) = state.resolve_output_key(&axis) else {
                             continue;
                         };
@@ -3528,7 +3471,6 @@ fn interpret_statement(
                     );
                     continue;
                 }
-                let call = call_parts(&statement);
                 let repetitions = match call.repetitions.clone() {
                     Some(pair) => Some(call_repetition_count(pair, state)?),
                     None => None,
@@ -3543,25 +3485,21 @@ fn interpret_statement(
                 if let Some(count) = repetitions {
                     last.insert(crate::output::CALL_REPETITIONS_COLUMN, Value::Float(count as f64));
                 }
-                if state.ext.active() {
-                    let name = call.name.clone();
-                    if !state.ext.subprograms.contains_key(&name) {
-                        if state.ext.stop_on_setal && name == "SETAL" {
-                            return Err(annotate_error(
-                                &statement,
-                                "alarm",
-                                format!("the program raised an alarm: {}", statement.as_str().trim()),
-                                state,
-                            )
-                            .at_run(Cause::Alarm));
-                        }
-                    } else {
-                        // The call stays visible as a marker row ahead of the
-                        // rows its body produces.
-                        last.insert("non_returning_function_call", Value::Str(call.text.trim().to_string()));
-                        call_subprogram(&statement, call, repetitions.unwrap_or(1), checked, output, state)?;
-                        continue;
-                    }
+                if target == CallTarget::Subprogram {
+                    // The call stays visible as a marker row ahead of the
+                    // rows its body produces.
+                    last.insert("non_returning_function_call", Value::Str(call.text.trim().to_string()));
+                    call_subprogram(&statement, call, repetitions.unwrap_or(1), checked, output, state)?;
+                    continue;
+                }
+                if state.ext.stop_on_setal && call.name == "SETAL" {
+                    return Err(annotate_error(
+                        &statement,
+                        "alarm",
+                        format!("the program raised an alarm: {}", statement.as_str().trim()),
+                        state,
+                    )
+                    .at_run(Cause::Alarm));
                 }
                 let value = call.text;
                 // Keyword-shaped G commands (POLY, BSPLINE, SOFT, CP, ...) parse

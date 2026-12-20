@@ -72,6 +72,25 @@ released to PyPI.
   supplied, ...) is checked before the values of the block are evaluated, so
   such a block now reports that error and not an undefined variable in the
   same block. A block that is never reached is not checked.
+  The same holds for what the text of a block and the served names decide
+  about types: a quoted string beside an arithmetic operator or as an
+  argument of an arithmetic function, a `DEF` whose value is written as the
+  other kind than its type, a `DEF` of a served variable or of a block
+  address (`PW`, `SD`, `PL`, ...), a quoted string as a `FOR` counter, as
+  the value of a served variable or as a character of a system variable.
+  The arguments of a call that reaches the output as written (`MSG(...)`, a
+  cycle that is not supplied) are not evaluated and not checked.
+
+- An omitted argument of a function (`SIN(,1)`) or of `FGROUP` is refused.
+  It was dropped, so the arguments after it moved one place forward. A call
+  of a supplied subprogram with a comma inside a string argument
+  (`FOO("a,,b",1)`) is no longer refused as an omitted argument.
+
+- An array reference with more than three indices is refused with a
+  `parse_context` error on its line. It was a `parse_error` without a line.
+
+- `required_subprograms` given as a single string raises `TypeError`. It was
+  read as a list of its letters.
 
 - A subprogram with an empty name is refused; it could not be called.
 

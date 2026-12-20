@@ -101,6 +101,11 @@ fn head_words(head: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<
                 ));
             }
             assignment_word(&counter, registry, locate)?;
+            if let Some((target, value)) = assignment_parts(&counter) {
+                if let (Some(name), Some(Written::Text)) = (plain_variable(&target), written(&value)) {
+                    return Err(for_counter_string_error(&counter, &name, locate));
+                }
+            }
         }
     }
     check_operands(head, registry, locate)
@@ -146,21 +151,23 @@ pub(crate) fn actual_position_name(pair: &Pair<Rule>) -> Option<String> {
 }
 
 /// What an assignment may put where, as far as the names decide: a frame
-/// value goes to a served variable only, a served variable takes no
-/// incremental value, and an actual position that the provider does not
-/// serve cannot be written.
+/// value goes to a served variable only, a served variable takes neither an
+/// incremental value nor text, and a system variable that the provider does
+/// not serve takes no character and no actual position.
 fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    // A frame value and an incremental value have a bracket, an actual position a dollar; most assignments have neither.
-    if !assignment.as_str().bytes().any(|byte| byte == b'(' || byte == b'$') {
+    // Each rule needs a bracket, a dollar or a quote in the text; most assignments have none.
+    if !assignment
+        .as_str()
+        .bytes()
+        .any(|byte| byte == b'(' || byte == b'$' || byte == b'"')
+    {
         return Ok(());
     }
-    let mut parts = assignment.clone().into_inner();
-    let (Some(target), Some(value)) = (parts.next(), parts.next()) else {
+    let Some((target, value)) = assignment_parts(assignment) else {
         return Ok(());
     };
-    let assigned = unwrap_lone_operand(value).as_rule();
-    let served = served_name(&target, registry);
-    match (served, assigned) {
+    let text = written(&value) == Some(Written::Text);
+    match (served_name(&target, registry), value.as_rule()) {
         (None, Rule::frame_chain) => Err(context_error(
             assignment,
             "frame assignment",
@@ -176,16 +183,24 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
             format!("'{name}' is an external variable; only a plain expression can be assigned to it"),
             locate,
         )),
-        (None, _) => match actual_position_name(&target) {
-            Some(name) => Err(context_error(
-                &target,
-                "actual-position system variable",
-                format!("{name} is a read-only actual position; it cannot be assigned"),
-                locate,
-            )),
-            None => Ok(()),
-        },
+        (Some(name), _) if text => Err(string_to_served_error(assignment, &name, locate)),
         (Some(_), _) => Ok(()),
+        (None, _) => {
+            let system_variable = (target.as_rule() == Rule::variable_array)
+                .then(|| target.clone().into_inner().next())
+                .flatten()
+                .filter(|name| name.as_rule() == Rule::nc_variable);
+            match (system_variable, actual_position_name(&target)) {
+                (Some(name), _) if text => Err(system_variable_character_error(&name, locate)),
+                (_, Some(name)) => Err(context_error(
+                    &target,
+                    "actual-position system variable",
+                    format!("{name} is a read-only actual position; it cannot be assigned"),
+                    locate,
+                )),
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -205,7 +220,8 @@ fn check_item(
             match word.as_rule() {
                 Rule::non_returning_function_call => {
                     *calls = true;
-                    call_word(&word, registry, locate)?;
+                    // A call has its own rule for what the run evaluates.
+                    return call_word(&word, registry, locate);
                 }
                 Rule::g_command => g_word(&word, locate)?,
                 Rule::g_command_numbered => {
@@ -248,6 +264,7 @@ fn check_item(
             check_operands(item, registry, locate)
         }
         Rule::definition => {
+            definition_items(item, registry, locate)?;
             assignment_words(item, registry, locate)?;
             check_operands(item, registry, locate)
         }
@@ -432,28 +449,37 @@ fn call_word(call: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(
     let parts = call_parts(call);
     let name = parts.name.as_str();
     let decorated = parts.pcall || parts.repetitions.is_some();
-    if is_fgroup(&parts) {
-        if decorated {
-            return Err(context_error(
-                call,
-                "FGROUP",
-                "FGROUP is a predefined procedure; PCALL and a repeat count do not apply".to_string(),
-                locate,
-            ));
+    let target = call_target(&parts, registry);
+    match target {
+        CallTarget::Fgroup => {
+            if decorated {
+                return Err(context_error(
+                    call,
+                    "FGROUP",
+                    "FGROUP is a predefined procedure; PCALL and a repeat count do not apply".to_string(),
+                    locate,
+                ));
+            }
+            // The arguments are axis names, which the run reads as written.
+            return omitted_argument(call, &parts, locate);
         }
-        return Ok(());
-    }
-    if is_preset(&parts) {
-        return preset_arguments(call, &parts, locate);
+        CallTarget::Preset => {
+            preset_arguments(call, &parts, locate)?;
+            return parts
+                .arguments
+                .iter()
+                .try_for_each(|arguments| check_operands(arguments, registry, locate));
+        }
+        CallTarget::Subprogram | CallTarget::Opaque => {}
     }
     if let Some(repetitions) = &parts.repetitions {
         if let Some(Err(message)) = literal_repetitions(repetitions).map(repetition_count) {
             return Err(context_error(repetitions, "subprogram call", message, locate));
         }
+        check_operands(repetitions, registry, locate)?;
     }
-    if (registry.is_subprogram)(name) {
-        // An omitted argument leaves no trace in the parse tree, so the
-        // arguments after it would bind to the wrong parameters.
+    if target == CallTarget::Subprogram {
+        // The arguments after an omitted one would bind to the wrong parameters.
         if omits_argument(&parts) {
             return Err(context_error(
                 call,
@@ -462,8 +488,12 @@ fn call_word(call: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(
                 locate,
             ));
         }
-        return Ok(());
+        return parts
+            .arguments
+            .iter()
+            .try_for_each(|arguments| check_operands(arguments, registry, locate));
     }
+    // The arguments of any other call reach the output as written and are not evaluated.
     if (registry.is_required)(name) {
         return Err(context_error(
             call,
@@ -524,21 +554,55 @@ fn call_word(call: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(
     Ok(())
 }
 
-/// Whether the call leaves an argument out (`F(,1)`, `F(1,,2)`).
+/// What a call word is. It decides what the run does with the arguments, so
+/// the executor dispatches on it and the check reads the same arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallTarget {
+    /// `FGROUP(...)`: axis names, read as written.
+    Fgroup,
+    /// `PRESETON(...)` or `PRESETONS(...)`: axis names and evaluated values.
+    Preset,
+    /// A supplied subprogram: the arguments are evaluated and bound.
+    Subprogram,
+    /// Any other name: the call reaches the output as written.
+    Opaque,
+}
+
+pub(crate) fn call_target(parts: &CallParts, registry: &Registry) -> CallTarget {
+    if is_fgroup(parts) {
+        CallTarget::Fgroup
+    } else if is_preset(parts) {
+        CallTarget::Preset
+    } else if (registry.is_subprogram)(&parts.name) {
+        CallTarget::Subprogram
+    } else {
+        CallTarget::Opaque
+    }
+}
+
+/// Whether the argument list leaves an argument out (`F(,1)`, `F(1,,2)`).
 fn omits_argument(parts: &CallParts) -> bool {
-    parts.arguments.as_ref().is_some_and(|arguments| {
-        // Commas inside a string literal separate nothing.
-        let mut quoted = false;
-        let text: String = arguments
-            .as_str()
-            .chars()
-            .filter(|&c| {
-                quoted ^= c == '"';
-                !quoted && c != '"' && !c.is_whitespace()
-            })
-            .collect();
-        text.starts_with(',') || text.contains(",,")
-    })
+    parts.arguments.as_ref().is_some_and(has_omitted_argument)
+}
+
+fn has_omitted_argument(arguments: &Pair<Rule>) -> bool {
+    arguments
+        .clone()
+        .into_inner()
+        .any(|argument| argument.as_rule() == Rule::omitted_argument)
+}
+
+/// Refuse an omitted argument of a predefined procedure or a function,
+/// which takes every argument by its position.
+fn omitted_argument(call: &Pair<Rule>, parts: &CallParts, locate: Locate) -> Result<(), ParsingError> {
+    if omits_argument(parts) {
+        return Err(omitted_argument_error(call, &parts.name, &parts.name, locate));
+    }
+    Ok(())
+}
+
+fn omitted_argument_error(at: &Pair<Rule>, context: &str, name: &str, locate: Locate) -> ParsingError {
+    context_error(at, context, format!("{name} does not take omitted arguments"), locate)
 }
 
 /// The argument list of PRESETON and PRESETONS, as far as its text decides.
@@ -552,16 +616,7 @@ fn preset_arguments(call: &Pair<Rule>, parts: &CallParts, locate: Locate) -> Res
             locate,
         ));
     }
-    // The grammar skips an omitted argument, which would shift the pairs after it.
-    let omitted = omits_argument(parts);
-    if omitted {
-        return Err(context_error(
-            call,
-            name,
-            format!("{name} does not take omitted arguments"),
-            locate,
-        ));
-    }
+    omitted_argument(call, parts, locate)?;
     let count = parts
         .arguments
         .as_ref()
@@ -608,16 +663,37 @@ pub(crate) fn m_function_number(word: &str) -> Option<u32> {
 }
 
 /// A function an expression may call.
-struct Function {
+pub(crate) struct Function {
     name: &'static str,
     /// The fewest and the most arguments it takes.
     arguments: (usize, usize),
+    pub(crate) kind: FunctionKind,
+}
+
+/// What a function takes and gives, which selects its evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FunctionKind {
+    /// Numbers in, a number out.
+    Arithmetic,
+    /// Text among the arguments, a number out.
+    StringQuery,
+    /// Text out.
+    StringValued,
 }
 
 const fn function(name: &'static str, least: usize, most: usize) -> Function {
     Function {
         name,
         arguments: (least, most),
+        kind: FunctionKind::Arithmetic,
+    }
+}
+
+const fn of_kind(kind: FunctionKind, name: &'static str, least: usize, most: usize) -> Function {
+    Function {
+        name,
+        arguments: (least, most),
+        kind,
     }
 }
 
@@ -640,15 +716,15 @@ const FUNCTIONS: &[Function] = &[
     function("BOUND", 3, 3),
     function("LN", 1, 1),
     function("EXP", 1, 1),
-    function("INDEX", 2, 2),
-    function("RINDEX", 2, 2),
-    function("MINDEX", 2, 2),
-    function("MATCH", 2, 2),
-    function("NUMBER", 1, 1),
-    function("STRLEN", 1, 1),
-    function("ISNUMBER", 1, 1),
-    function("SUBSTR", 2, 3),
-    function("SPRINT", 1, usize::MAX),
+    of_kind(FunctionKind::StringQuery, "INDEX", 2, 2),
+    of_kind(FunctionKind::StringQuery, "RINDEX", 2, 2),
+    of_kind(FunctionKind::StringQuery, "MINDEX", 2, 2),
+    of_kind(FunctionKind::StringQuery, "MATCH", 2, 2),
+    of_kind(FunctionKind::StringQuery, "NUMBER", 1, 1),
+    of_kind(FunctionKind::StringQuery, "STRLEN", 1, 1),
+    of_kind(FunctionKind::StringQuery, "ISNUMBER", 1, 1),
+    of_kind(FunctionKind::StringValued, "SUBSTR", 2, 3),
+    of_kind(FunctionKind::StringValued, "SPRINT", 1, usize::MAX),
 ];
 
 /// Each function with the fewest and the most arguments it takes.
@@ -666,18 +742,250 @@ pub(crate) enum FunctionError {
     Arity(usize),
 }
 
-/// Whether the evaluator has the function `name` (uppercase) for `actual` arguments.
-pub(crate) fn function_call(name: &str, actual: usize) -> Result<(), FunctionError> {
+/// The function `name` (uppercase) of the evaluator, when it takes `actual` arguments.
+pub(crate) fn function_call(name: &str, actual: usize) -> Result<&'static Function, FunctionError> {
     let function = FUNCTIONS
         .iter()
         .find(|function| function.name == name)
         .ok_or(FunctionError::Unknown)?;
     let (least, most) = function.arguments;
     if (least..=most).contains(&actual) {
-        Ok(())
+        Ok(function)
     } else {
         Err(FunctionError::Arity(least))
     }
+}
+
+/// What a value is, where its text says so without a declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    Text,
+    Number,
+}
+
+/// Whether an argument or a right-hand side is written as text: a quoted
+/// string or a `<<` chain.
+pub(crate) fn written_as_text(value: &Pair<Rule>) -> bool {
+    matches!(
+        value.as_rule(),
+        Rule::string | Rule::string_value | Rule::string_expression
+    )
+}
+
+/// What the value `value` (unwrapped from a lone `string_expression`) is as
+/// written. `None` when a declaration decides it: a variable read.
+pub(crate) fn written(value: &Pair<Rule>) -> Option<Written> {
+    if written_as_text(value) {
+        return Some(Written::Text);
+    }
+    if value.as_rule() != Rule::expression {
+        return None;
+    }
+    let mut parts = value.clone().into_inner();
+    match (parts.next(), parts.next()) {
+        // An operator gives a number.
+        (Some(_), Some(_)) => Some(Written::Number),
+        (Some(primary), None) if primary.as_rule() == Rule::primary => written_operand(&primary.into_inner().next()?),
+        _ => None,
+    }
+}
+
+/// [`written`] for the operand of a `primary`.
+pub(crate) fn written_operand(operand: &Pair<Rule>) -> Option<Written> {
+    match operand.as_rule() {
+        Rule::string_value => Some(Written::Text),
+        Rule::value => Some(Written::Number),
+        Rule::arith_fun => {
+            let name = operand.clone().into_inner().next()?.as_str().to_uppercase();
+            let function = FUNCTIONS.iter().find(|function| function.name == name)?;
+            Some(match function.kind {
+                FunctionKind::StringValued => Written::Text,
+                FunctionKind::Arithmetic | FunctionKind::StringQuery => Written::Number,
+            })
+        }
+        Rule::expression => written(operand),
+        _ => None,
+    }
+}
+
+/// The operand of the `primary` at `at` among the parts of an expression,
+/// if it stands alone as one side of a comparison (no prefix, no other
+/// operator). Only there may an operand be text.
+pub(crate) fn lone_primary<'i>(pairs: &[Pair<'i, Rule>], at: usize) -> Option<Pair<'i, Rule>> {
+    let is_relational = |index: usize| pairs.get(index).map(|p| p.as_rule() == Rule::relational_operator);
+    let before = if at == 0 { None } else { is_relational(at - 1) };
+    let after = is_relational(at + 1);
+    if before == Some(false) || after == Some(false) || (before.is_none() && after.is_none()) {
+        return None;
+    }
+    let pair = pairs.get(at).filter(|p| p.as_rule() == Rule::primary)?;
+    pair.clone().into_inner().next()
+}
+
+/// The quoted string under `operand`, through any parentheses around it alone.
+fn lone_string<'i>(operand: &Pair<'i, Rule>) -> Option<Pair<'i, Rule>> {
+    match operand.as_rule() {
+        Rule::string_value => Some(operand.clone()),
+        Rule::expression => {
+            let mut parts = operand.clone().into_inner();
+            match (parts.next(), parts.next()) {
+                (Some(primary), None) if primary.as_rule() == Rule::primary => {
+                    lone_string(&primary.into_inner().next()?)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Refuse a quoted string among the operands of `expression` that an
+/// operator takes as a number.
+fn string_operands(expression: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    if !expression.as_str().contains('"') {
+        return Ok(());
+    }
+    let parts: Vec<Pair<Rule>> = expression.clone().into_inner().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    for (at, part) in parts.iter().enumerate() {
+        if part.as_rule() != Rule::primary || lone_primary(&parts, at).is_some() {
+            continue;
+        }
+        let operand = part.clone().into_inner().next();
+        if let Some(literal) = operand.as_ref().and_then(lone_string) {
+            return Err(string_as_number_error(&literal, locate));
+        }
+    }
+    Ok(())
+}
+
+/// A quoted string where the evaluator needs a number.
+pub(crate) fn string_as_number_error(literal: &Pair<Rule>, locate: Locate) -> ParsingError {
+    context_error(
+        literal,
+        "expression evaluation",
+        format!(
+            "the string {} cannot be used as a number; strings only compare with == and <>",
+            literal.as_str()
+        ),
+        locate,
+    )
+}
+
+/// Text as an argument that a function takes as a number.
+pub(crate) fn string_argument_error(argument: &Pair<Rule>, locate: Locate) -> ParsingError {
+    context_error(
+        argument,
+        "function argument",
+        format!("expected a number but got the string {}", argument.as_str()),
+        locate,
+    )
+}
+
+/// Text assigned to a variable the provider serves, which holds numbers.
+pub(crate) fn string_to_served_error(assignment: &Pair<Rule>, name: &str, locate: Locate) -> ParsingError {
+    context_error(
+        assignment,
+        "external variable",
+        format!("'{name}' is an external variable; a string cannot be assigned to it"),
+        locate,
+    )
+}
+
+/// Text written into an element of a system variable (manual 4.1.4.8; a real control raises alarm 12620).
+pub(crate) fn system_variable_character_error(name: &Pair<Rule>, locate: Locate) -> ParsingError {
+    context_error(
+        name,
+        "single-character string write",
+        format!(
+            "'{}' is a system variable; single-character write is only allowed for user-defined variables",
+            name.as_str().to_uppercase()
+        ),
+        locate,
+    )
+}
+
+/// A variable defined with a value of the other kind than its type.
+pub(crate) fn definition_value_error(item: &Pair<Rule>, name: &str, is_string: bool, locate: Locate) -> ParsingError {
+    let message = if is_string {
+        format!("DEF STRING variable '{name}' initialized with a number")
+    } else {
+        format!("numeric variable '{name}' initialized with a string (declare it DEF STRING[n])")
+    };
+    context_error(item, "interpret_definition", message, locate)
+}
+
+/// A FOR counter that starts as text.
+pub(crate) fn for_counter_string_error(assignment: &Pair<Rule>, name: &str, locate: Locate) -> ParsingError {
+    context_error(
+        assignment,
+        "FOR statement",
+        format!("FOR counter '{name}' cannot be initialized with a string"),
+        locate,
+    )
+}
+
+/// The target and the value of an assignment, the value unwrapped from a lone `string_expression`.
+fn assignment_parts<'i>(assignment: &Pair<'i, Rule>) -> Option<(Pair<'i, Rule>, Pair<'i, Rule>)> {
+    let mut parts = assignment.clone().into_inner();
+    Some((parts.next()?, unwrap_lone_operand(parts.next()?)))
+}
+
+/// The key of a plain variable an assignment or a definition names.
+fn plain_variable(target: &Pair<Rule>) -> Option<String> {
+    (target.as_rule() == Rule::variable).then(|| target.as_str().trim().to_uppercase())
+}
+
+/// The names a definition may not declare and the values it may not give,
+/// as far as its text and the served names decide.
+fn definition_items(definition: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
+    let mut is_string = false;
+    for item in definition.clone().into_inner() {
+        let target = match item.as_rule() {
+            Rule::data_type => {
+                is_string = is_string_type(&item);
+                continue;
+            }
+            Rule::assignment | Rule::assignment_multi => item.clone().into_inner().next(),
+            Rule::variable | Rule::variable_array => Some(item.clone()),
+            _ => None,
+        };
+        let Some(target) = target else { continue };
+        if let Some(name) = served_name(&target, registry) {
+            return Err(context_error(
+                &item,
+                "definition",
+                format!("'{name}' is an external variable; the program cannot define a variable of that name"),
+                locate,
+            ));
+        }
+        let declared = match target.as_rule() {
+            Rule::variable_single_char => Some(target.as_str().to_uppercase()),
+            _ => plain_variable(&target),
+        };
+        // The addresses are those of the language, not of a machine.
+        if let Some(name) = declared.filter(|name| crate::state::BLOCK_ADDRESSES.contains(&name.as_str())) {
+            let (line_no, preview) = locate(&item);
+            return Err(ParsingError::ReservedNameUsedAsVariable { name, line_no, preview });
+        }
+        let Some(name) = plain_variable(&target) else { continue };
+        if item.as_rule() != Rule::assignment {
+            continue;
+        }
+        let given = assignment_parts(&item).and_then(|(_, value)| written(&value));
+        let wanted = if is_string { Written::Text } else { Written::Number };
+        if given.is_some_and(|given| given != wanted) {
+            return Err(definition_value_error(&item, &name, is_string, locate));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `data_type` declares STRING variables.
+pub(crate) fn is_string_type(data_type: &Pair<Rule>) -> bool {
+    data_type.as_str().to_uppercase().starts_with("STRING")
 }
 
 /// The most indices a variable of the program has (manual 4.1.1.1).
@@ -687,13 +995,34 @@ pub(crate) const MAX_INDICES: usize = 3;
 /// evaluator does not have or with the wrong number of arguments, a read of
 /// FGREF, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
 pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    // Both need a bracket; most words have none.
-    if !pair.as_str().bytes().any(|byte| byte == b'(' || byte == b'[') {
+    // Each rule needs a bracket or a quote; most words have none.
+    if !pair
+        .as_str()
+        .bytes()
+        .any(|byte| byte == b'(' || byte == b'[' || byte == b'"')
+    {
         return Ok(());
+    }
+    // The walk below starts under `pair`.
+    if pair.as_rule() == Rule::expression {
+        string_operands(pair, locate)?;
     }
     for operand in pair.clone().descendants() {
         match operand.as_rule() {
+            Rule::expression => string_operands(&operand, locate)?,
             Rule::arith_fun => function_word(&operand, locate)?,
+            Rule::frame_term => {
+                let mut parts = operand.clone().into_inner();
+                let name = parts.next().map_or("", |name| name.as_str());
+                if parts.next().as_ref().is_some_and(has_omitted_argument) {
+                    return Err(omitted_argument_error(
+                        &operand,
+                        "frame value",
+                        &name.to_uppercase(),
+                        locate,
+                    ));
+                }
+            }
             Rule::variable_array => {
                 let indices = operand
                     .clone()
@@ -701,10 +1030,12 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                     .nth(1)
                     .map_or(0, |indices| indices.into_inner().count());
                 if indices > MAX_INDICES && served_name(&operand, registry).is_none() {
-                    // Without a location, as before the check held this rule.
-                    return Err(ParsingError::ParseError {
-                        message: "Invalid number of indices for variable array".to_string(),
-                    });
+                    return Err(context_error(
+                        &operand,
+                        "array reference",
+                        "Invalid number of indices for variable array".to_string(),
+                        locate,
+                    ));
                 }
             }
             Rule::primary => {
@@ -731,10 +1062,26 @@ fn function_word(call: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> 
     let Some(name) = parts.next() else {
         return Ok(());
     };
-    let actual = parts.next().map_or(0, |arguments| arguments.into_inner().count());
+    let arguments = parts.next();
     let upper = name.as_str().to_uppercase();
+    if arguments.as_ref().is_some_and(has_omitted_argument) {
+        return Err(omitted_argument_error(call, "expression", &upper, locate));
+    }
+    let actual = arguments
+        .as_ref()
+        .map_or(0, |arguments| arguments.clone().into_inner().count());
     match function_call(&upper, actual) {
-        Ok(()) => Ok(()),
+        Ok(function) => {
+            let text = (function.kind == FunctionKind::Arithmetic)
+                .then(|| arguments.into_iter().flat_map(|arguments| arguments.into_inner()))
+                .and_then(|mut arguments| {
+                    arguments.find(|argument| written_as_text(&unwrap_lone_operand(argument.clone())))
+                });
+            match text {
+                Some(argument) => Err(string_argument_error(&unwrap_lone_operand(argument), locate)),
+                None => Ok(()),
+            }
+        }
         Err(FunctionError::Unknown) => Err(context_error(
             call,
             "expression",
