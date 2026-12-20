@@ -454,18 +454,8 @@ pub(crate) fn interpret_source(
 
     let file = NCParser::parse(Rule::file, input)
         .map_err(|e| {
-            let (line, col) = match &e.line_col {
-                pest::error::LineColLocation::Pos(pos) => *pos,
-                pest::error::LineColLocation::Span(start, _) => *start,
-            };
-            let preview = state.get_line(line).unwrap_or("(could not retrieve line)").to_string();
-            ParsingError::ParsingContext {
-                line_no: line,
-                column: Some(col),
-                preview,
-                context: "initial file parsing".to_string(),
-                message: describe_parse_error(&e),
-            }
+            let line = error_position(&e).0;
+            syntax_error(&e, line, state.get_line(line), "initial file parsing")
         })?
         .next()
         .ok_or_else(|| ParsingError::ParseError {
@@ -491,11 +481,55 @@ pub(crate) fn interpret_source(
     }
 }
 
+/// The 1-based (line, column) where a pest parse error starts.
+pub(crate) fn error_position(error: &pest::error::Error<Rule>) -> (usize, usize) {
+    match &error.line_col {
+        pest::error::LineColLocation::Pos(pos) => *pos,
+        pest::error::LineColLocation::Span(start, _) => *start,
+    }
+}
+
+/// The `parse_context` error for a pest parse error on source line `line_no`,
+/// whose text is `line`. Every grammar entry point reports through here, so
+/// the preview and the details are built in one place.
+pub(crate) fn syntax_error(
+    error: &pest::error::Error<Rule>,
+    line_no: usize,
+    line: Option<&str>,
+    context: &str,
+) -> ParsingError {
+    ParsingError::ParsingContext {
+        line_no,
+        column: Some(error_position(error).1),
+        preview: line.unwrap_or("(could not retrieve line)").to_string(),
+        context: context.to_string(),
+        message: syntax_message(error, line),
+    }
+}
+
+/// The details of a pest parse error on a line whose text is `line`.
+pub(crate) fn syntax_message(error: &pest::error::Error<Rule>, line: Option<&str>) -> String {
+    let message = describe_parse_error(error);
+    match line.and_then(byte_order_mark_note) {
+        Some(note) => format!("{message}. {note}"),
+        None => message,
+    }
+}
+
+/// Names a U+FEFF in `line`: it has zero width, so the line looks valid when shown (#141).
+pub(crate) fn byte_order_mark_note(line: &str) -> Option<String> {
+    let column = line.chars().position(|c| c == '\u{FEFF}')? + 1;
+    Some(format!(
+        "The line holds a byte order mark (U+FEFF) at column {column}, a character that is not displayed. \
+         Only one mark at the very start of the text is skipped"
+    ))
+}
+
 /// Turn a pest parse error into a human message: the expected-rule set is
 /// mapped to user-facing phrasing and deduplicated (all sixty G-group rules
 /// collapse into one "a G code" entry) instead of leaking grammar-internal
 /// rule names like `gg08_work_offset`.
-pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
+fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
     use pest::error::ErrorVariant;
     // `X1 ELSE X2` fails deep inside the statement rules ("expected a
     // number" for the E of ELSE); the misplaced keyword is the real cause.

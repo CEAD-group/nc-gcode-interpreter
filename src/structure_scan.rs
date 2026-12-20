@@ -55,7 +55,31 @@ impl Structure {
 pub fn check_structures(input: &str) -> Result<ProgramShape, ParsingError> {
     // A closer after other content (`X1 ENDIF`) is invisible to the
     // first-word scan, which would blame the opener; name the closer instead.
-    scan_structures(input).map_err(|error| misplaced_keyword_error(input).unwrap_or(error))
+    // A byte order mark before the first word hides a keyword from the scan
+    // too, and the opener or closer it leaves unmatched is not the cause.
+    scan_structures(input).map_err(|error| {
+        leading_byte_order_mark_error(input)
+            .or_else(|| misplaced_keyword_error(input))
+            .unwrap_or(error)
+    })
+}
+
+/// The first line of the program that starts with a byte order mark, as a
+/// parse error that names the mark.
+fn leading_byte_order_mark_error(input: &str) -> Option<ParsingError> {
+    input.lines().enumerate().find_map(|(index, line)| {
+        let message = line
+            .trim_start()
+            .starts_with('\u{FEFF}')
+            .then(|| crate::interpreter::byte_order_mark_note(line))??;
+        Some(ParsingError::ParsingContext {
+            line_no: index + 1,
+            column: Some(line.chars().take_while(|c| c.is_whitespace()).count() + 1),
+            preview: line.to_string(),
+            context: "control structure check".to_string(),
+            message,
+        })
+    })
 }
 
 fn scan_structures(input: &str) -> Result<ProgramShape, ParsingError> {

@@ -132,13 +132,10 @@ impl ParsedBody {
             crate::structure_scan::check_structures(text).map_err(|e| e.to_string())?;
             crate::types::NCParser::parse(Rule::file, text)
                 .map_err(|e| {
-                    let line = match &e.line_col {
-                        pest::error::LineColLocation::Pos(pos) => pos.0,
-                        pest::error::LineColLocation::Span(start, _) => start.0,
-                    };
+                    let line = crate::interpreter::error_position(&e).0;
                     format!(
                         "line {line} of the subprogram does not parse: {}",
-                        crate::interpreter::describe_parse_error(&e)
+                        crate::interpreter::syntax_message(&e, text.lines().nth(line - 1))
                     )
                 })?
                 .next()
