@@ -4,6 +4,15 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Fixed
+
+- A program, subprogram or definition file that starts with a UTF-8 byte
+  order mark (U+FEFF) is read as if the mark were absent (#141). It was
+  refused with a parse error on line 1. Only one leading mark is skipped; a
+  mark anywhere else is still refused.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added

@@ -22,9 +22,16 @@ impl SourceText {
         SourceText(Arc::new(text))
     }
 
+    /// The program text, without a leading byte order mark.
     pub fn as_str(&self) -> &str {
-        (*self.0).as_ref()
+        without_byte_order_mark((*self.0).as_ref())
     }
+}
+
+/// `text` without one leading U+FEFF: editors and CAM posts write it as an
+/// encoding mark, and it is not part of the program (#141).
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
 impl std::fmt::Debug for SourceText {
@@ -949,6 +956,29 @@ mod tests {
         // execution order (line 1, then the jump target line 4).
         let table = interpret_with_line_numbers("N10 X1\nGOTOF 40\nN30 X999\nN40 X4\n");
         assert_eq!(ints(&table, "line_no"), &[Some(1), Some(4)]);
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped() {
+        for program in [
+            "G1 X10 F100\nX20\n",
+            "R1=0\nWHILE R1<1\nG1 X10 F100\nR1=R1+1\nENDWHILE\nX20\n",
+        ] {
+            let marked = format!("\u{FEFF}{program}");
+            assert_eq!(floats(&interpret(&marked), "X"), floats(&interpret(program), "X"));
+        }
+        assert!(nc_to_table(
+            "G1 X1 F100\n\u{FEFF}X2\n",
+            None,
+            None,
+            None,
+            10000,
+            false,
+            None,
+            false,
+            None
+        )
+        .is_err());
     }
 
     fn floats<'a>(table: &'a Table, name: &str) -> &'a [Option<f64>] {
