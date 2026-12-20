@@ -27,7 +27,7 @@ use crate::interpret_rules::{
     BlockFlow,
 };
 use crate::modal_groups::{classify_g_command, normalize_g_command};
-use crate::state::{ColKind, State};
+use crate::state::{ColKind, PassCounter, State};
 use crate::types::{NCParser, Pair, Rule, Value};
 use pest::Parser;
 use rayon::prelude::*;
@@ -579,7 +579,7 @@ fn run_lines(
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
     let mut index = 0;
-    let mut jumps_taken = 0;
+    let mut backward_jumps = PassCounter::default();
     while index < execs.len() {
         let flow = match &execs[index] {
             LineExec::Blank => BlockFlow::Continue,
@@ -594,16 +594,10 @@ fn run_lines(
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(targets, index, &request) {
                 Some(destination) => {
-                    // Only backward jumps can form cycles; bound them like
-                    // the loop statements (same >= threshold). Forward jumps
+                    // Only backward jumps can form cycles; forward jumps
                     // strictly advance and are fine in any number.
                     if destination <= index {
-                        jumps_taken += 1;
-                        if jumps_taken >= state.iteration_limit {
-                            return Err(ParsingError::LoopLimit {
-                                limit: state.iteration_limit.to_string(),
-                            });
-                        }
+                        backward_jumps.count(state, request.line_no())?;
                     }
                     index = destination;
                 }
@@ -2052,6 +2046,83 @@ M30
                 comment_texts(&run_comment_rows(program, stage1, false)),
                 with_standalone
             );
+        }
+    }
+
+    /// Run on one path with a small iteration limit, on a worker thread, so a
+    /// loop that is not counted fails the test instead of hanging it.
+    fn run_limited(program: &str, stage1: bool, vm: bool, limit: usize) -> Result<Table, ParsingError> {
+        std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+        std::env::set_var("NC_VM", if vm { "1" } else { "0" });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let source = program.to_string();
+        std::thread::spawn(move || {
+            let result = nc_to_table(&source, None, None, None, limit, false, None, false, None);
+            let _ = sender.send(result.map(|(table, _)| table));
+        });
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(60));
+        std::env::remove_var("NC_STAGE1");
+        std::env::remove_var("NC_VM");
+        result.unwrap_or_else(|_| panic!("no result within 60 s, the iteration limit did not stop:\n{program}"))
+    }
+
+    /// Every loop form stops at the iteration limit with the same error, at
+    /// the line of the loop statement or of the backward jump, on every path.
+    #[test]
+    fn loop_limit_agrees_on_every_path() {
+        // (program, line of the error, or None for a program that must run)
+        let cases: [(&str, Option<usize>); 16] = [
+            ("FOR R1=1 TO 2\nR1=1\nENDFOR\nG1 X1 F1\n", Some(1)),
+            ("G1 F1\nFOR R1=1 TO 2\nX=R1\nR1=1\nENDFOR\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 5\nR1=R1-2\nENDFOR\n", Some(2)),
+            ("FOR R2=1 TO 3\nFOR R1=1 TO 2\nR1=1\nENDFOR\nENDFOR\n", Some(2)),
+            ("FOR R2=1 TO 3\nFOR R1=1 TO 2\nR2=1\nENDFOR\nENDFOR\n", Some(1)),
+            ("IF 1==1\nFOR R1=1 TO 2\nR1=1\nENDFOR\nENDIF\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 50\nX=R1\nENDFOR\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 49\nX=R1\nENDFOR\n", None),
+            ("G1 F1\nFOR R2=1 TO 40\nFOR R1=1 TO 40\nX=R1\nENDFOR\nENDFOR\n", None),
+            ("R1=1\nWHILE R1<2\nR1=1\nENDWHILE\n", Some(2)),
+            ("R1=1\nWHILE R1<=49\nR1=R1+1\nENDWHILE\n", None),
+            ("G1 F1\nLOOP\nX1\nENDLOOP\n", Some(2)),
+            ("R1=1\nREPEAT\nR1=1\nUNTIL R1>1\n", Some(2)),
+            ("G1 F1\nAGAIN: X1\nGOTOB AGAIN\n", Some(3)),
+            ("G1 F1\nAGAIN: X1\nIF 1==1\nGOTOB AGAIN\nENDIF\n", Some(4)),
+            // Backward jumps are counted per pass over a loop body: 40 passes of 2 jumps each.
+            (
+                "R1=0\nWHILE R1<40\nR2=0\nBACK: R2=R2+1\nIF R2<3 GOTOB BACK\nR1=R1+1\nENDWHILE\n",
+                None,
+            ),
+        ];
+        let _guard = env_lock();
+        for (program, error_line) in cases {
+            let mut reference: Option<Table> = None;
+            for min_bytes in ["0", "18446744073709551615"] {
+                std::env::set_var("NC_STREAM_MIN_BYTES", min_bytes);
+                for (stage1, vm) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let path = format!("stage1={stage1} vm={vm} min_bytes={min_bytes}, program:\n{program}");
+                    match (run_limited(program, stage1, vm, 50), error_line) {
+                        (
+                            Err(ParsingError::LoopLimit {
+                                limit,
+                                line_no,
+                                preview,
+                            }),
+                            Some(expected),
+                        ) => {
+                            assert_eq!(limit, "50", "{path}");
+                            assert_eq!(line_no, expected, "{path}");
+                            assert_eq!(Some(preview.as_str()), program.lines().nth(expected - 1), "{path}");
+                        }
+                        (Ok(table), None) => match &reference {
+                            Some(first) => assert_eq!(sorted_columns(first), sorted_columns(&table), "{path}"),
+                            None => reference = Some(table),
+                        },
+                        (Ok(_), Some(_)) => panic!("ran to the end, expected a loop limit: {path}"),
+                        (Err(error), _) => panic!("unexpected error {error}: {path}"),
+                    }
+                }
+                std::env::remove_var("NC_STREAM_MIN_BYTES");
+            }
         }
     }
 }

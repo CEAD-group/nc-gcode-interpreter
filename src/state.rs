@@ -1280,3 +1280,23 @@ pub struct FinalState {
     /// FGREF reference radius per axis, sorted by axis.
     pub fgref: Vec<(String, f64)>,
 }
+
+/// The one rule of `iteration_limit`: it bounds the body passes of one loop
+/// entry (WHILE, FOR, LOOP, REPEAT) and the backward jumps of one scope pass.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PassCounter(usize);
+
+impl PassCounter {
+    /// Count one pass; the pass that reaches the limit fails at `line_no`.
+    pub(crate) fn count(&mut self, state: &State, line_no: usize) -> Result<(), ParsingError> {
+        self.0 += 1;
+        if self.0 >= state.iteration_limit {
+            return Err(ParsingError::LoopLimit {
+                limit: state.iteration_limit.to_string(),
+                line_no,
+                preview: state.get_line(line_no).unwrap_or("").to_string(),
+            });
+        }
+        Ok(())
+    }
+}
