@@ -101,7 +101,8 @@ def _definition_texts(
         if isinstance(item, str):
             texts.append(item)
         elif isinstance(item, os.PathLike):
-            texts.append(Path(item).read_text())
+            # UTF-8 like the program path, which Rust reads; not the locale encoding.
+            texts.append(Path(item).read_text(encoding="utf-8"))
         else:
             texts.append(item.read())
     return texts
@@ -380,7 +381,7 @@ class GGroups:
     @classmethod
     def _load_data(cls) -> None:
         json_file = Path(__file__).parent / "ggroups.json"
-        with open(json_file) as file:
+        with open(json_file, encoding="utf-8") as file:
             g_groups = json.load(file)
             cls._g_groups = g_groups
             cls._g_group_short_names = {group["short_name"] for group in g_groups}
