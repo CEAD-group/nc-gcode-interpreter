@@ -626,6 +626,7 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::block_number => "a block number",
         Rule::frame_op | Rule::frame_kw => "a frame instruction (TRANS/ROT/...)",
         Rule::m_command => "an M code",
+        Rule::unseparated_words | Rule::call_shaped => "a word",
         Rule::g_command | Rule::g_command_numbered => "a G code",
         Rule::op_add
         | Rule::op_sub

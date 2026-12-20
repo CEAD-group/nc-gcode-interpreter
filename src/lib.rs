@@ -16,6 +16,7 @@ mod state;
 mod structure_scan;
 pub mod subprogram;
 pub mod undeclared;
+mod words;
 
 // Unstable research helpers, excluded from normal library/Python builds.
 #[cfg(feature = "bench-experiments")]

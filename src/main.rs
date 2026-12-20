@@ -20,6 +20,7 @@ mod structure_scan;
 mod subprogram;
 mod types;
 mod undeclared;
+mod words;
 
 use interpreter::nc_to_table;
 use serde_json::Value as Json;

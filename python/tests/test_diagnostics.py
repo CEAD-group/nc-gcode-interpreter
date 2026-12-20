@@ -16,17 +16,16 @@ def test_lowercase_unknown_g_code_errors():
         nc_to_dataframe("g999")
 
 
-def test_axis_word_typo_warns_but_keeps_call_semantics(capfd):
-    """Y2O (letter O typo for Y20) stays a subprogram call, but the silent
-    loss of the intended axis move is flagged on stderr."""
-    df, _state = nc_to_dataframe("G1 F1000 X10 Y2O\nX5")
-    assert df["non_returning_function_call"][0] == "Y2O"
-    assert "Y2O" in capfd.readouterr().err
+def test_axis_word_typo_is_refused():
+    """Y2O (letter O typo for Y20) is no valid name, so calling it would
+    silently lose the intended axis move (#140)."""
+    with pytest.raises(ValueError, match="The word 'Y2O' is not supported"):
+        nc_to_dataframe("G1 F1000 X10 Y2O\nX5")
 
 
-def test_call_with_arguments_does_not_warn(capfd):
-    _df, _state = nc_to_dataframe("SETAL(67037)\nX5")
-    assert "Warning" not in capfd.readouterr().err
+def test_call_with_arguments_is_kept():
+    df, _state = nc_to_dataframe("SETAL(67037)\nX5")
+    assert df["non_returning_function_call"][0] == "SETAL(67037)"
 
 
 def test_parse_errors_use_human_phrasing():

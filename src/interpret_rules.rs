@@ -1622,6 +1622,24 @@ fn reject_mixed_preset(block: &Pair<Rule>, state: &State) -> Result<(), ParsingE
     }
 }
 
+/// Refuse a call that is neither a registered subprogram, which takes
+/// precedence, nor a callable name: calling a word like N10G55 or Y2O would
+/// silently lose its commands (#140).
+fn refuse_uncallable(call: &Pair<Rule>, parts: &CallParts, state: &State) -> Result<(), ParsingError> {
+    if crate::words::is_callable_name(&parts.name) || state.ext.subprograms.contains_key(&parts.name) {
+        return Ok(());
+    }
+    let (line_no, preview) = get_error_context(call, state);
+    let used_as = crate::words::NameUse::Call;
+    Err(crate::words::invalid_name_error(
+        &parts.name,
+        parts.text.trim(),
+        used_as,
+        line_no,
+        preview,
+    ))
+}
+
 pub(crate) fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
     reject_mixed_preset(block, state)?;
     let mut first: Option<Pair<Rule>> = None;
@@ -1661,6 +1679,8 @@ pub(crate) fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<()
         if is_g_keyword {
             continue;
         }
+        // Refused here, so the first word that is no call is the one reported.
+        refuse_uncallable(&call, &parts, state)?;
         if let Some(count) = count_before.as_ref().filter(|_| first.is_none()) {
             return Err(annotate_error(
                 &count,
@@ -1882,6 +1902,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
     let variable_pair = inner_pairs
         .next()
         .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 0 })?;
+    let written = variable_pair.as_str().trim();
 
     let expression_pair = inner_pairs
         .next()
@@ -1947,7 +1968,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                 state,
             ));
         }
-        state.note_assignment(&key, element_line_no, element_column);
+        state.note_assignment(&key, written, element_line_no, element_column)?;
         state.string_table.insert(key.clone(), text);
         return Ok((key, None));
     }
@@ -2048,7 +2069,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             format!("'{key}' is a STRING variable; it cannot be assigned a number"),
         ));
     } else {
-        state.note_assignment(&key, element_line_no, element_column);
+        state.note_assignment(&key, written, element_line_no, element_column)?;
         state.symbol_table.insert(key.clone(), local_value);
     }
 
@@ -3730,15 +3751,10 @@ pub(crate) fn is_end_of_program_m_code(code: &str) -> bool {
     matches!(digits.trim_start_matches('0'), "2" | "17" | "30")
 }
 
-/// True for words that look like an axis word with a typo or a missing
-/// space: a letter directly followed by a digit, with more letters later
-/// (Y2O, X10Y20). Legitimate subprogram names rarely have this shape.
-pub(crate) fn looks_like_axis_word_typo(name: &str) -> bool {
-    let chars: Vec<char> = name.chars().collect();
-    chars.len() >= 3
-        && chars[0].is_ascii_alphabetic()
-        && chars[1].is_ascii_digit()
-        && chars[2..].iter().any(|c| c.is_ascii_alphabetic())
+/// The refusal of a grammar `unseparated_words` pair, which spans the words as written.
+fn unseparated_words_error(pair: &Pair<Rule>, state: &State) -> ParsingError {
+    let (line_no, preview) = get_error_context(pair, state);
+    crate::words::unseparated_words_error(pair.as_str(), line_no, preview)
 }
 
 fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
@@ -3757,6 +3773,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
     for statement in element.into_inner() {
         let last = output.last_mut().expect("Output vector should not be empty");
         match statement.as_rule() {
+            Rule::unseparated_words => return Err(unseparated_words_error(&statement, state)),
             Rule::non_returning_function_call => {
                 let (line_no, preview) = get_error_context(&statement, state);
                 if let Some(axes) = interpret_fgroup(&statement, state)? {
@@ -3823,7 +3840,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         continue;
                     }
                 }
-                let value = call.text;
+                let value = call.text.clone();
                 let name = call.name.as_str();
                 let decorated = call.pcall || repetitions.is_some();
                 if !value.contains('(') {
@@ -3878,17 +3895,8 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         last.insert(group, Value::Str(name.to_string()));
                         continue;
                     }
-                    // A parenless word like Y2O or X10Y20 is far more likely
-                    // a mistyped axis word than a subprogram call; the
-                    // toolpath would silently lose a move. Warn, but keep the
-                    // call semantics: only the user can tell.
-                    if looks_like_axis_word_typo(name) {
-                        crate::state::emit_warning(format_args!(
-                            "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
-                            name, line_no
-                        ));
-                    }
                 }
+                refuse_uncallable(&statement, &call, state)?;
                 if let Some(transformation) = crate::output::transformation_value(&value) {
                     last.insert(crate::output::TRANSFORMATION_COLUMN, Value::Str(transformation));
                 }
@@ -4221,6 +4229,12 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
     let kw = pairs.next().expect("frame_op must start with a frame keyword");
     let op = crate::modal_groups::normalize_g_command(kw.as_str());
     let assignments: Vec<Pair<Rule>> = pairs.collect();
+    if let Some(words) = assignments
+        .iter()
+        .find(|pair| pair.as_rule() == Rule::unseparated_words)
+    {
+        return Err(unseparated_words_error(words, state));
+    }
 
     // A frame instruction never moves the machine (State::change_frame).
     state.change_frame_as(crate::frame::FrameKind::from_keyword(&op), |state| match op.as_str() {
