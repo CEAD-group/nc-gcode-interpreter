@@ -3732,13 +3732,29 @@ pub(crate) fn is_end_of_program_m_code(code: &str) -> bool {
 
 /// True for words that look like an axis word with a typo or a missing
 /// space: a letter directly followed by a digit, with more letters later
-/// (Y2O, X10Y20). Legitimate subprogram names rarely have this shape.
+/// (Y2O, X10Y20, N10G55). A subprogram called by its name starts with two
+/// letters or an underscore and a letter (manual 4.2.1.2), so such a word is
+/// never a call; `L10` (an L subprogram number) has no later letter.
 pub(crate) fn looks_like_axis_word_typo(name: &str) -> bool {
     let chars: Vec<char> = name.chars().collect();
     chars.len() >= 3
         && chars[0].is_ascii_alphabetic()
         && chars[1].is_ascii_digit()
         && chars[2..].iter().any(|c| c.is_ascii_alphabetic())
+}
+
+/// The error for a parenless word of the [`looks_like_axis_word_typo`] shape
+/// (#140): reading it as a call would silently drop the words it holds.
+pub(crate) fn unseparated_words_error(name: &str, line_no: usize, preview: String) -> ParsingError {
+    ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("The word '{name}'"),
+        hint: "It is not a subprogram name, which starts with two letters or an underscore and a letter \
+               (manual 4.2.1.2). Separate the words with spaces (N10 G55 instead of N10G55), or correct \
+               the axis word (Y20 instead of Y2O)."
+            .to_string(),
+    }
 }
 
 fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
@@ -3878,15 +3894,10 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         last.insert(group, Value::Str(name.to_string()));
                         continue;
                     }
-                    // A parenless word like Y2O or X10Y20 is far more likely
-                    // a mistyped axis word than a subprogram call; the
-                    // toolpath would silently lose a move. Warn, but keep the
-                    // call semantics: only the user can tell.
+                    // Y2O, X10Y20 or N10G55 cannot be a call by name; calling
+                    // it would silently lose the move (#140).
                     if looks_like_axis_word_typo(name) {
-                        crate::state::emit_warning(format_args!(
-                            "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
-                            name, line_no
-                        ));
+                        return Err(unseparated_words_error(value.trim(), line_no, preview));
                     }
                 }
                 if let Some(transformation) = crate::output::transformation_value(&value) {

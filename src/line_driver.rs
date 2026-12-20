@@ -90,10 +90,10 @@ enum Word<'a> {
     /// reserved keyword, nor a word operator: a subprogram call with optional
     /// numeric arguments, stored like the grammar path's call value.
     /// `value` preserves the trailing whitespace that pest's span includes;
-    /// `typo_warn` mirrors `looks_like_axis_word_typo` and is emitted at
-    /// execution time (like the pest path, once per execution, never for
-    /// lines that are decoded but not run).
-    Call { value: &'a str, typo_warn: bool },
+    /// `refused` mirrors `looks_like_axis_word_typo`, whose error is raised
+    /// at execution time like on the pest path (never for lines that are
+    /// decoded but not run).
+    Call { value: &'a str, refused: bool },
     /// A vocabulary-known keyword or `G<digits>` command: (group, as written).
     GCommand(&'static str, &'a str),
     /// An M code, as written.
@@ -784,12 +784,16 @@ fn execute_decoded(
                     }
                 }
             }
-            Word::Call { value, typo_warn } => {
-                if *typo_warn {
-                    crate::state::emit_warning(format_args!(
-                        "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
+            Word::Call { value, refused } => {
+                if *refused {
+                    let preview = state
+                        .get_line(line.line_no)
+                        .unwrap_or("(could not retrieve line)")
+                        .to_string();
+                    return Err(crate::interpret_rules::unseparated_words_error(
                         value.trim(),
-                        line.line_no
+                        line.line_no,
+                        preview,
                     ));
                 }
                 let last = output.last_mut().expect("row was just pushed");
@@ -1381,7 +1385,7 @@ fn decode_line_inner<'a>(
                         }
                         let value = &line[word_start..ws_end];
                         i = ws_end;
-                        let typo_warn = !has_args && crate::interpret_rules::looks_like_axis_word_typo(word);
+                        let refused = !has_args && crate::interpret_rules::looks_like_axis_word_typo(word);
                         // `P=3 FOO` is a repeat count before the name, an error the grammar reports.
                         let p_before = arena[words_start..].iter().any(|w| match w {
                             Word::Assign(key, _) | Word::AssignDynamic { key, .. } => key.eq_ignore_ascii_case("P"),
@@ -1390,7 +1394,7 @@ fn decode_line_inner<'a>(
                         if p_before {
                             return DecodeResult::NeedsGrammar;
                         }
-                        arena.push(Word::Call { value, typo_warn });
+                        arena.push(Word::Call { value, refused });
                         // A repetition count or a second call after the call needs the grammar.
                         let mut rest = i;
                         skip_ws(&mut rest);
@@ -1613,8 +1617,6 @@ mod tests {
             "N53 MATERIAL_UPDATE\nN37 EXTRUDER_ON ;(heaters)\nX1 LAYER_CHANGE M3\nRESET_LAYERS\t;tab",
             // lowercase word is a call, uppercase single letter too
             "x100\nX100",
-            // axis-word-typo warning path (stderr only; rows must agree)
-            "Y2O\nX10Y20",
             // calls that collide with special words are not claimed
             "DEF REAL DEPTH=2.5\nX=DEPTH\nTRANS X10\nX1\nTRANS\nX2",
             // repetition counts and PCALL take the grammar
@@ -1624,6 +1626,11 @@ mod tests {
         }
         // a second call in a block: identical error on both paths
         assert_paths_agree("X1\nFOO BAR", false);
+        // words without spaces, or an axis-word typo (#140): identical error on both paths
+        assert_paths_agree("X1\nY2O", false);
+        assert_paths_agree("X1\nN10G55\nX2", false);
+        assert_paths_agree("N20G1X3 Y0 Z0", false);
+        assert_paths_agree("x1\nn10g55", false);
         // a repeat count before the name: identical error on both paths
         assert_paths_agree("X1\nP=3 FOO", false);
         // frame keyword mid-block: identical UnsupportedStatement error

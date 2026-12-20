@@ -4,6 +4,18 @@ Notable changes to **nc-gcode-interpreter**. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are git tags,
 released to PyPI.
 
+## [Unreleased]
+
+### Changed
+
+- A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
+  `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused
+  with an `unsupported_statement` error on its line when it runs (#140). It
+  was called as a subprogram with only a warning, so its words had no
+  effect. A subprogram called by its name starts with two letters or an
+  underscore and a letter (manual 4.2.1.2), so such a word cannot be a call.
+  `L10`, calls with arguments and other names are unchanged.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added
