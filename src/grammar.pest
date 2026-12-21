@@ -338,7 +338,8 @@ function_argument           = _{ string_expression }
 // WHITESPACE skipping (may be empty for ""). Its quote wrapper (string_value)
 // is compound-atomic, so leading/trailing/only-whitespace content survives.
 // It ends at the line end: a block is one line, so a string cannot continue on the next (#178).
-string                      = @{ (!("\"" | "\n" | "\r") ~ ANY)* }
+// Two end characters and no more: pest searches for one or two with memchr and tests a third at every byte.
+string                      = @{ (!("\"" | "\n") ~ ANY)* }
 
 // builtins, globally available names
 nc_variable = { "$" ~ identifier }
