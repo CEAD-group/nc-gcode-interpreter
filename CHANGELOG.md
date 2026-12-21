@@ -237,6 +237,9 @@ released to PyPI.
   (an unknown axis in `FOR ACC[Q]=1 TO 2`, an undefined variable beside
   `N10G55`). `ACC[S1]` stays a matter of the run, because a machine may
   have an axis named `S1`.
+  An error of the preceding block comes first: a motion block without a
+  feed is reported before a refusal of the next line. 0.4.5 reported a
+  second call on the next line instead.
   The arguments of a call that reaches the output as written (`MSG(...)`, a
   cycle that is not supplied) are not evaluated and not checked.
 
