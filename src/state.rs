@@ -241,6 +241,11 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
+/// The text of a line for an error message, with the one fallback for a line that is not there.
+pub(crate) fn line_preview(line: Option<&str>) -> String {
+    line.unwrap_or("(could not retrieve line)").to_string()
+}
+
 /// The name an axis is known by. Axis names are not case-sensitive and the
 /// grammar reads only ASCII names, so it is the ASCII upper case.
 pub(crate) fn canonical_axis_name(name: &str) -> String {
@@ -248,19 +253,15 @@ pub(crate) fn canonical_axis_name(name: &str) -> String {
 }
 
 impl State {
-    /// Creates a new State with the given axis identifiers and configuration.
-    ///
-    /// # Arguments
-    ///
-    /// * `axis_identifiers` - The axes by canonical name, as `resolve_axis_identifiers` gives them (e.g., ["X", "Y", "Z", "E"])
-    /// * `iteration_limit` - Maximum number of iterations for loops
-    /// * `axis_index_map` - Optional mapping of axis names to array indices (e.g., {"E": 4})
-    pub fn new(
-        axis_identifiers: Vec<String>,
-        iteration_limit: usize,
-        axis_index_map: Option<HashMap<String, usize>>,
-        allow_undefined_variables: bool,
-    ) -> Self {
+    /// The state of a run. It takes only resolved options, so a state with
+    /// an unchecked axis name, map key or loop limit cannot be built.
+    pub fn new(options: crate::interpreter::RunOptions) -> Self {
+        let crate::interpreter::ResolvedOptions {
+            axis_identifiers,
+            iteration_limit,
+            axis_index_map,
+            allow_undefined_variables,
+        } = options.into_parts();
         debug_assert!(axis_identifiers.iter().all(|axis| *axis == canonical_axis_name(axis)));
         let mut symbols: HashMap<String, f64> = HashMap::new();
         symbols.insert("TRUE".to_string(), 1.0);
@@ -443,10 +444,7 @@ impl State {
             return Ok(());
         }
         let used_as = crate::words::NameUse::Assignment;
-        let preview = self
-            .get_line(line_no)
-            .unwrap_or("(could not retrieve line)")
-            .to_string();
+        let preview = self.line_preview(line_no);
         Err(crate::words::invalid_name_error(
             base, written, used_as, line_no, preview,
         ))
@@ -623,6 +621,11 @@ impl State {
         let input = self.input.as_str();
         let end = self.line_offsets.get(line_no - 1).copied().unwrap_or(input.len());
         Some(&input[start..end])
+    }
+
+    /// The text of line `line_no` for an error message.
+    pub(crate) fn line_preview(&self, line_no: usize) -> String {
+        line_preview(self.get_line(line_no))
     }
 
     /// Checks if a given key is a valid axis identifier
@@ -1426,4 +1429,24 @@ pub struct FinalState {
     pub fgroup: Option<String>,
     /// The per-axis settings, each sorted by axis.
     pub axis_settings: AxisSettingStore,
+}
+
+/// The one rule of `iteration_limit`: it bounds the body passes of one loop
+/// entry (WHILE, FOR, LOOP, REPEAT) and the backward jumps of one scope pass.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PassCounter(usize);
+
+impl PassCounter {
+    /// Count one pass; the pass that reaches the limit fails at `line_no`.
+    pub(crate) fn count(&mut self, state: &State, line_no: usize) -> Result<(), ParsingError> {
+        self.0 += 1;
+        if self.0 >= state.iteration_limit {
+            return Err(ParsingError::LoopLimit {
+                limit: state.iteration_limit.to_string(),
+                line_no,
+                preview: state.line_preview(line_no),
+            });
+        }
+        Ok(())
+    }
 }

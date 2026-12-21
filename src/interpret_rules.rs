@@ -2,7 +2,7 @@ use crate::axis_settings::AxisSetting;
 use crate::errors::ParsingError;
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
-use crate::state::{ColKind, State};
+use crate::state::{ColKind, PassCounter, State};
 use crate::types::Pair;
 use crate::types::Rule;
 use crate::types::Value;
@@ -41,6 +41,11 @@ pub struct JumpRequest {
 }
 
 impl JumpRequest {
+    /// The line of the jump statement, where a loop limit is reported.
+    pub(crate) fn line_no(&self) -> usize {
+        self.line_no
+    }
+
     pub fn into_not_found_error(self, state: &State) -> ParsingError {
         // When the destination exists as written, "did you mean" would
         // absurdly suggest the very name the user typed; the actual problem
@@ -795,7 +800,7 @@ fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
         let (line_no, preview) = pairs
             .last()
             .map(|p| get_error_context(p, state))
-            .unwrap_or((0, "(could not retrieve line)".to_string()));
+            .unwrap_or_else(|| (0, crate::state::line_preview(None)));
         ParsingError::ParsingContext {
             line_no,
             column: None,
@@ -3548,23 +3553,19 @@ fn interpret_statement_while(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
     let condition = pairs.next().expect("Expected a pair, got none");
     let blocks = pairs.next().expect("Expected a pair, got none");
-    let mut loop_count = 0;
-    while evaluate_condition(condition.clone(), state)? && loop_count < state.iteration_limit {
-        loop_count += 1;
+    let mut passes = PassCounter::default();
+    while evaluate_condition(condition.clone(), state)? {
         match interpret_blocks(blocks.clone(), output, state)? {
             BlockFlow::Continue => {}
             // A jump leaves the loop (resolving in an enclosing scope), and
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
-    }
-    if loop_count >= state.iteration_limit {
-        return Err(ParsingError::LoopLimit {
-            limit: state.iteration_limit.to_string(),
-        });
+        passes.count(state, line_no)?;
     }
     Ok(BlockFlow::Continue)
 }
@@ -3575,20 +3576,16 @@ fn interpret_statement_loop(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
     let blocks = pairs.next().expect("Expected a pair, got none");
-    let mut loop_count = 0;
+    let mut passes = PassCounter::default();
     loop {
         match interpret_blocks(blocks.clone(), output, state)? {
             BlockFlow::Continue => {}
             other => return Ok(other),
         }
-        loop_count += 1;
-        if loop_count >= state.iteration_limit {
-            return Err(ParsingError::LoopLimit {
-                limit: state.iteration_limit.to_string(),
-            });
-        }
+        passes.count(state, line_no)?;
     }
 }
 /// Run the initial assignment of a FOR statement and return the counter's
@@ -3651,6 +3648,7 @@ fn interpret_statement_for(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
 
     // Parse and execute the assignment statement
@@ -3665,6 +3663,7 @@ fn interpret_statement_for(
     let blocks = pairs.next().expect("Expected blocks, got none");
 
     // Loop control
+    let mut passes = PassCounter::default();
     while let Some(&current_value) = state.symbol_table.get(&variable_name) {
         if current_value > end_value {
             break; // Exit loop if current value exceeds end value
@@ -3677,6 +3676,8 @@ fn interpret_statement_for(
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
+        // The body can set the counter back, so the passes are bounded too.
+        passes.count(state, line_no)?;
 
         // After parsing blocks, increment the loop control variable
         // Ensure this is done in a separate scope to avoid mutable borrow conflict
@@ -3700,6 +3701,7 @@ fn interpret_statement_repeat_until(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
     let first_pair = pairs.next().expect("Expected a pair, got none");
     let blocks;
@@ -3744,7 +3746,7 @@ fn interpret_statement_repeat_until(
         }
     }
     let condition = pairs.next().expect("Expected condition, got none");
-    let mut loop_count = 0;
+    let mut passes = PassCounter::default();
     loop {
         match interpret_blocks(blocks.clone(), output, state)? {
             BlockFlow::Continue => {}
@@ -3752,12 +3754,7 @@ fn interpret_statement_repeat_until(
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
-        loop_count += 1;
-        if loop_count >= state.iteration_limit {
-            return Err(ParsingError::LoopLimit {
-                limit: state.iteration_limit.to_string(),
-            });
-        }
+        passes.count(state, line_no)?;
         if evaluate_condition(condition.clone(), state)? {
             break;
         }
@@ -4585,11 +4582,7 @@ fn interpret_block_number(element: Pair<Rule>, output: &mut Output) {
 }
 fn get_error_context(pair: &Pair<Rule>, state: &State) -> (usize, String) {
     let (line_no, _) = pair.line_col();
-    let preview = state
-        .get_line(line_no)
-        .unwrap_or("(could not retrieve line)")
-        .to_string();
-    (line_no, preview)
+    (line_no, state.line_preview(line_no))
 }
 
 fn annotate_error(pair: &Pair<Rule>, context: &str, message: String, state: &State) -> ParsingError {
@@ -4744,23 +4737,17 @@ fn run_blocks(
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
     let mut index = 0;
-    let mut jumps_taken = 0;
+    let mut backward_jumps = PassCounter::default();
     while index < block_pairs.len() {
         match interpret_block(block_pairs[index].clone(), output, state)? {
             BlockFlow::Continue => index += 1,
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(targets, index, &request) {
                 Some(destination) => {
-                    // Only backward jumps can form cycles; bound them like the
-                    // loop statements (tripping at the same >= threshold).
-                    // Forward jumps strictly advance and are fine in any number.
+                    // Only backward jumps can form cycles; forward jumps
+                    // strictly advance and are fine in any number.
                     if destination <= index {
-                        jumps_taken += 1;
-                        if jumps_taken >= state.iteration_limit {
-                            return Err(ParsingError::LoopLimit {
-                                limit: state.iteration_limit.to_string(),
-                            });
-                        }
+                        backward_jumps.count(state, request.line_no())?;
                     }
                     index = destination;
                 }

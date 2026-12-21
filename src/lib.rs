@@ -74,10 +74,7 @@ mod python_bindings {
 
     use crate::axis_settings::AxisSetting;
     use crate::errors::{ErrorLocation, ParsingError};
-    use crate::interpreter::{
-        canonical_axis_index_map, nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows,
-        resolve_axis_identifiers, SourceText,
-    };
+    use crate::interpreter::{run_batch_stream, run_row_stream, RunOptions, SourceText};
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
     use crate::start::{StartInputs, StartState, VariableValue};
     use crate::state::FinalState;
@@ -193,22 +190,25 @@ mod python_bindings {
         })
     }
 
-    /// Check the axis settings on the calling thread, so a bad axis name or
-    /// `axis_index_map` key raises before the run starts (#170). Returns the
-    /// map as the run uses it.
-    fn checked_axis_index_map(
+    /// Resolve the run options on the calling thread, so a bad axis name,
+    /// `axis_index_map` key or `iteration_limit` raises before the run starts
+    /// (#170, #179). The worker builds its state from the returned value.
+    fn run_options(
         py: Python<'_>,
-        axis_identifiers: &Option<Vec<String>>,
-        extra_axes: &Option<Vec<String>>,
+        axis_identifiers: Option<Vec<String>>,
+        extra_axes: Option<Vec<String>>,
+        iteration_limit: usize,
         axis_index_map: Option<HashMap<String, usize>>,
-    ) -> PyResult<Option<HashMap<String, usize>>> {
-        resolve_axis_identifiers(axis_identifiers.clone(), extra_axes.clone())
-            .and_then(|axes| {
-                axis_index_map
-                    .map(|map| canonical_axis_index_map(&axes, map))
-                    .transpose()
-            })
-            .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))
+        allow_undefined_variables: bool,
+    ) -> PyResult<RunOptions> {
+        RunOptions::resolve(
+            axis_identifiers,
+            extra_axes,
+            iteration_limit,
+            axis_index_map,
+            allow_undefined_variables,
+        )
+        .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))
     }
 
     /// Render a [`FinalState`] as the Python `.state` dict:
@@ -522,24 +522,16 @@ mod python_bindings {
     fn row_stream(
         input: SourceText,
         inputs: StartInputs,
-        axis_identifiers: Option<Vec<String>>,
-        extra_axes: Option<Vec<String>>,
-        iteration_limit: usize,
-        axis_index_map: Option<HashMap<String, usize>>,
-        allow_undefined_variables: bool,
+        options: RunOptions,
         flatten_tolerance: Option<f64>,
         comment_rows: bool,
     ) -> (mpsc::Receiver<Row>, Run) {
         let (row_sender, row_receiver) = mpsc::sync_channel::<Row>(1024);
         let run: Run = Box::new(move || {
-            nc_to_row_stream_with_comment_rows(
+            run_row_stream(
                 input,
                 Some(&inputs),
-                axis_identifiers,
-                extra_axes,
-                iteration_limit,
-                axis_index_map,
-                allow_undefined_variables,
+                options,
                 flatten_tolerance,
                 comment_rows,
                 row_sender,
@@ -559,12 +551,8 @@ mod python_bindings {
         input: SourceText,
         batch_size: usize,
         inputs: StartInputs,
-        axis_identifiers: Option<Vec<String>>,
-        extra_axes: Option<Vec<String>>,
-        iteration_limit: usize,
+        options: RunOptions,
         disable_forward_fill: bool,
-        axis_index_map: Option<HashMap<String, usize>>,
-        allow_undefined_variables: bool,
         flatten_tolerance: Option<f64>,
         emit_line_no: bool,
         include_variables: bool,
@@ -633,8 +621,8 @@ mod python_bindings {
             omit_comment_rows: !comment_rows,
         };
         // Checked here, on the calling thread, so a bad name raises before the run starts.
-        extensions
-            .check()
+        let extensions = extensions
+            .checked()
             .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))?;
         // Variable-change events are a small sparse side-table sent once at the
         // end; an unbounded channel so the worker never blocks emitting them
@@ -642,15 +630,11 @@ mod python_bindings {
         let (events_sender, events_receiver) = mpsc::channel::<VariableEvents>();
 
         let run: Run = Box::new(move || {
-            nc_to_batch_stream_with(
+            run_batch_stream(
                 input,
                 Some(&inputs),
-                axis_identifiers,
-                extra_axes,
-                iteration_limit,
+                options,
                 disable_forward_fill,
-                axis_index_map,
-                allow_undefined_variables,
                 flatten_tolerance,
                 batch_size,
                 emit_line_no,
@@ -1013,18 +997,15 @@ mod python_bindings {
         // Python str's UTF-8 buffer for the run instead of copying it.
         let input = source_text(input, input_is_path)?;
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
-        let axis_index_map = checked_axis_index_map(py, &axis_identifiers, &extra_axes, axis_index_map)?;
-        let (rows, run) = row_stream(
-            input,
-            inputs,
+        let options = run_options(
+            py,
             axis_identifiers,
             extra_axes,
             iteration_limit,
             axis_index_map,
             allow_undefined_variables,
-            flatten_tolerance,
-            comment_rows,
-        );
+        )?;
+        let (rows, run) = row_stream(input, inputs, options, flatten_tolerance, comment_rows);
         NcRowIterator::new(rows, run, forward_fill, include_variables)
     }
 
@@ -1321,18 +1302,21 @@ mod python_bindings {
         // Read the program here when given a path (see nc_to_rows).
         let input = source_text(input, input_is_path)?;
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
-        let axis_index_map = checked_axis_index_map(py, &axis_identifiers, &extra_axes, axis_index_map)?;
+        let options = run_options(
+            py,
+            axis_identifiers,
+            extra_axes,
+            iteration_limit,
+            axis_index_map,
+            allow_undefined_variables,
+        )?;
         let (batch_receiver, events_receiver, run) = batch_stream(
             py,
             input,
             batch_size,
             inputs,
-            axis_identifiers,
-            extra_axes,
-            iteration_limit,
+            options,
             disable_forward_fill,
-            axis_index_map,
-            allow_undefined_variables,
             flatten_tolerance,
             include_line_numbers,
             include_variables,
@@ -1373,9 +1357,10 @@ mod python_bindings {
         let failing = |run: Run| -> Run { Box::new(move || fail(run().is_ok())) };
         let input = SourceText::from(program);
         let inputs = start_inputs(None, None, None)?;
+        let options = run_options(py, None, None, 10_000, None, false)?;
         match stream {
             "rows" => {
-                let (rows, run) = row_stream(input, inputs, None, None, 10_000, None, false, None, true);
+                let (rows, run) = row_stream(input, inputs, options, None, true);
                 Ok(Py::new(py, NcRowIterator::new(rows, failing(run), true, false)?)?.into_any())
             }
             "batches" => {
@@ -1384,11 +1369,7 @@ mod python_bindings {
                     input,
                     1,
                     inputs,
-                    None,
-                    None,
-                    10_000,
-                    false,
-                    None,
+                    options,
                     false,
                     None,
                     false,

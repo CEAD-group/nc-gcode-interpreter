@@ -109,15 +109,15 @@ pub fn nc_to_table_with(
     flatten_tolerance: Option<f64>,
     extensions: Extensions,
 ) -> Result<(Table, state::State), ParsingError> {
-    let mut state = build_state(
+    let options = RunOptions::resolve(
         axis_identifiers,
         extra_axes,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
     )?;
-    extensions.check()?;
-    state.ext = crate::subprogram::ExtState::new(extensions);
+    let mut state = State::new(options);
+    state.ext = crate::subprogram::ExtState::new(extensions.checked()?);
     // Definitions, variables and start are global: applied before the main
     // program opens its own level.
     let seed = apply_inputs(inputs, &mut state)?;
@@ -142,29 +142,77 @@ fn apply_inputs(inputs: Option<&StartInputs>, state: &mut State) -> Result<crate
     }
 }
 
-pub(crate) fn build_state(
-    axis_identifiers: Option<Vec<String>>,
-    extra_axes: Option<Vec<String>>,
+/// The options every entry point takes, checked and resolved: the axes by
+/// canonical name, `axis_index_map` keyed by them, and the loop limit. A run
+/// builds its state only from this value, so no entry point can skip a check,
+/// and a caller that starts a worker thread resolves it first and so refuses
+/// a bad option before the run starts.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    axis_identifiers: Vec<String>,
     iteration_limit: usize,
     axis_index_map: Option<HashMap<String, usize>>,
     allow_undefined_variables: bool,
-) -> Result<State, ParsingError> {
-    let axis_identifiers = resolve_axis_identifiers(axis_identifiers, extra_axes)?;
-    let axis_index_map = axis_index_map
-        .map(|map| canonical_axis_index_map(&axis_identifiers, map))
-        .transpose()?;
-    Ok(state::State::new(
-        axis_identifiers,
-        iteration_limit,
-        axis_index_map,
-        allow_undefined_variables,
-    ))
+}
+
+/// The resolved options as `State::new` stores them.
+pub(crate) struct ResolvedOptions {
+    pub axis_identifiers: Vec<String>,
+    pub iteration_limit: usize,
+    pub axis_index_map: Option<HashMap<String, usize>>,
+    pub allow_undefined_variables: bool,
+}
+
+impl RunOptions {
+    /// The parts, for `State::new` alone: nothing else may take a state's options apart.
+    pub(crate) fn into_parts(self) -> ResolvedOptions {
+        ResolvedOptions {
+            axis_identifiers: self.axis_identifiers,
+            iteration_limit: self.iteration_limit,
+            axis_index_map: self.axis_index_map,
+            allow_undefined_variables: self.allow_undefined_variables,
+        }
+    }
+
+    /// Options of a test that names its axes and its loop limit.
+    #[cfg(test)]
+    pub(crate) fn for_test(axes: &[&str], iteration_limit: usize) -> Self {
+        let axes = axes.iter().map(|axis| axis.to_string()).collect();
+        Self::resolve(Some(axes), None, iteration_limit, None, false).expect("valid test options")
+    }
+
+    /// Check the options; a bad one is an `invalid_input` error.
+    pub fn resolve(
+        axis_identifiers: Option<Vec<String>>,
+        extra_axes: Option<Vec<String>>,
+        iteration_limit: usize,
+        axis_index_map: Option<HashMap<String, usize>>,
+        allow_undefined_variables: bool,
+    ) -> Result<Self, ParsingError> {
+        // A limit of 0 would stop every loop on its first pass.
+        if iteration_limit < 1 {
+            return Err(ParsingError::InvalidInput {
+                field: "iteration_limit".to_string(),
+                message: format!("must be at least 1, got {iteration_limit}"),
+            });
+        }
+        let axis_identifiers = resolve_axis_identifiers(axis_identifiers, extra_axes)?;
+        let axis_index_map = axis_index_map
+            .map(|map| canonical_axis_index_map(&axis_identifiers, map))
+            .transpose()?;
+        Ok(RunOptions {
+            axis_identifiers,
+            iteration_limit,
+            axis_index_map,
+            allow_undefined_variables,
+        })
+    }
 }
 
 /// The axes of a run by canonical name: the override or the defaults, then
 /// the extra axes. A name whose axis is already known counts once, whatever
 /// its spelling. A name the grammar cannot read is an `invalid_input` error.
-pub(crate) fn resolve_axis_identifiers(
+fn resolve_axis_identifiers(
     axis_identifiers: Option<Vec<String>>,
     extra_axes: Option<Vec<String>>,
 ) -> Result<Vec<String>, ParsingError> {
@@ -208,7 +256,7 @@ fn is_identifier(name: &str) -> bool {
 /// `axis_index_map` keyed by canonical axis name, which is how
 /// `State::get_axis_index` looks an axis up. A key that is not an axis, or
 /// two keys that name the same axis, is an `invalid_input` error (#170).
-pub(crate) fn canonical_axis_index_map(
+fn canonical_axis_index_map(
     axis_identifiers: &[String],
     map: HashMap<String, usize>,
 ) -> Result<HashMap<String, usize>, ParsingError> {
@@ -315,13 +363,26 @@ pub fn nc_to_row_stream_with_comment_rows(
     comment_rows: bool,
     sender: std::sync::mpsc::SyncSender<Row>,
 ) -> Result<state::State, ParsingError> {
-    let mut state = build_state(
+    let options = RunOptions::resolve(
         axis_identifiers,
         extra_axes,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
     )?;
+    run_row_stream(input, inputs, options, flatten_tolerance, comment_rows, sender)
+}
+
+/// The row stream of a run whose options are resolved.
+pub(crate) fn run_row_stream(
+    input: impl Into<SourceText>,
+    inputs: Option<&StartInputs>,
+    options: RunOptions,
+    flatten_tolerance: Option<f64>,
+    comment_rows: bool,
+    sender: std::sync::mpsc::SyncSender<Row>,
+) -> Result<state::State, ParsingError> {
+    let mut state = State::new(options);
     state.ext.omit_comment_rows = !comment_rows;
     let seed = apply_inputs(inputs, &mut state)?;
     let mut output = OutputRows::stream(sender);
@@ -441,14 +502,44 @@ pub fn nc_to_batch_stream_with(
     events_sender: std::sync::mpsc::Sender<crate::output::VariableEvents>,
     extensions: Extensions,
 ) -> Result<state::State, ParsingError> {
-    let mut state = build_state(
+    let options = RunOptions::resolve(
         axis_identifiers,
         extra_axes,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
     )?;
-    extensions.check()?;
+    run_batch_stream(
+        input,
+        inputs,
+        options,
+        disable_forward_fill,
+        flatten_tolerance,
+        batch_size,
+        emit_line_no,
+        send,
+        include_variables,
+        events_sender,
+        extensions.checked()?,
+    )
+}
+
+/// The batch stream of a run whose options and extensions are checked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_batch_stream(
+    input: impl Into<SourceText>,
+    inputs: Option<&StartInputs>,
+    options: RunOptions,
+    disable_forward_fill: bool,
+    flatten_tolerance: Option<f64>,
+    batch_size: usize,
+    emit_line_no: bool,
+    send: crate::output::BatchSend,
+    include_variables: bool,
+    events_sender: std::sync::mpsc::Sender<crate::output::VariableEvents>,
+    extensions: crate::subprogram::CheckedExtensions,
+) -> Result<state::State, ParsingError> {
+    let mut state = State::new(options);
     let defer_rows = extensions.defer_rows;
     let reject_undeclared = extensions.reject_undeclared_assignments;
     let list_undeclared = extensions.include_undeclared_names || reject_undeclared;
@@ -564,7 +655,7 @@ pub(crate) fn syntax_error(
     ParsingError::ParsingContext {
         line_no,
         column: Some(error_position(error).1),
-        preview: line.unwrap_or("(could not retrieve line)").to_string(),
+        preview: state::line_preview(line),
         context: context.to_string(),
         message: syntax_message(error, line),
     }
@@ -974,7 +1065,7 @@ mod interpret_speed {
 
         // interpret + materialize into a Vec<Row> collect sink (no table build)
         let start = Instant::now();
-        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true).unwrap();
+        let mut state = State::new(RunOptions::resolve(None, extra.clone(), 10_000, aim.clone(), true).unwrap());
         let mut output = OutputRows::collect();
         interpret_file(&input, &mut state, &mut output).expect("interpret");
         let rows = output.finish().expect("finish");
@@ -1035,7 +1126,7 @@ mod tests {
         let ptr = program.as_ptr();
         let source = SourceText::from(program);
         assert_eq!(source.as_str().as_ptr(), ptr);
-        let mut state = build_state(None, None, 10000, None, false).unwrap();
+        let mut state = State::new(RunOptions::resolve(None, None, 10000, None, false).unwrap());
         state.set_source(source.clone());
         assert_eq!(state.get_line(2), Some("X10 Y="));
         assert_eq!(state.get_line(2).unwrap().as_ptr(), source.as_str()[14..].as_ptr());
