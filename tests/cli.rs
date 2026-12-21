@@ -171,3 +171,42 @@ fn definitions_variables_and_start_flags() {
     assert_eq!(cell(1, "F").parse::<f64>().unwrap(), 250.0);
     assert_eq!(cell(2, "Y").parse::<f64>().unwrap(), 7.0);
 }
+
+/// A program file that starts with a UTF-8 byte order mark runs as the same
+/// file without it (#141).
+#[test]
+fn byte_order_mark_file_runs() {
+    let dir = std::env::temp_dir().join("nc-cli-test-byte-order-mark");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let csv_of = |name: &str, prefix: &[u8]| {
+        let input = dir.join(format!("{name}.mpf"));
+        std::fs::write(&input, [prefix, b"G1 X10 F100\nX20\nM30\n"].concat()).expect("write input");
+        let status = Command::new(env!("CARGO_BIN_EXE_nc-gcode-interpreter"))
+            .arg(&input)
+            .status()
+            .expect("binary should run");
+        assert!(status.success(), "CLI exited with {status}");
+        std::fs::read_to_string(dir.join(format!("{name}.csv"))).expect("CSV output should exist")
+    };
+    let plain = csv_of("plain", b"");
+    assert_eq!(plain.lines().count(), 4, "{plain}");
+    assert_eq!(csv_of("marked", b"\xEF\xBB\xBF"), plain);
+}
+
+/// A byte order mark after the start of the file is refused, and the error
+/// names it.
+#[test]
+fn misplaced_byte_order_mark_is_named() {
+    let dir = std::env::temp_dir().join("nc-cli-test-misplaced-byte-order-mark");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let input = dir.join("program.mpf");
+    std::fs::write(&input, "G1 X10 F100\n\u{FEFF}X20\n").expect("write input");
+    let output = Command::new(env!("CARGO_BIN_EXE_nc-gcode-interpreter"))
+        .arg(&input)
+        .output()
+        .expect("binary should run");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("on line 2"), "{stderr}");
+    assert!(stderr.contains("byte order mark (U+FEFF) at column 1"), "{stderr}");
+}

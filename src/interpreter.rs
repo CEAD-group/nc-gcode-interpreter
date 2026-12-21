@@ -22,9 +22,16 @@ impl SourceText {
         SourceText(Arc::new(text))
     }
 
+    /// The program text, without a leading byte order mark.
     pub fn as_str(&self) -> &str {
-        (*self.0).as_ref()
+        without_byte_order_mark((*self.0).as_ref())
     }
+}
+
+/// `text` without one leading U+FEFF: editors and CAM posts write it as an
+/// encoding mark, and it is not part of the program (#141).
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
 impl std::fmt::Debug for SourceText {
@@ -447,18 +454,8 @@ pub(crate) fn interpret_source(
 
     let file = NCParser::parse(Rule::file, input)
         .map_err(|e| {
-            let (line, col) = match &e.line_col {
-                pest::error::LineColLocation::Pos(pos) => *pos,
-                pest::error::LineColLocation::Span(start, _) => *start,
-            };
-            let preview = state.get_line(line).unwrap_or("(could not retrieve line)").to_string();
-            ParsingError::ParsingContext {
-                line_no: line,
-                column: Some(col),
-                preview,
-                context: "initial file parsing".to_string(),
-                message: describe_parse_error(&e),
-            }
+            let line = error_position(&e).0;
+            syntax_error(&e, line, state.get_line(line), "initial file parsing")
         })?
         .next()
         .ok_or_else(|| ParsingError::ParseError {
@@ -484,11 +481,70 @@ pub(crate) fn interpret_source(
     }
 }
 
+/// The 1-based (line, column) where a pest parse error starts.
+pub(crate) fn error_position(error: &pest::error::Error<Rule>) -> (usize, usize) {
+    match &error.line_col {
+        pest::error::LineColLocation::Pos(pos) => *pos,
+        pest::error::LineColLocation::Span(start, _) => *start,
+    }
+}
+
+/// The `parse_context` error for a pest parse error on source line `line_no`,
+/// whose text is `line`. Every grammar entry point reports through here, so
+/// the preview and the details are built in one place.
+pub(crate) fn syntax_error(
+    error: &pest::error::Error<Rule>,
+    line_no: usize,
+    line: Option<&str>,
+    context: &str,
+) -> ParsingError {
+    ParsingError::ParsingContext {
+        line_no,
+        column: Some(error_position(error).1),
+        preview: line.unwrap_or("(could not retrieve line)").to_string(),
+        context: context.to_string(),
+        message: syntax_message(error, line),
+    }
+}
+
+/// The details of a pest parse error on a line whose text is `line`.
+pub(crate) fn syntax_message(error: &pest::error::Error<Rule>, line: Option<&str>) -> String {
+    let message = describe_parse_error(error);
+    match line.and_then(byte_order_mark_note) {
+        Some(note) => format!("{message}. {note}"),
+        None => message,
+    }
+}
+
+/// The 1-based column, in characters, of the first U+FEFF in the code of
+/// `line`. A mark inside a string or the comment is text and is not counted.
+pub(crate) fn code_byte_order_mark(line: &str) -> Option<usize> {
+    let mut in_string = false;
+    for (index, c) in line.chars().enumerate() {
+        match c {
+            '"' => in_string = !in_string,
+            ';' if !in_string => return None,
+            '\u{FEFF}' if !in_string => return Some(index + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Names a U+FEFF in the code of `line`: it has zero width, so the line looks valid when shown (#141).
+pub(crate) fn byte_order_mark_note(line: &str) -> Option<String> {
+    let column = code_byte_order_mark(line)?;
+    Some(format!(
+        "The line holds a byte order mark (U+FEFF) at column {column}, a character that is not displayed. \
+         Only one mark at the very start of the text is skipped"
+    ))
+}
+
 /// Turn a pest parse error into a human message: the expected-rule set is
 /// mapped to user-facing phrasing and deduplicated (all sixty G-group rules
 /// collapse into one "a G code" entry) instead of leaking grammar-internal
 /// rule names like `gg08_work_offset`.
-pub(crate) fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
+fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
     use pest::error::ErrorVariant;
     // `X1 ELSE X2` fails deep inside the statement rules ("expected a
     // number" for the E of ELSE); the misplaced keyword is the real cause.
@@ -949,6 +1005,44 @@ mod tests {
         // execution order (line 1, then the jump target line 4).
         let table = interpret_with_line_numbers("N10 X1\nGOTOF 40\nN30 X999\nN40 X4\n");
         assert_eq!(ints(&table, "line_no"), &[Some(1), Some(4)]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_counts_only_in_code() {
+        for (line, column) in [
+            ("\u{FEFF}G1", Some(1)),
+            ("N10 \u{FEFF}IF R1==1", Some(5)),
+            ("MSG(\"\u{FEFF}\") \u{FEFF}G1 X1", Some(10)),
+            ("MSG(\"a;b\") \u{FEFF}G1", Some(12)),
+            ("MSG(\"\u{FEFF}\")", None),
+            ("G1 X= ; \u{FEFF}", None),
+            ("G1 X1", None),
+        ] {
+            assert_eq!(code_byte_order_mark(line), column, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped() {
+        for program in [
+            "G1 X10 F100\nX20\n",
+            "R1=0\nWHILE R1<1\nG1 X10 F100\nR1=R1+1\nENDWHILE\nX20\n",
+        ] {
+            let marked = format!("\u{FEFF}{program}");
+            assert_eq!(floats(&interpret(&marked), "X"), floats(&interpret(program), "X"));
+        }
+        assert!(nc_to_table(
+            "G1 X1 F100\n\u{FEFF}X2\n",
+            None,
+            None,
+            None,
+            10000,
+            false,
+            None,
+            false,
+            None
+        )
+        .is_err());
     }
 
     fn floats<'a>(table: &'a Table, name: &str) -> &'a [Option<f64>] {
