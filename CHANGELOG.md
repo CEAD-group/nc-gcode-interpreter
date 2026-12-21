@@ -100,9 +100,10 @@ released to PyPI.
     subprogram is a call, and an M function mapped to a subprogram that is
     not supplied is refused.
   - Two diagnostics depend on how a block is reached and can stand on a
-    block that the run accepts, in a subprogram that a replacement calls: a
-    replaced M function beside a call, a return or a program end, and an M
-    function mapped to a subprogram that is not supplied.
+    block that the run accepts, in a subprogram that a replacement calls or
+    that is a replacement and also called by its name: a replaced M
+    function beside a call, a return or a program end, and an M function
+    mapped to a subprogram that is not supplied.
   - A null diagnostic does not say that the block runs. Values, undefined
     variables, variable types, axis names, jump destinations and the text
     of a called subprogram are checked when the block executes.
@@ -280,15 +281,16 @@ released to PyPI.
     no M function is replaced. Before, only the M function of that
     subprogram itself was left alone, so with `{6: "TC", 7: "COOL"}` an
     `M07` inside `TC` ran `COOL`. It is now an ordinary M function there.
-    A call of `COOL` by its name is an ordinary call, in which M functions
-    are replaced.
+    A call of `COOL` by its name is an ordinary call: its M functions are
+    replaced unless a replacement started a level above it.
   - The source map applies the rule to the text: no M function is replaced
-    in a subprogram that is a replacement. A subprogram that a replacement
-    calls is also called from elsewhere, or not, which the text does not
-    say, so the map reads its M functions as replaced. For such a
-    subprogram the map can show this diagnostic, or the one for an M
-    function whose subprogram is not supplied, on a block that the run
-    accepts when it comes from the replacement.
+    in a replacement subprogram that no other source names, because only a
+    replacement can reach it. In every other subprogram the text does not
+    say whether a replacement started a level above it, so the map reads
+    its M functions as replaced. There the map can show this diagnostic,
+    or the one for an M function whose subprogram is not supplied, on a
+    block that the run accepts when it comes from a replacement. The map
+    does not miss an error of the run.
 - A call with a repeat count and no axis word (`FOO P3`) is no motion block.
   Its count was taken for an axis value, so the block raised
   `feed_not_programmed` under `G1` without a feed, and it used up the

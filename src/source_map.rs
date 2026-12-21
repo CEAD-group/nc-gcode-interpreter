@@ -588,6 +588,9 @@ pub struct SourceMapper<T> {
     /// The subprogram names, upper-cased.
     registry: HashSet<String>,
     names: RunNames,
+    /// The sources that only a replacement can reach: mapped to an M function
+    /// and named in no source, so no M function is replaced in them.
+    only_replaced: Vec<bool>,
 }
 
 /// The names of a run besides its subprograms that the block check reads.
@@ -600,6 +603,28 @@ pub struct RunNames {
     pub m_function_subprograms: HashMap<u32, String>,
     /// The variables the external provider serves.
     pub external_variables: Vec<String>,
+}
+
+/// Whether `name` occurs as a name in `text`, comments and strings included,
+/// so that a call is never missed.
+fn mentions(text: &str, name: &str) -> bool {
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !is_name(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && is_name(bytes[index]) {
+            index += 1;
+        }
+        if text[start..index].eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    false
 }
 
 impl<T: AsRef<str> + Sync> SourceMapper<T> {
@@ -656,6 +681,7 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
             source_names: ordered_names,
             registry,
             names: RunNames::default(),
+            only_replaced: Vec::new(),
         })
     }
 
@@ -680,6 +706,24 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
                 .collect(),
             external_variables: upper(names.external_variables),
         };
+        let replacements: HashSet<&str> = self.names.m_function_subprograms.values().map(String::as_str).collect();
+        // A source naming itself (its PROC line, a recursive call) is reached from its own level.
+        let named_elsewhere = |name: &str| {
+            self.sources
+                .iter()
+                .zip(&self.source_names)
+                .any(|(source, source_name)| {
+                    !source_name.eq_ignore_ascii_case(name) && mentions(source.text.as_ref(), name)
+                })
+        };
+        self.only_replaced = self
+            .source_names
+            .iter()
+            .map(|name| {
+                let name = name.to_uppercase();
+                replacements.contains(name.as_str()) && !named_elsewhere(&name)
+            })
+            .collect();
         Ok(self)
     }
 
@@ -712,12 +756,11 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
         let mut words = Vec::new();
         for segment in &spec.segments {
             let source = &self.sources[segment.source];
-            // No M function is replaced in a replacement subprogram. What such a subprogram calls
-            // cannot be told from the text.
+            // In a source that only a replacement reaches, no M function is replaced. Elsewhere
+            // the text does not say whether a replacement opened the level, so the map reads
+            // M functions as replaced and never misses an error of the run.
             let replacements = &self.names.m_function_subprograms;
-            let in_replacement = replacements
-                .values()
-                .any(|name| name.eq_ignore_ascii_case(&self.source_names[segment.source]));
+            let in_replacement = self.only_replaced.get(segment.source).copied().unwrap_or(false);
             let replacement = |number: u32| replacements.get(&number).filter(|_| !in_replacement);
             let registry = &Registry {
                 is_subprogram: &|name| self.registry.contains(name),

@@ -1136,11 +1136,12 @@ def nc_source_map(
     runs: values, variable types, the axes of the machine, the text of a
     called subprogram and jump destinations are checked when it does.
     Two refusals depend on how a block is reached: in a subprogram that an M
-    function replacement calls, no M function is replaced, which the text
-    does not show. For a block there that holds a replaced M function beside
-    a call, a return or a program end, or an M function mapped to a
-    subprogram that is not supplied, the map gives the diagnostic and the
-    run accepts the block.
+    function replacement calls, or a replacement subprogram that another
+    source also names, no M function is replaced when a replacement reached
+    it, which the text does not show. For a block there that holds a
+    replaced M function beside a call, a return or a program end, or an M
+    function mapped to a subprogram that is not supplied, the map gives the
+    diagnostic and the run may accept the block.
 
     ``block_id`` numbers the main program's lines first, then each
     subprogram's lines, by upper-cased name; :func:`nc_to_batches` with

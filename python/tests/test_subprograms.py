@@ -473,6 +473,31 @@ def test_a_replacement_subprogram_called_by_its_name_is_an_ordinary_subprogram(s
     assert df["subprogram"].to_list() == [None, "COOL", "COOL"]
 
 
+@pytest.mark.parametrize("body", ["Z30\nM06 FOO\n", "Z30\nM06 M17\n", "Z30\nM08\n"])
+def test_the_map_has_the_errors_of_a_replacement_subprogram_called_by_its_name(body):
+    replacements = {
+        "subprograms": {"TC": "G0 Z50\n", "COOL": body, "FOO": "Z1\n"},
+        "m_function_subprograms": {6: "TC", 7: "COOL", 8: "MISSING"},
+    }
+    with pytest.raises(NcError) as raised:
+        nc_to_dataframe("COOL\n", **replacements)
+    blocks = nc_source_map("COOL\n", **replacements).blocks
+    flagged = blocks.filter(pl.col("diagnostic").is_not_null())
+    assert flagged["source"].to_list() == ["COOL"]
+    assert flagged["line"].to_list() == [2]
+    assert flagged["diagnostic"][0] in str(raised.value)
+
+
+def test_a_replacement_subprogram_named_only_by_itself_replaces_no_m_function():
+    # Its PROC line names it, and only a replacement reaches it, so `M07 FOO` there is valid.
+    replacements = {
+        "subprograms": {"TC": "PROC TC\nG0 Z50\nM07 FOO\nM17\n", "COOL": "G0 Z60\n", "FOO": "Z1\n"},
+        "m_function_subprograms": {6: "TC", 7: "COOL"},
+    }
+    nc_to_dataframe("M06\n", **replacements)
+    assert nc_source_map("M06\n", **replacements).blocks["diagnostic"].drop_nulls().len() == 0
+
+
 def test_keyword_g_commands_next_to_a_call_stay_g_commands():
     df, _ = nc_to_dataframe("G1 F1000 X0\nSOFT FOO\n")
     assert df["non_returning_function_call"].drop_nulls().to_list() == ["FOO"]
