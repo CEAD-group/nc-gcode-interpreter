@@ -284,8 +284,8 @@ released to PyPI.
     A call of `COOL` by its name is an ordinary call: its M functions are
     replaced unless a replacement started a level above it.
   - The source map applies the rule to the text: no M function is replaced
-    in a replacement subprogram that no other source names, because only a
-    replacement can reach it. In every other subprogram the text does not
+    in a replacement subprogram that no other source names (a comment or a
+    string counts), because only a replacement can reach it. In every other subprogram the text does not
     say whether a replacement started a level above it, so the map reads
     its M functions as replaced. There the map can show this diagnostic,
     or the one for an M function whose subprogram is not supplied, on a

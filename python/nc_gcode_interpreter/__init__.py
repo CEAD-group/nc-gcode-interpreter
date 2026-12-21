@@ -1137,7 +1137,7 @@ def nc_source_map(
     called subprogram and jump destinations are checked when it does.
     Two refusals depend on how a block is reached: in a subprogram that an M
     function replacement calls, or a replacement subprogram that another
-    source also names, no M function is replaced when a replacement reached
+    source also names (even in a comment or a string), no M function is replaced when a replacement reached
     it, which the text does not show. For a block there that holds a
     replaced M function beside a call, a return or a program end, or an M
     function mapped to a subprogram that is not supplied, the map gives the
