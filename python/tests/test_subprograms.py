@@ -457,6 +457,22 @@ def test_no_m_function_is_replaced_within_a_replacement_subprogram(stage1, monke
     assert df["subprogram"].to_list() == [None, "TC", "TC", "TC", "TC/FOO", None, "COOL"]
 
 
+@pytest.mark.parametrize("vm", ["0", "1"])
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_replacement_subprogram_called_by_its_name_is_an_ordinary_subprogram(stage1, vm, monkeypatch):
+    # Only a level that a replacement opened suspends replacement, not a call of the same file.
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    monkeypatch.setenv("NC_VM", vm)
+    replacements = {
+        "subprograms": {"TC": "G0 Z50\n", "COOL": "G0 Z60\nM06\n"},
+        "m_function_subprograms": {6: "TC", 7: "COOL"},
+    }
+    df, _ = nc_to_dataframe("COOL\n", **replacements)
+    assert df["subprogram"].to_list() == [None, "COOL", "COOL", "COOL/TC"]
+    df, _ = nc_to_dataframe("M07\n", **replacements)
+    assert df["subprogram"].to_list() == [None, "COOL", "COOL"]
+
+
 def test_keyword_g_commands_next_to_a_call_stay_g_commands():
     df, _ = nc_to_dataframe("G1 F1000 X0\nSOFT FOO\n")
     assert df["non_returning_function_call"].drop_nulls().to_list() == ["FOO"]

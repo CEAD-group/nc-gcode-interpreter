@@ -1135,10 +1135,11 @@ def nc_source_map(
     only the names it serves). A null diagnostic does not say that the block
     runs: values, variable types, the axes of the machine, the text of a
     called subprogram and jump destinations are checked when it does.
-    One refusal depends on how a block is reached: in a subprogram that an M
+    Two refusals depend on how a block is reached: in a subprogram that an M
     function replacement calls, no M function is replaced, which the text
     does not show. For a block there that holds a replaced M function beside
-    a call, a return or a program end, the map gives the diagnostic and the
+    a call, a return or a program end, or an M function mapped to a
+    subprogram that is not supplied, the map gives the diagnostic and the
     run accepts the block.
 
     ``block_id`` numbers the main program's lines first, then each

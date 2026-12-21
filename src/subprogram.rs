@@ -162,6 +162,8 @@ impl ParsedBody {
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Frame {
     pub name: String,
+    /// Opened by the replacement of an M function, not by a call of its name.
+    pub replaces_m_function: bool,
     /// Base names declared at this level (DEF and parameters).
     pub locals: HashSet<String>,
     /// Same-named outer variables a declaration displaced; restored on return.
@@ -515,13 +517,14 @@ impl crate::state::State {
     }
 
     /// Open a program level for a call: the caller's locals become invisible.
-    pub(crate) fn enter_call(&mut self, name: &str) {
+    pub(crate) fn enter_call(&mut self, name: &str, replaces_m_function: bool) {
         if let Some(caller) = self.ext.frames.last_mut() {
             caller.hidden_numbers = take_matching(&mut self.symbol_table, &caller.locals);
             caller.hidden_strings = take_matching(&mut self.string_table, &caller.locals);
         }
         self.ext.frames.push(Frame {
             name: name.to_string(),
+            replaces_m_function,
             ..Frame::default()
         });
     }

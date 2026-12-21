@@ -1058,6 +1058,7 @@ fn call_subprogram(
         repetitions,
         call_line,
         call_preview,
+        false,
         checked,
         output,
         state,
@@ -1089,7 +1090,7 @@ pub(crate) fn run_m_function_subprograms(
         };
         let preview = state.get_line(block_line).unwrap_or("").to_string();
         // The block check refuses an M function whose subprogram is not supplied.
-        run_subprogram(&name, None, 1, block_line, preview, checked, output, state)?;
+        run_subprogram(&name, None, 1, block_line, preview, true, checked, output, state)?;
     }
     Ok(())
 }
@@ -1101,6 +1102,7 @@ fn run_subprogram(
     repetitions: u32,
     call_line: usize,
     call_preview: String,
+    replaces_m_function: bool,
     _checked: Checked,
     output: &mut Output,
     state: &mut State,
@@ -1215,6 +1217,7 @@ fn run_subprogram(
             &params,
             &bound,
             call_line,
+            replaces_m_function,
             &call_error,
             output,
             state,
@@ -1237,11 +1240,12 @@ fn run_subprogram_pass(
     params: &[ProcParam],
     bound: &[BoundValue],
     call_line: usize,
+    replaces_m_function: bool,
     call_error: &dyn Fn(String) -> RunError,
     output: &mut Output,
     state: &mut State,
 ) -> Result<(), RunError> {
-    state.enter_call(name);
+    state.enter_call(name, replaces_m_function);
     for (param, value) in params.iter().zip(bound) {
         state.declare_local(&param.name);
         match value {
@@ -1495,12 +1499,11 @@ fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, Run
 }
 
 /// The subprogram that replaces the M function `number` at this point of
-/// the run. Within a replacement subprogram, and in what it calls, no M
-/// function is replaced (Basic Functions 3.17.2.1).
+/// the run. Within a level that a replacement opened, and in what it calls,
+/// no M function is replaced (Basic Functions 3.17.2.1).
 fn replacing_subprogram(number: u32, state: &State) -> Option<&String> {
     let name = state.ext.m_functions.get(&number)?;
-    let replaces = |frame: &crate::subprogram::Frame| state.ext.m_functions.values().any(|name| name == &frame.name);
-    (!state.ext.frames.iter().any(replaces)).then_some(name)
+    (!state.ext.frames.iter().any(|frame| frame.replaces_m_function)).then_some(name)
 }
 
 /// Call `check` with the names of the run, as the block check reads them.
