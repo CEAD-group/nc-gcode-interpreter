@@ -1126,11 +1126,6 @@ def nc_source_map(
     main program are mapped, with the ids a full map gives them.
     """
     program, input_is_path = _normalize_input(input)
-    served: Iterable[str] | None
-    if external_variables is None or isinstance(external_variables, (str, Iterable)):
-        served = external_variables
-    else:
-        served = external_variables.names
     return SourceMap(
         _nc_source_map(
             program,
@@ -1139,6 +1134,6 @@ def nc_source_map(
             input_is_path,
             _names(required_subprograms, "required_subprograms"),
             None if m_function_subprograms is None else dict(m_function_subprograms),
-            _names(served, "external_variables"),
+            external_variables,
         )
     )

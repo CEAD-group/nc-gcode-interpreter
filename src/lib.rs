@@ -1407,7 +1407,7 @@ mod python_bindings {
             SourceMapBatches {
                 mapper: self.mapper.clone(),
                 sources: self.sources.clone(),
-                specs: self.mapper.plan(batch_size, STREAM_CHUNK_BLOCKS).into(),
+                plan: crate::source_map::PlanCursor::new(batch_size, STREAM_CHUNK_BLOCKS),
                 mapped: std::collections::VecDeque::new(),
             }
         }
@@ -1420,8 +1420,8 @@ mod python_bindings {
     struct SourceMapBatches {
         mapper: Arc<Mapper>,
         sources: arrow_array::ArrayRef,
-        /// The chunks not mapped yet.
-        specs: std::collections::VecDeque<crate::source_map::ChunkSpec>,
+        /// Where the chunks not mapped yet start.
+        plan: crate::source_map::PlanCursor,
         /// Chunks mapped ahead, each with whether it ends its batch.
         mapped: std::collections::VecDeque<(crate::source_map::Chunk, bool)>,
     }
@@ -1438,12 +1438,12 @@ mod python_bindings {
             loop {
                 if self.mapped.is_empty() {
                     // One chunk per thread at a time bounds what is mapped ahead.
-                    let ahead = rayon::current_num_threads().max(1).min(self.specs.len());
-                    if ahead == 0 {
+                    let ahead = rayon::current_num_threads().max(1);
+                    let mapper = self.mapper.clone();
+                    let specs: Vec<_> = (0..ahead).map_while(|_| self.plan.next_spec(&mapper)).collect();
+                    if specs.is_empty() {
                         break;
                     }
-                    let specs: Vec<_> = self.specs.drain(..ahead).collect();
-                    let mapper = self.mapper.clone();
                     // No lock is held here: the mutable borrow keeps other callers out.
                     let chunks: Vec<_> = py.detach(move || {
                         specs
@@ -1463,6 +1463,11 @@ mod python_bindings {
         }
     }
 
+    /// The variable names a provider declares that it serves, for the run and the map.
+    fn provider_names(provider: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+        provider.getattr("names")?.extract()
+    }
+
     /// Scan a program and its subprograms for the source map (#163). See
     /// `nc_source_map` in the Python package.
     #[pyfunction]
@@ -1475,9 +1480,22 @@ mod python_bindings {
         input_is_path: bool,
         required_subprograms: Option<Vec<String>>,
         m_function_subprograms: Option<HashMap<u32, String>>,
-        external_variables: Option<Vec<String>>,
+        external_variables: Option<Py<PyAny>>,
         py: Python<'_>,
     ) -> PyResult<SourceMapSource> {
+        let external_variables = match external_variables.as_ref().map(|served| served.bind(py)) {
+            None => Vec::new(),
+            Some(provider) if provider.hasattr("names")? => provider_names(provider)?,
+            Some(name) if name.is_instance_of::<pyo3::types::PyString>() => {
+                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "external_variables must be a list of names, not a single string",
+                ));
+            }
+            Some(names) => names
+                .try_iter()?
+                .map(|name| name?.extract::<String>())
+                .collect::<PyResult<_>>()?,
+        };
         let main = if input_is_path {
             let text = std::fs::read_to_string(&*input)
                 .map_err(|e| PyErr::new::<PyValueError, _>(format!("Error reading input file '{}': {}", input, e)))?;
@@ -1493,7 +1511,7 @@ mod python_bindings {
         let names = crate::source_map::RunNames {
             required_subprograms: required_subprograms.unwrap_or_default(),
             m_function_subprograms: m_function_subprograms.unwrap_or_default(),
-            external_variables: external_variables.unwrap_or_default(),
+            external_variables,
         };
         let mapper = py
             .detach(move || Mapper::new(main, subprograms, lines))
@@ -1548,7 +1566,7 @@ mod python_bindings {
         // The provider declares the variable names it serves.
         let external_names = external_variables
             .as_ref()
-            .map(|provider| provider.bind(py).getattr("names")?.extract::<Vec<String>>())
+            .map(|provider| provider_names(provider.bind(py)))
             .transpose()?;
         if batch_size == 0 {
             return Err(PyErr::new::<PyValueError, _>("batch_size must be greater than 0"));

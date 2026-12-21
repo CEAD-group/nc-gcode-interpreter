@@ -361,6 +361,33 @@ def test_too_many_indices_are_refused_on_their_line():
     assert nc_source_map(program).blocks["diagnostic"][1] == "Invalid number of indices for variable array"
 
 
+class IterableProvider:
+    """A provider that can be iterated, and whose iteration does not give its names."""
+
+    names = ("PLC_VALUE",)
+
+    def __iter__(self):
+        return iter(())
+
+    def read(self, name, indices):
+        return 0.0
+
+    def write(self, name, indices, value):
+        pass
+
+
+def test_the_names_of_a_provider_are_its_names_attribute():
+    # The run reads `names`, so the map does too, also when the provider is iterable.
+    program = "DEF REAL PLC_VALUE\n"
+    diagnostic = nc_source_map(program, external_variables=IterableProvider()).blocks["diagnostic"][0]
+    assert diagnostic is not None
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(program, external_variables=IterableProvider())
+    assert diagnostic in " ".join(str(excinfo.value).split())
+    names = (name for name in ["plc_value"])
+    assert nc_source_map(program, external_variables=names).blocks["diagnostic"][0] == diagnostic
+
+
 def test_names_the_run_serves_are_not_refused():
     served = ["fgref", "$AA_IW"]
     assert nc_source_map("R1=FGREF[X]\n$AA_IW[X]=1\n", external_variables=served).blocks["diagnostic"].to_list() == [

@@ -503,6 +503,78 @@ impl ChunkSpec {
     }
 }
 
+/// Where the plan of a map stands. It makes each chunk when asked, so many
+/// small batches hold no list of the chunks to come.
+#[derive(Clone, Debug)]
+pub struct PlanCursor {
+    batch_blocks: usize,
+    chunk_blocks: usize,
+    /// The source the next chunk starts in.
+    source: usize,
+    /// The next line of that source, `None` before its first selected line.
+    line: Option<usize>,
+    /// The blocks of the current batch that earlier chunks hold.
+    in_batch: usize,
+}
+
+impl PlanCursor {
+    /// A plan of batches of `batch_blocks` blocks, each cut into chunks of at most `chunk_blocks`.
+    pub fn new(batch_blocks: usize, chunk_blocks: usize) -> Self {
+        Self {
+            batch_blocks: batch_blocks.max(1),
+            chunk_blocks: chunk_blocks.max(1),
+            source: 0,
+            line: None,
+            in_batch: 0,
+        }
+    }
+
+    /// The next chunk of `mapper` in block order, `None` after the last.
+    pub fn next_spec<T>(&mut self, mapper: &SourceMapper<T>) -> Option<ChunkSpec> {
+        let mut segments = Vec::new();
+        let mut in_chunk = 0;
+        while in_chunk < self.chunk_blocks && self.in_batch < self.batch_blocks {
+            let Some(source) = mapper.sources.get(self.source) else {
+                break;
+            };
+            let line = self.line.unwrap_or(source.selected.start);
+            if line >= source.selected.end {
+                self.source += 1;
+                self.line = None;
+                continue;
+            }
+            let room = (self.chunk_blocks - in_chunk).min(self.batch_blocks - self.in_batch);
+            let end = source.selected.end.min(line.saturating_add(room));
+            segments.push(Segment {
+                source: self.source,
+                lines: line..end,
+            });
+            in_chunk += end - line;
+            self.in_batch += end - line;
+            self.line = Some(end);
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        let ends_batch = self.in_batch == self.batch_blocks || !self.has_blocks_left(mapper);
+        self.in_batch %= self.batch_blocks;
+        Some(ChunkSpec { segments, ends_batch })
+    }
+
+    fn has_blocks_left<T>(&self, mapper: &SourceMapper<T>) -> bool {
+        let in_source = mapper
+            .sources
+            .get(self.source)
+            .is_some_and(|source| self.line.unwrap_or(source.selected.start) < source.selected.end);
+        in_source
+            || mapper
+                .sources
+                .iter()
+                .skip(self.source + 1)
+                .any(|source| !source.selected.is_empty())
+    }
+}
+
 /// A main program and its subprograms, scanned once and ready to be mapped
 /// in chunks. `T` owns or borrows a source text.
 pub struct SourceMapper<T> {
@@ -614,43 +686,9 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
 
     /// The chunks of the map in block order: batches of `batch_blocks`
     /// blocks, each cut into chunks of at most `chunk_blocks`.
-    pub fn plan(&self, batch_blocks: usize, chunk_blocks: usize) -> Vec<ChunkSpec> {
-        let (batch_blocks, chunk_blocks) = (batch_blocks.max(1), chunk_blocks.max(1));
-        let mut specs = Vec::new();
-        let mut segments: Vec<Segment> = Vec::new();
-        let (mut in_chunk, mut in_batch) = (0, 0);
-        for (index, source) in self.sources.iter().enumerate() {
-            let mut line = source.selected.start;
-            while line < source.selected.end {
-                let room = (chunk_blocks - in_chunk).min(batch_blocks - in_batch);
-                let end = source.selected.end.min(line + room);
-                segments.push(Segment {
-                    source: index,
-                    lines: line..end,
-                });
-                in_chunk += end - line;
-                in_batch += end - line;
-                line = end;
-                if in_chunk == chunk_blocks || in_batch == batch_blocks {
-                    specs.push(ChunkSpec {
-                        segments: std::mem::take(&mut segments),
-                        ends_batch: in_batch == batch_blocks,
-                    });
-                    in_chunk = 0;
-                    in_batch %= batch_blocks;
-                }
-            }
-        }
-        if !segments.is_empty() {
-            specs.push(ChunkSpec {
-                segments,
-                ends_batch: true,
-            });
-        }
-        if let Some(last) = specs.last_mut() {
-            last.ends_batch = true;
-        }
-        specs
+    pub fn plan(&self, batch_blocks: usize, chunk_blocks: usize) -> impl Iterator<Item = ChunkSpec> + '_ {
+        let mut cursor = PlanCursor::new(batch_blocks, chunk_blocks);
+        std::iter::from_fn(move || cursor.next_spec(self))
     }
 
     /// Map the blocks of one chunk.
@@ -702,10 +740,8 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
 
     /// The whole map in chunks of `chunk_blocks` blocks, mapped in parallel.
     pub fn map_all(&self, chunk_blocks: usize) -> Vec<Chunk> {
-        self.plan(usize::MAX, chunk_blocks)
-            .par_iter()
-            .map(|spec| self.map_chunk(spec))
-            .collect()
+        let specs: Vec<ChunkSpec> = self.plan(usize::MAX, chunk_blocks).collect();
+        specs.par_iter().map(|spec| self.map_chunk(spec)).collect()
     }
 }
 
@@ -2137,7 +2173,7 @@ pub(crate) mod tests {
         }
         // Batches cut the same rows, each chunk within one batch.
         for (batch_blocks, chunk_blocks) in [(10, 4), (10, 64), (333, 100)] {
-            let plan = mapper.plan(batch_blocks, chunk_blocks);
+            let plan: Vec<ChunkSpec> = mapper.plan(batch_blocks, chunk_blocks).collect();
             let mut in_batch = 0;
             for spec in &plan[..plan.len() - 1] {
                 in_batch += spec.blocks();
