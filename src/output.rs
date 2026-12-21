@@ -1130,6 +1130,11 @@ impl OutputRows {
         }
     }
 
+    /// End the row of the previous block, so that its error precedes one of the next block.
+    pub(crate) fn close_row(&mut self) -> Result<(), RunError> {
+        self.flush()
+    }
+
     fn flush(&mut self) -> Result<(), RunError> {
         if self.current.cells.is_empty()
             && self.current.variable_changes.is_empty()

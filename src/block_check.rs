@@ -323,7 +323,8 @@ pub(crate) enum SpindleIndex {
 
 /// Whether the index `index` (uppercase) of a per-axis setting names a spindle.
 pub(crate) fn spindle_index(index: &str) -> Option<SpindleIndex> {
-    if index == "S" || index.starts_with("SPI(") {
+    let converted = |rest: &str| rest.trim_start().starts_with('(');
+    if index == "S" || index.strip_prefix("SPI").is_some_and(converted) {
         return Some(SpindleIndex::Always);
     }
     let number = index.strip_prefix('S')?;

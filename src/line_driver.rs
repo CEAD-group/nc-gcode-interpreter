@@ -2858,6 +2858,36 @@ M30
     }
 
     #[test]
+    fn the_error_of_a_row_precedes_the_refusal_of_the_next_block() {
+        // A row is tracked when it ends, which is before the next block is checked.
+        let _guard = env_lock();
+        for program in [
+            "G1 X5\nX10.5Y20.5",
+            "G1 X5\nR1=ACC",
+            "G1 X5\nIF ACC>1\nENDIF",
+            "G1 X5\nWHILE R1==1+\"a\"\nENDWHILE",
+            "BSPLINE X5\nTRANS X1Y2",
+        ] {
+            for stage1 in [false, true] {
+                let error = NAMES[0]
+                    .run(program, stage1)
+                    .unwrap_or_else(|| panic!("{program:?} runs"));
+                assert_eq!(
+                    error.error.kind(),
+                    "feed_not_programmed",
+                    "{program:?}: {}",
+                    error.error
+                );
+                assert_eq!(
+                    error.error.location().map(|location| location.line),
+                    Some(1),
+                    "{program:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_refusals_of_the_merged_rules_are_diagnostics() {
         // #140, #168 and the synchronized actions: the text decides, on both drivers and in the map.
         let _guard = env_lock();
@@ -2875,6 +2905,7 @@ M30
             ("X1\nJERKLIMA[X]=50", 2, "couplings are not modelled"),
             ("X1\nR2=ACCLIMA[X]", 2, "couplings are not modelled"),
             ("X1\nACC[SPI(1)]=50", 2, "Spindles are not modelled"),
+            ("X1\nVELOLIM[SPI (1)]=50", 2, "Spindles are not modelled"),
             ("X1\nFGREF[S]=50", 2, "FGREF has no spindle form"),
             ("X1\nACC[X]=SET(1,2)", 2, "SET or REP on ACC"),
             ("X1\nDEF REAL VELOLIM[2]", 2, "names the per-axis setting VELOLIM"),

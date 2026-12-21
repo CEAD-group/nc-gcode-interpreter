@@ -266,6 +266,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
         .at_run(Cause::Internal));
     }
     let line_no = block.line_col().0;
+    output.close_row()?;
     let mut checked = check_block(&block, state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
