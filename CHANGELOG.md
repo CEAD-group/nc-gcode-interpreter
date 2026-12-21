@@ -221,6 +221,9 @@ released to PyPI.
   supplied, ...) is checked before the values of the block are evaluated, so
   such a block now reports that error and not an undefined variable in the
   same block. A block that is never reached is not checked.
+  The closing line of a control structure (the condition of `UNTIL`, a
+  synchronized action after `ENDWHILE` or `ENDIF`) is checked when the run
+  reaches it, after the body.
   The same holds for what the text of a block and the served names decide
   about types: a quoted string beside an arithmetic operator or as an
   argument of an arithmetic function, a `DEF` whose value is written as the

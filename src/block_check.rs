@@ -62,6 +62,9 @@ pub(crate) struct ClassifiedCall<'i> {
 pub(crate) struct CheckedBlock<'i> {
     witness: Checked,
     calls: std::vec::IntoIter<ClassifiedCall<'i>>,
+    /// A synchronized action on the closer line of the block's control
+    /// structure, which the run refuses when the structure ends there.
+    closer_action: Option<Pair<'i, Rule>>,
 }
 
 /// The address of the first byte of `pair` in its source text.
@@ -82,6 +85,11 @@ impl<'i> CheckedBlock<'i> {
             return None;
         }
         self.calls.next()
+    }
+
+    /// The synchronized action after the closer of the block's control structure.
+    pub(crate) fn take_closer_action(&mut self) -> Option<Pair<'i, Rule>> {
+        self.closer_action.take()
     }
 }
 
@@ -120,7 +128,9 @@ pub(crate) fn check_block<'i>(
     let mut preset = PresetAlone::default();
     let mut order = CallOrder::default();
     let mut action = None;
+    let mut structure = false;
     for item in items {
+        structure |= item.as_rule() == Rule::control && item.clone().into_inner().next().is_some_and(is_structure);
         let word = match item.as_rule() {
             Rule::statement => item.clone().into_inner().next(),
             _ => None,
@@ -159,8 +169,9 @@ pub(crate) fn check_block<'i>(
         }
     }
     // The rules about a whole block come before the rules about its words.
-    if let Some(action) = action {
-        return Err(synchronized_action_error(&action, locate));
+    // An action after a control structure stands on its closer line, which the run reaches later.
+    if let Some(action) = action.as_ref().filter(|_| !structure) {
+        return Err(synchronized_action_error(action, locate));
     }
     preset.verdict(&calls, locate)?;
     order.verdict()?;
@@ -168,7 +179,26 @@ pub(crate) fn check_block<'i>(
     Ok(CheckedBlock {
         witness: Checked(()),
         calls: calls.into_iter(),
+        closer_action: action,
     })
+}
+
+/// Whether the control statement spans lines, with a head and a closer.
+fn is_structure(statement: Pair<Rule>) -> bool {
+    matches!(
+        statement.as_rule(),
+        Rule::if_statement
+            | Rule::while_statement
+            | Rule::for_statement
+            | Rule::loop_statement
+            | Rule::repeat_until_statement
+    )
+}
+
+/// Refuse the `until_line` of a REPEAT when its operands cannot be evaluated.
+/// The run checks it when it reaches the line, after the body.
+pub(crate) fn check_closer(closer: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
+    head_words(closer, registry, locate)
 }
 
 /// Refuse the head or closer on a `structure_line` of the map when its
@@ -176,17 +206,18 @@ pub(crate) fn check_block<'i>(
 /// that holds its statement.
 #[cfg_attr(not(test), allow(dead_code))] // The CLI binary has no map.
 pub(crate) fn check_structure_line(line: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    // The run refuses the block of the statement that the closer ends, at this line.
-    if let Some(action) = line
+    line.clone()
+        .into_inner()
+        .try_for_each(|part| head_words(&part, registry, locate))?;
+    // The run refuses the action when the structure ends at this line, after the operands of the closer.
+    match line
         .clone()
         .into_inner()
         .find(|part| part.as_rule() == Rule::synchronized_action)
     {
-        return Err(synchronized_action_error(&action, locate));
+        Some(action) => Err(synchronized_action_error(&action, locate)),
+        None => Ok(()),
     }
-    line.clone()
-        .into_inner()
-        .try_for_each(|part| head_words(&part, registry, locate))
 }
 
 /// The rules about the head of a control structure.
@@ -541,12 +572,8 @@ fn check_item(item: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<
             | Rule::loop_statement
             | Rule::repeat_until_statement => part
                 .into_inner()
-                .filter(|child| {
-                    matches!(
-                        child.as_rule(),
-                        Rule::if_head | Rule::while_head | Rule::for_head | Rule::until_line
-                    )
-                })
+                // The closer of a REPEAT is checked when the run reaches it.
+                .filter(|child| matches!(child.as_rule(), Rule::if_head | Rule::while_head | Rule::for_head))
                 .try_for_each(|head| head_words(&head, registry, locate)),
             _ => {
                 return_arguments(&part, locate)?;
@@ -586,7 +613,7 @@ fn context_error(pair: &Pair<Rule>, context: &str, message: String, locate: Loca
 
 /// The actions of a synchronized action belong to the main run (manual 4.18),
 /// so no word of its block runs as an ordinary statement.
-fn synchronized_action_error(action: &Pair<Rule>, locate: Locate) -> ParsingError {
+pub(crate) fn synchronized_action_error(action: &Pair<Rule>, locate: Locate) -> ParsingError {
     let (line_no, preview) = locate(action);
     ParsingError::UnsupportedStatement {
         line_no,

@@ -1525,6 +1525,27 @@ pub(crate) fn check_block<'i>(block: &Pair<'i, Rule>, state: &State) -> Result<C
     .map_err(ParsingError::in_text)
 }
 
+/// Refuse the `until_line` of a REPEAT that the run has reached.
+pub(crate) fn check_closer(until_line: &Pair<Rule>, state: &State) -> Result<(), RunError> {
+    with_registry(state, |registry| {
+        crate::block_check::check_closer(until_line, registry, &|pair| get_error_context(pair, state))
+    })
+    .map_err(ParsingError::in_text)
+}
+
+/// The `until_line` of a REPEAT statement.
+pub(crate) fn until_line<'i>(statement: &Pair<'i, Rule>) -> Option<Pair<'i, Rule>> {
+    statement
+        .clone()
+        .into_inner()
+        .find(|part| part.as_rule() == Rule::until_line)
+}
+
+/// The refusal of a synchronized action on the closer line that a control structure ended at.
+pub(crate) fn closer_action_error(action: &Pair<Rule>, state: &State) -> RunError {
+    crate::block_check::synchronized_action_error(action, &|pair| get_error_context(pair, state)).in_text()
+}
+
 /// `FGROUP(<axes>)` (manual 3.7.1): the comma-separated channel axes the path
 /// feed refers to, uppercased, or `""` for `FGROUP()` (the machine-data
 /// default). Every argument must be a configured axis name: FGROUP takes
@@ -3283,6 +3304,7 @@ fn interpret_statement_repeat_until(
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
     let line_no = element.line_col().0;
+    let mut closer = until_line(&element);
     let mut pairs = structure_parts(element).into_iter();
     let first_pair = pairs.next().expect("Expected a pair, got none");
     let blocks;
@@ -3338,6 +3360,10 @@ fn interpret_statement_repeat_until(
             other => return Ok(other),
         }
         passes.count(state, line_no)?;
+        // Checked once, when the first pass reaches it.
+        if let Some(closer) = closer.take() {
+            check_closer(&closer, state)?;
+        }
         if evaluate_condition(condition.clone(), state)? {
             break;
         }
@@ -4136,6 +4162,22 @@ pub(crate) fn is_comment_line(block: &Pair<Rule>) -> bool {
     }
 }
 
+/// The synchronized action `item` of a checked block stands after the
+/// closer of its control structure. Refuse it when the structure ended
+/// there, and not when a jump or the end of the program left it.
+pub(crate) fn closer_action<'i>(
+    item: &Pair<'i, Rule>,
+    checked: &mut CheckedBlock<'i>,
+    flow: &BlockFlow,
+    state: &State,
+) -> Result<(), RunError> {
+    match (checked.take_closer_action(), flow) {
+        (Some(action), BlockFlow::Continue) => Err(closer_action_error(&action, state)),
+        (Some(_), _) => Ok(()),
+        (None, _) => Err(unchecked(item, "a synchronized action", state).at_run(Cause::Internal)),
+    }
+}
+
 pub(crate) fn interpret_block(
     element: Pair<Rule>,
     output: &mut Output,
@@ -4166,6 +4208,7 @@ pub(crate) fn interpret_block(
                     // execution; at execution time they are inert.
                     Rule::label_def => {}
                     Rule::control => flow = interpret_control(item, output, state)?,
+                    Rule::synchronized_action => closer_action(&item, &mut checked, &flow, state)?,
                     Rule::definition => interpret_definition(item, output, state)?,
                     Rule::frame_op => interpret_frame_op(item, checked.witness(), state)?,
                     // A call binds the header's parameters before the body

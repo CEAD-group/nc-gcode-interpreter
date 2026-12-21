@@ -2924,6 +2924,70 @@ M30
     }
 
     #[test]
+    fn a_closer_is_refused_when_the_run_reaches_it() {
+        // The line of a closer is checked after the body, so errors keep the order of the run.
+        let _guard = env_lock();
+        let names = &NAMES[0];
+        for (program, line, part) in [
+            (
+                "R1=0\nREPEAT\nT1D1\nR1=R1+1\nUNTIL NOPE(1)>1",
+                3,
+                "separated by a space",
+            ),
+            (
+                "R1=0\nREPEAT\nR1=R1+1\nUNTIL NOPE(1)>1",
+                4,
+                "'NOPE' is not a known arithmetic function",
+            ),
+            (
+                "R1=0\nREPEAT\nR1=R1+1\nUNTIL NOPE(1)>1 DO M3",
+                4,
+                "'NOPE' is not a known arithmetic function",
+            ),
+            (
+                "R1=0\nREPEAT\nR1=R1+1\nUNTIL FGREF[X]>1",
+                4,
+                "FGREF can be set but not read back",
+            ),
+            (
+                "R1=0\nWHILE R1<2\nT1D1\nR1=R1+1\nENDWHILE DO M3",
+                3,
+                "separated by a space",
+            ),
+            ("R1=0\nIF R1==1\nR2=1\nENDIF DO M3", 4, "A synchronized action"),
+            (
+                "FOR R1=1 TO 2\nR2=1\nENDFOR WHEN TRUE DO M3",
+                3,
+                "A synchronized action",
+            ),
+        ] {
+            let diagnostics = names.diagnostics(program);
+            for stage1 in [false, true] {
+                let error = names.run(program, stage1).unwrap_or_else(|| panic!("{program:?} runs"));
+                assert!(error.error.to_string().contains(part), "{program:?}: {}", error.error);
+                assert_eq!(
+                    error.error.location().map(|location| location.line),
+                    Some(line),
+                    "{program:?}"
+                );
+                let origin = assert_error_is_mapped(program, &error, &diagnostics);
+                assert!(matches!(origin, crate::errors::Origin::Text), "{program:?}: {origin:?}");
+            }
+        }
+        // A closer that the run never reaches is a diagnostic of the map only.
+        for (program, line) in [
+            ("R1=0\nREPEAT\nRET\nR1=R1+1\nUNTIL FGREF[X]>1", 5),
+            ("R1=0\nWHILE R1<2\nGOTOF AA\nENDWHILE DO M3\nAA:R2=1", 4),
+            ("R1=0\nIF R1==0\nM30\nENDIF DO M3", 4),
+        ] {
+            assert!(names.diagnostics(program)[line - 1].is_some(), "{program:?}");
+            for stage1 in [false, true] {
+                assert!(names.run(program, stage1).is_none(), "{program:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_refusals_of_the_merged_rules_are_diagnostics() {
         // #140, #168 and the synchronized actions: the text decides, on both drivers and in the map.
         let _guard = env_lock();
