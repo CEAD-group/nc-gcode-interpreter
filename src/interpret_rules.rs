@@ -3182,6 +3182,7 @@ fn interpret_statement_if(element: Pair<Rule>, output: &mut Output, state: &mut 
 }
 fn interpret_statement_while(
     element: Pair<Rule>,
+    checked: &mut CheckedBlock,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -3197,6 +3198,7 @@ fn interpret_statement_while(
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
+        closer_reached(checked, state)?;
         passes.count(state, line_no)?;
     }
     Ok(BlockFlow::Continue)
@@ -3205,6 +3207,7 @@ fn interpret_statement_while(
 /// of its body (manual 4.1.7.2); without one the iteration limit trips.
 fn interpret_statement_loop(
     element: Pair<Rule>,
+    checked: &mut CheckedBlock,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -3217,6 +3220,7 @@ fn interpret_statement_loop(
             BlockFlow::Continue => {}
             other => return Ok(other),
         }
+        closer_reached(checked, state)?;
         passes.count(state, line_no)?;
     }
 }
@@ -3249,7 +3253,12 @@ pub(crate) fn initialize_for_counter(
     })
 }
 
-fn interpret_statement_for(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
+fn interpret_statement_for(
+    element: Pair<Rule>,
+    checked: &mut CheckedBlock,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     let line_no = element.line_col().0;
     let mut pairs = structure_parts(element).into_iter();
 
@@ -3278,6 +3287,7 @@ fn interpret_statement_for(element: Pair<Rule>, output: &mut Output, state: &mut
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
+        closer_reached(checked, state)?;
         // The body can set the counter back, so the passes are bounded too.
         passes.count(state, line_no)?;
 
@@ -3300,6 +3310,7 @@ fn interpret_statement_for(element: Pair<Rule>, output: &mut Output, state: &mut
 }
 fn interpret_statement_repeat_until(
     element: Pair<Rule>,
+    checked: &mut CheckedBlock,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -3359,11 +3370,12 @@ fn interpret_statement_repeat_until(
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
-        passes.count(state, line_no)?;
         // Checked once, when the first pass reaches it.
         if let Some(closer) = closer.take() {
             check_closer(&closer, state)?;
         }
+        closer_reached(checked, state)?;
+        passes.count(state, line_no)?;
         if evaluate_condition(condition.clone(), state)? {
             break;
         }
@@ -3467,16 +3479,21 @@ fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, RunE
     Ok(BlockFlow::Continue)
 }
 
-fn interpret_control(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
+fn interpret_control(
+    element: Pair<Rule>,
+    checked: &mut CheckedBlock,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     // A control element is a single statement, except for conditional jumps
     // where several may share one block; the first satisfied jump wins.
     for pair in element.into_inner() {
         let flow = match pair.as_rule() {
             Rule::if_statement => interpret_statement_if(pair, output, state)?,
-            Rule::for_statement => interpret_statement_for(pair, output, state)?,
-            Rule::while_statement => interpret_statement_while(pair, output, state)?,
-            Rule::repeat_until_statement => interpret_statement_repeat_until(pair, output, state)?,
-            Rule::loop_statement => interpret_statement_loop(pair, output, state)?,
+            Rule::for_statement => interpret_statement_for(pair, checked, output, state)?,
+            Rule::while_statement => interpret_statement_while(pair, checked, output, state)?,
+            Rule::repeat_until_statement => interpret_statement_repeat_until(pair, checked, output, state)?,
+            Rule::loop_statement => interpret_statement_loop(pair, checked, output, state)?,
             Rule::goto_statement => interpret_goto(pair, state)?,
             Rule::if_goto_statement => interpret_if_goto(pair, state)?,
             Rule::case_statement => interpret_case(pair, state)?,
@@ -4162,9 +4179,18 @@ pub(crate) fn is_comment_line(block: &Pair<Rule>) -> bool {
     }
 }
 
+/// Refuse the synchronized action after the closer of a loop, which a pass has reached.
+fn closer_reached(checked: &mut CheckedBlock, state: &State) -> Result<(), RunError> {
+    match checked.take_closer_action() {
+        Some(action) => Err(closer_action_error(&action, state)),
+        None => Ok(()),
+    }
+}
+
 /// The synchronized action `item` of a checked block stands after the
 /// closer of its control structure. Refuse it when the structure ended
-/// there, and not when a jump or the end of the program left it.
+/// there without a pass (an IF, a loop that ran no pass), and not when a
+/// jump or the end of the program left it.
 pub(crate) fn closer_action<'i>(
     item: &Pair<'i, Rule>,
     checked: &mut CheckedBlock<'i>,
@@ -4207,7 +4233,7 @@ pub(crate) fn interpret_block(
                     // Jump labels are collected by scan_jump_targets before
                     // execution; at execution time they are inert.
                     Rule::label_def => {}
-                    Rule::control => flow = interpret_control(item, output, state)?,
+                    Rule::control => flow = interpret_control(item, &mut checked, output, state)?,
                     Rule::synchronized_action => closer_action(&item, &mut checked, &flow, state)?,
                     Rule::definition => interpret_definition(item, output, state)?,
                     Rule::frame_op => interpret_frame_op(item, checked.witness(), state)?,

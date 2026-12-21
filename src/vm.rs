@@ -234,13 +234,17 @@ fn scope_end(stack: &mut Vec<Frame>, output: &mut Output, state: &mut State) -> 
     if matches!(top.kind, FrameKind::Straight) {
         return pop_and_advance(stack, state);
     }
-    // Every loop kind counts the pass it just finished, as the walker does.
-    top.passes.count(state, top.line_no)?;
     if let FrameKind::Repeat { closer, .. } = &mut top.kind {
         if let Some(closer) = closer.take() {
             super::check_closer(&closer, state)?;
         }
     }
+    // The pass has reached the closer line.
+    if let Some(action) = top.closer_action.take() {
+        return Err(super::closer_action_error(&action, state));
+    }
+    // Every loop kind counts the pass it just finished, as the walker does.
+    top.passes.count(state, top.line_no)?;
     let again = match &top.kind {
         FrameKind::Straight => unreachable!("handled above"),
         FrameKind::Loop => true,
