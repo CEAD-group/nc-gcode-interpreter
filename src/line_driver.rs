@@ -89,11 +89,10 @@ enum Word<'a> {
     /// An identifier that is neither a vocabulary command, a frame or
     /// reserved keyword, nor a word operator: a subprogram call with optional
     /// numeric arguments, stored like the grammar path's call value.
-    /// `value` preserves the trailing whitespace that pest's span includes;
-    /// `typo_warn` mirrors `looks_like_axis_word_typo` and is emitted at
-    /// execution time (like the pest path, once per execution, never for
-    /// lines that are decoded but not run).
-    Call { value: &'a str, typo_warn: bool },
+    /// `value` preserves the trailing whitespace that pest's span includes.
+    /// The name is a callable one (`words::is_callable_name`); any other
+    /// word takes the grammar, which refuses it.
+    Call { value: &'a str },
     /// A vocabulary-known keyword or `G<digits>` command: (group, as written).
     GCommand(&'static str, &'a str),
     /// An M code, as written.
@@ -683,11 +682,12 @@ fn execute_decoded(
                         // the symbol key is the uppercased name (manual 3.3.2),
                         // and every name has exactly one type - a STRING
                         // variable must not silently become numeric.
+                        let written = key;
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
+                        state.note_assignment(&key, written, line.line_no, None)?;
                         output.record_variable_change(&key, *value);
                         record_tool_number(&key, *value, output);
-                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, *value);
                     }
                 }
@@ -721,8 +721,7 @@ fn execute_decoded(
                                     "Warning: Variable '{}' is undefined, initializing to 0.0",
                                     name
                                 ));
-                                state.note_undefined_read(name.as_ref(), line.line_no);
-                                state.symbol_table.insert(name.clone().into_owned(), 0.0);
+                                state.initialize_undefined(name.as_ref(), line.line_no);
                                 0.0
                             }
                             None => {
@@ -780,24 +779,18 @@ fn execute_decoded(
                     }
                     None => {
                         state.warn_unsupported_address(key, line.line_no);
+                        let written = key;
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
+                        state.note_assignment(&key, written, line.line_no, None)?;
                         let local_value = increment_local(state, &key, value);
                         output.record_variable_change(&key, local_value);
                         record_tool_number(&key, local_value, output);
-                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, local_value);
                     }
                 }
             }
-            Word::Call { value, typo_warn } => {
-                if *typo_warn {
-                    crate::state::emit_warning(format_args!(
-                        "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
-                        value.trim(),
-                        line.line_no
-                    ));
-                }
+            Word::Call { value } => {
                 let last = output.last_mut().expect("row was just pushed");
                 if let Some(transformation) = crate::output::transformation_value(value) {
                     last.insert(crate::output::TRANSFORMATION_COLUMN, Value::Str(transformation));
@@ -1113,6 +1106,14 @@ fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
     }
 }
 
+/// Whether a DIN word (a block number, an address with a number) that ends
+/// before byte `i` is separated from what follows: by a blank, a comment or
+/// the end of the block (#140). The decoder claims no line in which such a
+/// word runs on; the grammar decides it (`unseparated_words`, `m_command`).
+fn ends_word(bytes: &[u8], i: usize) -> bool {
+    matches!(bytes.get(i), None | Some(b' ' | b'\t' | b';'))
+}
+
 /// Byte-level scanner for trivially decodable lines. Conservative: any
 /// construct beyond `N<d>`, `LABEL:`, `LETTER<num>`, `ident=<const expr>`,
 /// `ident=IC(<product>)`, `ident=(<product>)`, `M<d>`, a vocabulary-known
@@ -1159,8 +1160,8 @@ fn decode_line_inner<'a>(
             i += 1;
         }
         // The grammar's integer needs a non-letter after the digits, so
-        // `N10X5` is a call there, not a block number.
-        if i < n_len && bytes[i].is_ascii_alphabetic() {
+        // `N10X5` is one word there, not a block number.
+        if !ends_word(bytes, i) {
             return DecodeResult::NeedsGrammar;
         }
         n = Some(&line[start..i]);
@@ -1209,9 +1210,7 @@ fn decode_line_inner<'a>(
                 while i < n_len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i == digits_start
-                    || (i < n_len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.'))
-                {
+                if i == digits_start || !ends_word(bytes, i) {
                     return DecodeResult::NeedsGrammar;
                 }
                 let code = &line[word_start..i];
@@ -1254,8 +1253,8 @@ fn decode_line_inner<'a>(
                 let Some(value) = parse_number(line, &mut i) else {
                     return DecodeResult::NeedsGrammar;
                 };
-                // The grammar's axis_word rejects a following '[' (arrays).
-                if i < n_len && bytes[i] == b'[' {
+                // Also keeps arrays (`X1[2]=...`) on the grammar path.
+                if !ends_word(bytes, i) {
                     return DecodeResult::NeedsGrammar;
                 }
                 arena.push(Word::Assign(key, value));
@@ -1315,6 +1314,9 @@ fn decode_line_inner<'a>(
                     let Some(value) = fold_const_expr(line, &mut i) else {
                         return DecodeResult::NeedsGrammar;
                     };
+                    if !ends_word(bytes, i) {
+                        return DecodeResult::NeedsGrammar;
+                    }
                     arena.push(Word::Assign(key, value));
                 }
             } else if i < n_len && !(bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b';' || bytes[i] == b'(') {
@@ -1337,8 +1339,11 @@ fn decode_line_inner<'a>(
                         // definition), FGROUP (modal feed-group state, not a
                         // call), PRESETON/PRESETONS (sets an axis value), or a word operator (which would
                         // continue a preceding expression, e.g.
-                        // `X=5 DIV R1`); those take the full grammar.
+                        // `X=5 DIV R1`); those take the full grammar. So does
+                        // a word that is no callable name: the grammar path
+                        // refuses it (#140).
                         if is_reserved_word(word)
+                            || !crate::words::is_callable_name(word)
                             || is_frame_keyword(word)
                             || word.eq_ignore_ascii_case("DEF")
                             || word.eq_ignore_ascii_case("FGROUP")
@@ -1381,7 +1386,6 @@ fn decode_line_inner<'a>(
                         }
                         let value = &line[word_start..ws_end];
                         i = ws_end;
-                        let typo_warn = !has_args && crate::interpret_rules::looks_like_axis_word_typo(word);
                         // `P=3 FOO` is a repeat count before the name, an error the grammar reports.
                         let p_before = arena[words_start..].iter().any(|w| match w {
                             Word::Assign(key, _) | Word::AssignDynamic { key, .. } => key.eq_ignore_ascii_case("P"),
@@ -1390,7 +1394,7 @@ fn decode_line_inner<'a>(
                         if p_before {
                             return DecodeResult::NeedsGrammar;
                         }
-                        arena.push(Word::Call { value, typo_warn });
+                        arena.push(Word::Call { value });
                         // A repetition count or a second call after the call needs the grammar.
                         let mut rest = i;
                         skip_ws(&mut rest);
@@ -1618,8 +1622,6 @@ mod tests {
             "N53 MATERIAL_UPDATE\nN37 EXTRUDER_ON ;(heaters)\nX1 LAYER_CHANGE M3\nRESET_LAYERS\t;tab",
             // lowercase word is a call, uppercase single letter too
             "x100\nX100",
-            // axis-word-typo warning path (stderr only; rows must agree)
-            "Y2O\nX10Y20",
             // calls that collide with special words are not claimed
             "DEF REAL DEPTH=2.5\nX=DEPTH\nTRANS X10\nX1\nTRANS\nX2",
             // repetition counts and PCALL take the grammar
@@ -1629,10 +1631,287 @@ mod tests {
         }
         // a second call in a block: identical error on both paths
         assert_paths_agree("X1\nFOO BAR", false);
+        // a word that is no callable name (#140): identical error on both paths
+        for program in ["X1 Y", "X1\n_1", "X1\n_2(1) ;c"] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let message = run(program, stage1, false).err().expect(program).to_string();
+                assert!(
+                    message.contains("neither a registered subprogram nor a valid name"),
+                    "{message}"
+                );
+                assert!(!message.contains("separated by a space"), "{message}");
+            }
+        }
         // a repeat count before the name: identical error on both paths
         assert_paths_agree("X1\nP=3 FOO", false);
         // frame keyword mid-block: identical UnsupportedStatement error
         assert_paths_agree("G1 CROTS X0", false);
+    }
+
+    /// The refusal of `program` (#140), identical on both paths and both line drivers.
+    fn unseparated_refusal(program: &str) -> String {
+        assert_paths_agree(program, false);
+        let _guard = env_lock();
+        let full = run(program, false, false).err().map(|e| e.to_string());
+        let fast = run(program, true, false).err().map(|e| e.to_string());
+        assert_eq!(full, fast, "{program}");
+        let message = full.unwrap_or_else(|| panic!("{program:?} must be refused"));
+        assert!(
+            message.starts_with("\nUnsupported statement on line"),
+            "{program}: {message}"
+        );
+        assert!(message.contains("must be separated by a space"), "{program}: {message}");
+        message
+    }
+
+    #[test]
+    fn unseparated_words_are_refused_on_both_paths() {
+        for (program, word) in [
+            ("G54\nN10G55\nX1", "N10G55"),
+            ("N20G1X3 Y0 Z0", "N20G1X3"),
+            ("X1\nX10Y20", "X10Y20"),
+            ("M3S1000", "M3S1000"),
+            ("M8G1 X1 F100", "M8G1"),
+            ("X1 M30X5", "M30X5"),
+            ("m3s1000", "m3s1000"),
+            ("M3M8", "M3M8"),
+            ("G1 X1M3", "X1M3"),
+            ("G1 F100 X10.5Y20.5", "X10.5Y20.5"),
+            ("X-10Y-20", "X-10Y-20"),
+            ("X.5Y1", "X.5Y1"),
+            ("x1.5y2", "x1.5y2"),
+            ("X=10Y=20", "X=10Y=20"),
+            ("R1 = 5X10 ;c", "R1 = 5X10"),
+            ("N10G55(1)", "N10G55(1)"),
+            ("G1 X10Y20(1)", "X10Y20(1)"),
+            ("G1X10.5", "G1X10.5"),
+            ("M3X-5", "M3X-5"),
+            ("X1EX3Y2", "X1EX3Y2"),
+            ("L100P3", "L100P3"),
+            ("TRANS X10Y20", "X10Y20"),
+            ("ATRANS X1.5Z2", "X1.5Z2"),
+            ("X1\nY2O", "Y2O"),
+            ("M30B=-2", "M30B"),
+            ("G1X=5", "G1X"),
+            ("X1_OFS=5", "X1_OFS"),
+            ("N10_X5", "N10_X5"),
+            ("X10_Y20", "X10_Y20"),
+            // An array element: the word is refused before its index is resolved.
+            ("M3FL[E]=5", "M3FL[E]"),
+            ("X1A[2]=5", "X1A[2]"),
+            ("G1 N10FL[R1]=5", "N10FL[R1]"),
+            ("M3FL[0]=SET(1,2)", "M3FL[0]"),
+        ] {
+            let message = unseparated_refusal(program);
+            assert!(
+                message.contains(&format!("The word '{word}' is not supported")),
+                "{program}: {message}"
+            );
+        }
+        // Separated, or one word with another reading: both paths run it.
+        for program in [
+            "N10 G55\nX1 M3 S1000",
+            "X1EX3",
+            "R1=5 X=R1\nL100\nL100 P3",
+            "AB12C\nX1 ;X10Y20",
+            "DEF REAL X1A=2\nX1A=3\nX=X1A",
+            "DEF REAL X1A[3]\nX1A[2]=3\nX1A[0]=SET(1,2)\nX=X1A[2]",
+            "MSG(\"X10Y20\")",
+            "G1 Z=IC(-10)E=IC(2) F=(1000)",
+        ] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            assert!(run(program, true, false).is_ok(), "{program:?} must run");
+        }
+    }
+
+    /// Word separation (#140) next to the per-axis settings and the
+    /// synchronized actions (#168): each rule decides its own blocks, with
+    /// the same outcome on both paths.
+    #[test]
+    fn word_separation_holds_next_to_settings_and_synchronized_actions() {
+        let refusal = |program: &str| {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            run(program, true, false).err().expect(program).to_string()
+        };
+        // A synchronized action is refused whole, whatever its words look like.
+        for program in [
+            "ID=1 DO R1=5",
+            "WHEN $AA_IM[X]>5 DO M3",
+            "ID=1 DO M3S1000",
+            "X10Y20 DO R1=1",
+            "N10G55 DO R1=5",
+            "TRANS X10Y20 DO R1=1",
+        ] {
+            let message = refusal(program);
+            assert!(message.contains("A synchronized action"), "{program}: {message}");
+        }
+        // A keyword that a word runs into starts no action: the word is refused.
+        for (program, word) in [
+            ("X1DO R1=5", "X1DO"),
+            ("ID=1DO R1=5", "ID=1DO"),
+            ("X1 M3S1000", "M3S1000"),
+        ] {
+            let message = refusal(program);
+            assert!(message.contains(&format!("The word '{word}'")), "{program}: {message}");
+            assert!(message.contains("must be separated by a space"), "{program}: {message}");
+        }
+        // A setting is no assignment to an undeclared name, and its value ends at a word boundary.
+        for program in [
+            "ACC[X]=50",
+            "ACC[X]=1.1*100",
+            "N10 JERKLIM[X]=50 X1 M3",
+            "ACC[X]=(50)Y1",
+            "DEF REAL Q7=5\nVELOLIM[X]=Q7*10",
+        ] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            assert!(run(program, true, false).is_ok(), "{program:?} must run");
+        }
+        for (program, kind) in [
+            ("ACC[X]=50Y1", "parse_context"),
+            ("JERKLIM[X]=5Y", "parse_context"),
+            ("ACC[X]=50ACC[Y]=60", "parse_context"),
+            ("ACC[Q7]=50", "unexpected_axis"),
+            ("ACC[X]=500", "value_out_of_range"),
+        ] {
+            refusal(program);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let error = run(program, stage1, false).err().expect(program);
+                assert_eq!(error.kind(), kind, "{program}: {error}");
+            }
+        }
+        // A word run into a setting is refused as a word, not for its axis index.
+        for (program, word) in [
+            ("M3ACC[X]=50", "M3ACC[X]"),
+            ("X1ACC[X]=50", "X1ACC[X]"),
+            ("G1ACC[X]=50", "G1ACC[X]"),
+            ("N10ACC[X]=50", "N10ACC[X]"),
+            ("X1 M3JERKLIM[Y]=5", "M3JERKLIM[Y]"),
+        ] {
+            let message = unseparated_refusal(program);
+            assert!(message.contains(&format!("The word '{word}'")), "{program}: {message}");
+        }
+        // The two rules about subprogram names: a registered name is called
+        // whatever its shape (#140), and a keyword of synchronized actions
+        // cannot be registered (#168).
+        let with_subprogram = |program: &str, name: &str, stage1: bool| {
+            let extensions = crate::subprogram::Extensions {
+                subprograms: HashMap::from([(name.to_string(), "Y7\nM17\n".to_string())]),
+                ..Default::default()
+            };
+            std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+            let result = crate::interpreter::nc_to_table_with(
+                program, None, None, None, 100, false, None, false, None, extensions,
+            );
+            std::env::remove_var("NC_STAGE1");
+            result
+        };
+        let _guard = env_lock();
+        for stage1 in [false, true] {
+            let (table, _) = with_subprogram("X1 A1B", "A1B", stage1).expect("a registered A1B is called");
+            assert!(sorted_columns(&table).iter().any(|(name, _)| name == "Y"), "A1B ran");
+            let error = run("X1 A1B", stage1, false)
+                .err()
+                .expect("an unregistered A1B is refused");
+            assert_eq!(error.kind(), "unsupported_statement");
+            let error = with_subprogram("X1", "DO", stage1)
+                .err()
+                .expect("DO cannot be registered");
+            assert_eq!(error.kind(), "invalid_input", "{error}");
+            assert!(
+                error.to_string().starts_with("Invalid subprograms: DO is a keyword"),
+                "{error}"
+            );
+        }
+    }
+
+    /// `allow_undefined_variables` gives an undefined read the value 0. That
+    /// does not declare the name, so the name rule still refuses it (#140).
+    #[test]
+    fn an_undefined_read_does_not_declare_a_word() {
+        for (program, word) in [
+            ("G0 X0\nR1=M30B\nM30B=-2\nX9", "M30B"),
+            ("G0 X0\nM30B=M30B+1\nX9", "M30B"),
+            ("G0 X0\nX=Q7\nQ7=5", "Q7"),
+            ("G0 X0\nR1=M3FL[2]+1\nM3FL[2]=5", "M3FL[2]"),
+            ("G0 X0\nR1=M3FL[2]\nM3FL[1]=5", "M3FL[1]"),
+        ] {
+            assert_paths_agree(program, true);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let message = run(program, stage1, true).err().expect(program).to_string();
+                assert!(
+                    message.contains(&format!("The word '{word}' is not supported")),
+                    "{program}: {message}"
+                );
+            }
+        }
+        // A declared name, and a name that is no DIN word, run as before.
+        for program in [
+            "DEF REAL M30B\nR1=M30B\nM30B=-2\nX=M30B",
+            "DEF REAL M3FL[3]\nR1=M3FL[2]\nM3FL[2]=5\nX=M3FL[2]",
+            "R1=FOO\nFOO=5\nX=FOO+R7\nR7=1",
+        ] {
+            assert_paths_agree(program, true);
+            let _guard = env_lock();
+            assert!(run(program, true, true).is_ok(), "{program:?} must run");
+        }
+    }
+
+    #[test]
+    fn random_unseparated_words_are_refused_on_both_paths() {
+        // Words joined with and without a blank: one missing blank after a
+        // DIN word refuses the block, with the same error on both paths.
+        let words = [
+            "X5", "Y-3.5", "Z.5", "A+2", "x7", "M3", "G1", "G90", "S1000", "F100", "X=5", "Y=-2", "E=IC(1)",
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..600 {
+            let mut line = String::from(if next(3) == 0 { "N10" } else { "" });
+            let mut joined = false;
+            for _ in 0..1 + next(4) {
+                if !line.is_empty() {
+                    if next(3) == 0 {
+                        // A value in brackets ends its word without a blank.
+                        joined |= !line.ends_with(')');
+                    } else {
+                        line.push(' ');
+                    }
+                }
+                line.push_str(words[next(words.len())]);
+            }
+            if next(4) == 0 {
+                line.push_str(";c");
+            }
+            if !seen.insert(line.clone()) {
+                continue;
+            }
+            let program = format!("G0 X0 F1\n{line}");
+            if joined {
+                unseparated_refusal(&program);
+            } else {
+                assert_paths_agree(&program, false);
+                assert!(
+                    matches!(
+                        super::decode_line(&line, 2, &mut Vec::new()),
+                        super::DecodeResult::Trivial(..)
+                    ),
+                    "{line:?} must stay on the fast path"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2146,7 +2425,8 @@ M30
             "N10", "N", "10", "X5", "X", "Y1", "=", "5", "-3", "2.5", ".5", "AND", "OR", "XOR", "B_AND", "B_OR",
             "B_XOR", "DIV", "MOD", "NOT", "TRANS", "ROT", "SCALE", "MIRROR", "RPL", "DEF", "IC(2)", "(3*R1)", "(", ")",
             "*", "+", "/", "LBL:", ";c", "G1", "M3", "R1", "_V", "SIN(30)", "E", "F100", "IF", "GOTOF", "X1=", "T",
-            "\"s\"", "[", ",", "<", "x5", "n10", "SET", "$P", "G01", "g003", "M03", "+.5", "1.", "-.",
+            "\"s\"", "[", ",", "<", "x5", "n10", "SET", "$P", "G01", "g003", "M03", "+.5", "1.", "-.", "Y-2", "S1000",
+            "X=1", "FOO", "Q7", "L10", "(1)",
         ];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = |bound: usize| {

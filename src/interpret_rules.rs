@@ -250,8 +250,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                     ))
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!("Warning: Variable '{}' is undefined, initializing to 0.0", key));
-                    state.note_undefined_read(&key, line_no);
-                    state.symbol_table.insert(key, 0.0);
+                    state.initialize_undefined(&key, line_no);
                     Ok(0.0)
                 } else {
                     Err(ParsingError::UndefinedVariable {
@@ -290,8 +289,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                         "Warning: Variable array element '{}' is undefined, initializing to 0.0",
                         key
                     ));
-                    state.note_undefined_read(key, line_no);
-                    state.symbol_table.insert(key.clone(), 0.0);
+                    state.initialize_undefined(key, line_no);
                     Ok(0.0)
                 } else {
                     Err(ParsingError::UnknownVariable {
@@ -1626,6 +1624,24 @@ fn reject_mixed_preset(block: &Pair<Rule>, state: &State) -> Result<(), ParsingE
     }
 }
 
+/// Refuse a call that is neither a registered subprogram, which takes
+/// precedence, nor a callable name: calling a word like N10G55 or Y2O would
+/// silently lose its commands (#140).
+fn refuse_uncallable(call: &Pair<Rule>, parts: &CallParts, state: &State) -> Result<(), ParsingError> {
+    if crate::words::is_callable_name(&parts.name) || state.ext.subprograms.contains_key(&parts.name) {
+        return Ok(());
+    }
+    let (line_no, preview) = get_error_context(call, state);
+    let used_as = crate::words::NameUse::Call;
+    Err(crate::words::invalid_name_error(
+        &parts.name,
+        parts.text.trim(),
+        used_as,
+        line_no,
+        preview,
+    ))
+}
+
 /// Refuse a block that holds a synchronized action before any of its words
 /// runs: its actions belong to the main run (manual 4.18), not to the program.
 fn reject_synchronized_action(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
@@ -1690,6 +1706,8 @@ fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<(), ParsingEr
         if is_g_keyword {
             continue;
         }
+        // Refused here, so the first word that is no call is the one reported.
+        refuse_uncallable(&call, &parts, state)?;
         if let Some(count) = count_before.as_ref().filter(|_| first.is_none()) {
             return Err(annotate_error(
                 &count,
@@ -1991,6 +2009,18 @@ fn reject_bare_axis_setting(variable: &Pair<Rule>, key: &str, state: &State) -> 
 /// must match exactly these (a test holds the two together).
 pub(crate) const SYNCHRONIZED_ACTION_KEYWORDS: &[&str] = &["WHENEVER", "WHEN", "FROM", "EVERY", "DO"];
 
+/// Apply the name rule to an array element target before its index is resolved (#140).
+fn check_array_target_name(target: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
+    let Some(name) = target.clone().into_inner().next() else {
+        return Ok(());
+    };
+    if name.as_rule() != Rule::identifier {
+        return Ok(());
+    }
+    let base = name.as_str().trim().to_uppercase();
+    state.check_assignment_name(&base, None, target.as_str().trim(), target.line_col().0)
+}
+
 /// Interpret one assignment and say what it wrote to.
 pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<Assigned, ParsingError> {
     let (element_line_no, element_preview) = get_error_context(&element, state);
@@ -2001,6 +2031,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     let variable_pair = inner_pairs
         .next()
         .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 0 })?;
+    let written = variable_pair.as_str().trim();
 
     let expression_pair = inner_pairs
         .next()
@@ -2071,7 +2102,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
                 state,
             ));
         }
-        state.note_assignment(&key, element_line_no, element_column);
+        state.note_assignment(&key, written, element_line_no, element_column)?;
         state.string_table.insert(key.clone(), text);
         return Ok(Assigned::new(AssignmentTarget::Text, key, None));
     }
@@ -2157,6 +2188,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
                 };
                 return Ok(Assigned::new(AssignmentTarget::AxisSetting(setting), key, Some(value)));
             }
+            check_array_target_name(&variable_pair, state)?;
             let keys = interpret_variable_array(variable_pair, state)?;
             let value = evaluate_expression(expression_pair, state)?;
             (keys[keys.len() - 1].clone(), value)
@@ -2192,7 +2224,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
             format!("'{key}' is a STRING variable; it cannot be assigned a number"),
         ));
     } else {
-        state.note_assignment(&key, element_line_no, element_column);
+        state.note_assignment(&key, written, element_line_no, element_column)?;
         state.symbol_table.insert(key.clone(), local_value);
         AssignmentTarget::Variable
     };
@@ -2900,6 +2932,7 @@ fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut S
             hint: format!("{command} takes one value per axis: {command}[<axis>]=<value>."),
         });
     }
+    check_array_target_name(&target, state)?;
     let mut target = target.into_inner();
     let name = interpret_identifier(target.next().expect("variable_array has a name"))?;
     let indices = interpret_indices(target.next().expect("variable_array has indices"), state)?;
@@ -3240,9 +3273,9 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
         }
         // Kept so `variables` and `start` can check a value against the type.
         if let Some(base) = declared_base(&pair, state) {
-            state
-                .var_types
-                .insert(crate::subprogram::base_name(&base).to_uppercase(), declared);
+            let base = crate::subprogram::base_name(&base).to_uppercase();
+            state.note_declaration(&base);
+            state.var_types.insert(base, declared);
         }
         if !state.ext.frames.is_empty() {
             if let Some(base) = declared_base(&pair, state) {
@@ -3950,15 +3983,10 @@ pub(crate) fn is_end_of_program_m_code(code: &str) -> bool {
     matches!(digits.trim_start_matches('0'), "2" | "17" | "30")
 }
 
-/// True for words that look like an axis word with a typo or a missing
-/// space: a letter directly followed by a digit, with more letters later
-/// (Y2O, X10Y20). Legitimate subprogram names rarely have this shape.
-pub(crate) fn looks_like_axis_word_typo(name: &str) -> bool {
-    let chars: Vec<char> = name.chars().collect();
-    chars.len() >= 3
-        && chars[0].is_ascii_alphabetic()
-        && chars[1].is_ascii_digit()
-        && chars[2..].iter().any(|c| c.is_ascii_alphabetic())
+/// The refusal of a grammar `unseparated_words` pair, which spans the words as written.
+fn unseparated_words_error(pair: &Pair<Rule>, state: &State) -> ParsingError {
+    let (line_no, preview) = get_error_context(pair, state);
+    crate::words::unseparated_words_error(pair.as_str(), line_no, preview)
 }
 
 fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
@@ -3977,6 +4005,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
     for statement in element.into_inner() {
         let last = output.last_mut().expect("Output vector should not be empty");
         match statement.as_rule() {
+            Rule::unseparated_words => return Err(unseparated_words_error(&statement, state)),
             Rule::non_returning_function_call => {
                 let (line_no, preview) = get_error_context(&statement, state);
                 if let Some(axes) = interpret_fgroup(&statement, state)? {
@@ -4043,7 +4072,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         continue;
                     }
                 }
-                let value = call.text;
+                let value = call.text.clone();
                 let name = call.name.as_str();
                 let decorated = call.pcall || repetitions.is_some();
                 if !value.contains('(') {
@@ -4098,17 +4127,8 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         last.insert(group, Value::Str(name.to_string()));
                         continue;
                     }
-                    // A parenless word like Y2O or X10Y20 is far more likely
-                    // a mistyped axis word than a subprogram call; the
-                    // toolpath would silently lose a move. Warn, but keep the
-                    // call semantics: only the user can tell.
-                    if looks_like_axis_word_typo(name) {
-                        crate::state::emit_warning(format_args!(
-                            "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
-                            name, line_no
-                        ));
-                    }
                 }
+                refuse_uncallable(&statement, &call, state)?;
                 if let Some(transformation) = crate::output::transformation_value(&value) {
                     last.insert(crate::output::TRANSFORMATION_COLUMN, Value::Str(transformation));
                 }
@@ -4446,6 +4466,12 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
     let kw = pairs.next().expect("frame_op must start with a frame keyword");
     let op = crate::modal_groups::normalize_g_command(kw.as_str());
     let assignments: Vec<Pair<Rule>> = pairs.collect();
+    if let Some(words) = assignments
+        .iter()
+        .find(|pair| pair.as_rule() == Rule::unseparated_words)
+    {
+        return Err(unseparated_words_error(words, state));
+    }
 
     // A frame instruction never moves the machine (State::change_frame).
     state.change_frame_as(crate::frame::FrameKind::from_keyword(&op), |state| match op.as_str() {
