@@ -1,4 +1,6 @@
-use crate::block_check::{lone_primary, CallTarget, Checked, FunctionKind, GeometryFamily, Written};
+use crate::block_check::{
+    lone_primary, CallTarget, Checked, CheckedBlock, ClassifiedCall, FunctionKind, GeometryFamily, Written,
+};
 use crate::errors::{Cause, Origin, ParsingError, RunError};
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
@@ -1497,7 +1499,7 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
 }
 
 /// Refuse `block` when the static block check refuses it, located in the running source.
-pub(crate) fn check_block(block: &Pair<Rule>, state: &State) -> Result<Checked, RunError> {
+pub(crate) fn check_block<'i>(block: &Pair<'i, Rule>, state: &State) -> Result<CheckedBlock<'i>, RunError> {
     with_registry(state, |registry| {
         crate::block_check::check_block(block, registry, &|pair| get_error_context(pair, state))
     })
@@ -3423,9 +3425,9 @@ pub(crate) fn is_end_of_program_m_code(code: &str) -> bool {
     matches!(digits.trim_start_matches('0'), "2" | "17" | "30")
 }
 
-fn interpret_statement(
-    element: Pair<Rule>,
-    checked: Checked,
+fn interpret_statement<'i>(
+    element: Pair<'i, Rule>,
+    checked: &mut CheckedBlock<'i>,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -3446,8 +3448,14 @@ fn interpret_statement(
         match statement.as_rule() {
             Rule::non_returning_function_call => {
                 let (line_no, _) = get_error_context(&statement, state);
-                let call = call_parts(&statement);
-                let target = with_registry(state, |registry| crate::block_check::call_target(&call, registry));
+                let Some(ClassifiedCall {
+                    parts: call, target, ..
+                }) = checked.take_call(&statement)
+                else {
+                    return Err(
+                        unchecked(&statement, "a call the block check did not classify", state).at_run(Cause::Internal)
+                    );
+                };
                 if target == CallTarget::Fgroup {
                     let axes = interpret_fgroup(&call, state)?;
                     last.insert(crate::output::intern_column(FGROUP_COLUMN), Value::Str(axes));
@@ -3489,7 +3497,14 @@ fn interpret_statement(
                     // The call stays visible as a marker row ahead of the
                     // rows its body produces.
                     last.insert("non_returning_function_call", Value::Str(call.text.trim().to_string()));
-                    call_subprogram(&statement, call, repetitions.unwrap_or(1), checked, output, state)?;
+                    call_subprogram(
+                        &statement,
+                        call,
+                        repetitions.unwrap_or(1),
+                        checked.witness(),
+                        output,
+                        state,
+                    )?;
                     continue;
                 }
                 if state.ext.stop_on_setal && call.name == "SETAL" {
@@ -3517,12 +3532,12 @@ fn interpret_statement(
                 last.insert("non_returning_function_call", Value::Str(value));
             }
             Rule::g_command => {
-                let (key, value) = interpret_g_command(statement, checked, state)?;
+                let (key, value) = interpret_g_command(statement, checked.witness(), state)?;
                 last.insert(key, Value::Str(value));
             }
             Rule::g_command_numbered => {
                 let inner = statement.into_inner().next().expect("Error parsing g_command_numbered");
-                let (key, value) = interpret_g_command(inner, checked, state)?;
+                let (key, value) = interpret_g_command(inner, checked.witness(), state)?;
                 last.insert(key, Value::Str(value));
             }
             Rule::m_command => {
@@ -4007,7 +4022,7 @@ pub(crate) fn interpret_block(
         Rule::block => {
             // Start this block's output row, flushing the previous one.
             let line_no = element.line_col().0;
-            let checked = check_block(&element, state)?;
+            let mut checked = check_block(&element, state)?;
             let suppressed = begin_offset_block(&element, state, line_no)?;
             output.start_row(line_no)?;
             let omit_comment = state.ext.omit_comment_rows && is_comment_line(&element);
@@ -4018,7 +4033,7 @@ pub(crate) fn interpret_block(
                 match item.as_rule() {
                     Rule::statement => {
                         had_statements = true;
-                        if let BlockFlow::EndProgram = interpret_statement(item, checked, output, state)? {
+                        if let BlockFlow::EndProgram = interpret_statement(item, &mut checked, output, state)? {
                             flow = BlockFlow::EndProgram;
                         }
                     }
@@ -4028,7 +4043,7 @@ pub(crate) fn interpret_block(
                     Rule::label_def => {}
                     Rule::control => flow = interpret_control(item, output, state)?,
                     Rule::definition => interpret_definition(item, output, state)?,
-                    Rule::frame_op => interpret_frame_op(item, checked, state)?,
+                    Rule::frame_op => interpret_frame_op(item, checked.witness(), state)?,
                     // A call binds the header's parameters before the body
                     // runs; reached in sequence the header does nothing.
                     Rule::proc_header | Rule::extern_decl | Rule::redef_decl => {}
@@ -4061,7 +4076,7 @@ pub(crate) fn interpret_block(
                         Some(Value::StrList(codes)) => codes.clone(),
                         _ => Vec::new(),
                     };
-                    run_m_function_subprograms(line_no, &m_codes, checked, output, state)?;
+                    run_m_function_subprograms(line_no, &m_codes, checked.witness(), output, state)?;
                 }
             }
             Ok(flow)

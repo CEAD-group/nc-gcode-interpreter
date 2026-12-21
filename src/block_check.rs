@@ -44,27 +44,106 @@ pub(crate) type Locate<'a> = &'a dyn Fn(&Pair<Rule>) -> (usize, String);
 #[derive(Clone, Copy)]
 pub(crate) struct Checked(());
 
+/// A call word of a checked block, taken apart and classified once.
+pub(crate) struct ClassifiedCall<'i> {
+    pub(crate) parts: CallParts<'i>,
+    pub(crate) target: CallTarget,
+    /// The call word, which identifies the call by its place in the source text.
+    word: Pair<'i, Rule>,
+}
+
+/// What [`check_block`] hands the executor: the proof, and the calls of the
+/// block as the check classified them, so the executor cannot read a call
+/// differently.
+pub(crate) struct CheckedBlock<'i> {
+    witness: Checked,
+    calls: std::vec::IntoIter<ClassifiedCall<'i>>,
+}
+
+/// The address of the first byte of `pair` in its source text.
+fn source_start(pair: &Pair<Rule>) -> usize {
+    pair.as_str().as_ptr() as usize
+}
+
+impl<'i> CheckedBlock<'i> {
+    pub(crate) fn witness(&self) -> Checked {
+        self.witness
+    }
+
+    /// The classification of `call`, which must be the next call word of the
+    /// block this token was made for; `None` for any other pair.
+    pub(crate) fn take_call(&mut self, call: &Pair<'i, Rule>) -> Option<ClassifiedCall<'i>> {
+        let next = self.calls.as_slice().first()?;
+        if source_start(&next.word) != source_start(call) {
+            return None;
+        }
+        self.calls.next()
+    }
+}
+
 /// The most M functions one block holds: the row has five M cells.
 pub(crate) const MAX_M_CODES: usize = 5;
 
 /// Refuse `block` when its words cannot run as written.
-pub(crate) fn check_block(block: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<Checked, ParsingError> {
-    let items = block.clone().into_inner();
-    if let Some(marker) = items.clone().next().filter(|item| item.as_rule() == Rule::skip_marker) {
-        return Err(skip_marker_error(&marker, locate));
+pub(crate) fn check_block<'i>(
+    block: &Pair<'i, Rule>,
+    registry: &Registry,
+    locate: Locate,
+) -> Result<CheckedBlock<'i>, ParsingError> {
+    let mut items = block.clone().into_inner().peekable();
+    if let Some(marker) = items.peek().filter(|item| item.as_rule() == Rule::skip_marker) {
+        return Err(skip_marker_error(marker, locate));
     }
     let mut m_codes = 0;
-    let mut calls = false;
-    let words = items
-        .clone()
-        .try_for_each(|item| check_item(&item, registry, locate, &mut m_codes, &mut calls));
-    // The rules about a whole block come first and need a call, so a block
-    // without one is read once. On an error the calls after it are not counted yet.
-    if calls || words.is_err() {
-        mixed_preset(items.clone(), locate)?;
-        call_order(items, locate)?;
+    let mut calls: Vec<ClassifiedCall> = Vec::new();
+    let mut words = Ok(());
+    let mut preset = PresetAlone::default();
+    let mut order = CallOrder::default();
+    for item in items {
+        let word = match item.as_rule() {
+            Rule::statement => item.clone().into_inner().next(),
+            _ => None,
+        };
+        let call = word
+            .as_ref()
+            .filter(|word| word.as_rule() == Rule::non_returning_function_call);
+        preset.item(&item, call, calls.len());
+        match (call, &word) {
+            (Some(call), _) => {
+                let parts = call_parts(call);
+                let target = call_target(&parts, registry);
+                order.call(call, &parts, locate);
+                // After an error the words are not read, but the rules about the whole block still count the calls.
+                if words.is_ok() {
+                    words = call_word(call, &parts, target, registry, locate);
+                }
+                calls.push(ClassifiedCall {
+                    parts,
+                    target,
+                    word: call.clone(),
+                });
+            }
+            (None, Some(word)) => {
+                order.word(word);
+                if words.is_ok() {
+                    words = statement_word(word, registry, locate, &mut m_codes);
+                }
+            }
+            (None, None) => {
+                if words.is_ok() {
+                    words = check_item(&item, registry, locate);
+                }
+            }
+        }
     }
-    words.map(|()| Checked(()))
+    // The rules about a whole block come before the rules about its words.
+    preset.verdict(&calls, locate)?;
+    order.verdict()?;
+    words?;
+    Ok(CheckedBlock {
+        witness: Checked(()),
+        calls: calls.into_iter(),
+    })
 }
 
 /// Refuse the head or closer on a `structure_line` of the map when its
@@ -131,13 +210,17 @@ pub(crate) fn served_name(pair: &Pair<Rule>, registry: &Registry) -> Option<Stri
         }
         _ => return None,
     };
-    // Most names are written in capitals, and every assignment of a block comes here.
-    let upper = if name.bytes().any(|byte| !byte.is_ascii() || byte.is_ascii_lowercase()) {
+    let upper = uppercase(name);
+    (registry.is_external)(&upper).then(|| upper.into_owned())
+}
+
+/// `name` in capitals. Most names are written so, and the check reads many.
+fn uppercase(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| !byte.is_ascii() || byte.is_ascii_lowercase()) {
         std::borrow::Cow::Owned(name.to_uppercase())
     } else {
         std::borrow::Cow::Borrowed(name)
-    };
-    (registry.is_external)(&upper).then(|| upper.into_owned())
+    }
 }
 
 /// The actual-position system variable an array reference names (`$AA_IW[X]`).
@@ -167,6 +250,11 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         return Ok(());
     };
     let text = written(&value) == Some(Written::Text);
+    // Every rule below needs one of these, and only then the names of the run.
+    let system_target = target.as_str().starts_with('$');
+    if !(text || system_target || matches!(value.as_rule(), Rule::frame_chain | Rule::axis_increment)) {
+        return Ok(());
+    }
     match (served_name(&target, registry), value.as_rule()) {
         (None, Rule::frame_chain) => Err(context_error(
             assignment,
@@ -204,40 +292,33 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
     }
 }
 
-/// The rules about one item of a block.
-fn check_item(
-    item: &Pair<Rule>,
+/// The rules about one statement word that is no call.
+fn statement_word(
+    word: &Pair<Rule>,
     registry: &Registry,
     locate: Locate,
     m_codes: &mut usize,
-    calls: &mut bool,
 ) -> Result<(), ParsingError> {
-    match item.as_rule() {
-        Rule::statement => {
-            let Some(word) = item.clone().into_inner().next() else {
-                return Ok(());
-            };
-            match word.as_rule() {
-                Rule::non_returning_function_call => {
-                    *calls = true;
-                    // A call has its own rule for what the run evaluates.
-                    return call_word(&word, registry, locate);
-                }
-                Rule::g_command => g_word(&word, locate)?,
-                Rule::g_command_numbered => {
-                    if let Some(inner) = word.clone().into_inner().next() {
-                        g_word(&inner, locate)?;
-                    }
-                }
-                Rule::m_command => {
-                    *m_codes += 1;
-                    m_word(&word, *m_codes, registry, locate)?;
-                }
-                Rule::assignment => assignment_word(&word, registry, locate)?,
-                _ => {}
+    match word.as_rule() {
+        Rule::g_command => g_word(word, locate)?,
+        Rule::g_command_numbered => {
+            if let Some(inner) = word.clone().into_inner().next() {
+                g_word(&inner, locate)?;
             }
-            check_operands(&word, registry, locate)
         }
+        Rule::m_command => {
+            *m_codes += 1;
+            m_word(word, *m_codes, registry, locate)?;
+        }
+        Rule::assignment => assignment_word(word, registry, locate)?,
+        _ => {}
+    }
+    check_operands(word, registry, locate)
+}
+
+/// The rules about one item of a block that is no statement.
+fn check_item(item: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
+    match item.as_rule() {
         Rule::control => item.clone().into_inner().try_for_each(|part| match part.as_rule() {
             // The body blocks are checked when they run.
             Rule::if_statement
@@ -313,84 +394,87 @@ pub(crate) fn skipped_structure_error(line_no: usize, line: &str, keyword: &str)
 
 /// `PRESETON` and `PRESETONS` stand alone in their block (manual 4.8.5): next
 /// to motion words the row could not tell the preset values from the movement.
-fn mixed_preset<'i>(items: impl Iterator<Item = Pair<'i, Rule>>, locate: Locate) -> Result<(), ParsingError> {
-    let mut preset: Option<Pair<Rule>> = None;
-    let mut others = 0;
-    for item in items {
+#[derive(Default)]
+struct PresetAlone {
+    /// The place of the first preset call among the calls of the block.
+    preset: Option<usize>,
+    others: usize,
+}
+
+impl PresetAlone {
+    /// Count `item`; `call` is its call word and `index` the place of that call.
+    fn item(&mut self, item: &Pair<Rule>, call: Option<&Pair<Rule>>, index: usize) {
         match item.as_rule() {
             Rule::block_number | Rule::label_def | Rule::comment => {}
-            Rule::statement => {
-                let call = item
-                    .clone()
-                    .into_inner()
-                    .next()
-                    .filter(|inner| inner.as_rule() == Rule::non_returning_function_call)
-                    .filter(|inner| crate::output::is_preset_call(inner.as_str()));
-                match call {
-                    Some(call) if preset.is_none() => preset = Some(call),
-                    _ => others += 1,
-                }
-            }
-            _ => others += 1,
+            Rule::statement => match call.filter(|call| crate::output::is_preset_call(call.as_str())) {
+                Some(_) if self.preset.is_none() => self.preset = Some(index),
+                _ => self.others += 1,
+            },
+            _ => self.others += 1,
         }
     }
-    match preset {
-        Some(call) if others > 0 => {
-            let name = call_parts(&call).name;
-            Err(context_error(
-                &call,
-                &name,
-                format!("{name} must be alone in the block (manual 4.8.5)"),
-                locate,
-            ))
-        }
-        _ => Ok(()),
+
+    fn verdict(&self, calls: &[ClassifiedCall], locate: Locate) -> Result<(), ParsingError> {
+        let Some(call) = self.preset.filter(|_| self.others > 0).map(|index| &calls[index]) else {
+            return Ok(());
+        };
+        let name = &call.parts.name;
+        Err(context_error(
+            &call.word,
+            name,
+            format!("{name} must be alone in the block (manual 4.8.5)"),
+            locate,
+        ))
     }
 }
 
 /// A block holds one subprogram call: the output row has one call cell, and
 /// a second call would silently replace the first. A repeat count before the
 /// name would otherwise run the call once or set a variable P.
-fn call_order<'i>(items: impl Iterator<Item = Pair<'i, Rule>>, locate: Locate) -> Result<(), ParsingError> {
-    let mut first: Option<Pair<Rule>> = None;
-    let mut count_before: Option<Pair<Rule>> = None;
-    for statement in items.filter(|p| p.as_rule() == Rule::statement) {
-        let Some(item) = statement.clone().into_inner().next() else {
-            continue;
-        };
-        if item.as_rule() == Rule::assignment
-            && item
+#[derive(Default)]
+struct CallOrder<'i> {
+    first: Option<Pair<'i, Rule>>,
+    count_before: Option<Pair<'i, Rule>>,
+    error: Option<ParsingError>,
+}
+
+impl<'i> CallOrder<'i> {
+    /// Read a statement word that is no call.
+    fn word(&mut self, word: &Pair<'i, Rule>) {
+        if self.error.is_none()
+            && word.as_rule() == Rule::assignment
+            && word
                 .as_str()
                 .split('=')
                 .next()
                 .is_some_and(|lhs| lhs.trim().eq_ignore_ascii_case("P"))
         {
-            count_before.get_or_insert(item);
-            continue;
+            self.count_before.get_or_insert_with(|| word.clone());
         }
-        if item.as_rule() != Rule::non_returning_function_call {
-            continue;
+    }
+
+    fn call(&mut self, call: &Pair<'i, Rule>, parts: &CallParts, locate: Locate) {
+        if self.error.is_some() {
+            return;
         }
-        let call = item;
-        let parts = call_parts(&call);
         // `P3` ahead of a call parses as a call named P3.
         let count_shaped = parts.name.len() > 1
             && parts.name.starts_with('P')
             && parts.name[1..].bytes().all(|b| b.is_ascii_digit())
             && !parts.text.contains('(');
-        if count_shaped && first.is_none() && count_before.is_none() {
-            count_before = Some(call);
-            continue;
+        if count_shaped && self.first.is_none() && self.count_before.is_none() {
+            self.count_before = Some(call.clone());
+            return;
         }
         let is_g_keyword = !parts.text.contains('(')
             && !parts.pcall
             && parts.repetitions.is_none()
             && crate::modal_groups::classify_g_command(&parts.name).is_some();
         if is_g_keyword {
-            continue;
+            return;
         }
-        if let Some(count) = count_before.as_ref().filter(|_| first.is_none()) {
-            return Err(context_error(
+        if let Some(count) = self.count_before.as_ref().filter(|_| self.first.is_none()) {
+            self.error = Some(context_error(
                 count,
                 "subprogram call",
                 format!(
@@ -400,10 +484,11 @@ fn call_order<'i>(items: impl Iterator<Item = Pair<'i, Rule>>, locate: Locate) -
                 ),
                 locate,
             ));
+            return;
         }
-        if let Some(first) = &first {
-            return Err(context_error(
-                &call,
+        if let Some(first) = &self.first {
+            self.error = Some(context_error(
+                call,
                 "subprogram call",
                 format!(
                     "{} follows the call {} in the same block; program one call per block",
@@ -412,10 +497,14 @@ fn call_order<'i>(items: impl Iterator<Item = Pair<'i, Rule>>, locate: Locate) -
                 ),
                 locate,
             ));
+            return;
         }
-        first = Some(call);
+        self.first = Some(call.clone());
     }
-    Ok(())
+
+    fn verdict(self) -> Result<(), ParsingError> {
+        self.error.map_or(Ok(()), Err)
+    }
 }
 
 /// Whether the call is the predefined procedure `FGROUP(...)`.
@@ -445,11 +534,15 @@ pub(crate) fn repetition_count(value: f64) -> Result<u32, String> {
     Ok(value as u32)
 }
 
-fn call_word(call: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    let parts = call_parts(call);
+fn call_word(
+    call: &Pair<Rule>,
+    parts: &CallParts,
+    target: CallTarget,
+    registry: &Registry,
+    locate: Locate,
+) -> Result<(), ParsingError> {
     let name = parts.name.as_str();
     let decorated = parts.pcall || parts.repetitions.is_some();
-    let target = call_target(&parts, registry);
     match target {
         CallTarget::Fgroup => {
             if decorated {
@@ -461,10 +554,10 @@ fn call_word(call: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(
                 ));
             }
             // The arguments are axis names, which the run reads as written.
-            return omitted_argument(call, &parts, locate);
+            return omitted_argument(call, parts, locate);
         }
         CallTarget::Preset => {
-            preset_arguments(call, &parts, locate)?;
+            preset_arguments(call, parts, locate)?;
             return parts
                 .arguments
                 .iter()
@@ -480,7 +573,7 @@ fn call_word(call: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(
     }
     if target == CallTarget::Subprogram {
         // The arguments after an omitted one would bind to the wrong parameters.
-        if omits_argument(&parts) {
+        if omits_argument(parts) {
             return Err(context_error(
                 call,
                 &format!("call of subprogram {name}"),
@@ -586,10 +679,14 @@ fn omits_argument(parts: &CallParts) -> bool {
 }
 
 fn has_omitted_argument(arguments: &Pair<Rule>) -> bool {
-    arguments
-        .clone()
-        .into_inner()
-        .any(|argument| argument.as_rule() == Rule::omitted_argument)
+    argument_count(arguments).is_none()
+}
+
+/// The number of arguments in the list, `None` when it leaves one out.
+fn argument_count(arguments: &Pair<Rule>) -> Option<usize> {
+    arguments.clone().into_inner().try_fold(0, |count, argument| {
+        (argument.as_rule() != Rule::omitted_argument).then_some(count + 1)
+    })
 }
 
 /// Refuse an omitted argument of a predefined procedure or a function,
@@ -995,21 +1092,30 @@ pub(crate) const MAX_INDICES: usize = 3;
 /// evaluator does not have or with the wrong number of arguments, a read of
 /// FGREF, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
 pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    // Each rule needs a bracket or a quote; most words have none.
-    if !pair
-        .as_str()
-        .bytes()
-        .any(|byte| byte == b'(' || byte == b'[' || byte == b'"')
-    {
+    // Each rule needs a character of its own in the text; most words have none.
+    let (mut strings, mut calls, mut arrays) = (false, false, false);
+    for byte in pair.as_str().bytes() {
+        match byte {
+            b'"' => strings = true,
+            b'(' => calls = true,
+            b'[' => arrays = true,
+            _ => {}
+        }
+    }
+    if !(strings || calls || arrays) {
         return Ok(());
     }
     // The walk below starts under `pair`.
-    if pair.as_rule() == Rule::expression {
+    if strings && pair.as_rule() == Rule::expression {
         string_operands(pair, locate)?;
     }
+    // The pair that follows a `primary` in source order is its operand.
+    let mut operand_of_primary = false;
     for operand in pair.clone().descendants() {
-        match operand.as_rule() {
-            Rule::expression => string_operands(&operand, locate)?,
+        let rule = operand.as_rule();
+        let read = std::mem::replace(&mut operand_of_primary, rule == Rule::primary);
+        match rule {
+            Rule::expression if strings => string_operands(&operand, locate)?,
             Rule::arith_fun => function_word(&operand, locate)?,
             Rule::frame_term => {
                 let mut parts = operand.clone().into_inner();
@@ -1024,6 +1130,16 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                 }
             }
             Rule::variable_array => {
+                if read && reads_fgref(&operand, registry) {
+                    let (line_no, preview) = locate(&operand);
+                    // The value lives only in the output rows, and the control default before the first write is not known.
+                    return Err(ParsingError::UnsupportedStatement {
+                        line_no,
+                        preview,
+                        statement: format!("Reading {}", operand.as_str().trim()),
+                        hint: "FGREF can be set but not read back.".to_string(),
+                    });
+                }
                 let indices = operand
                     .clone()
                     .into_inner()
@@ -1038,19 +1154,6 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                     ));
                 }
             }
-            Rule::primary => {
-                let read = operand.clone().into_inner().next();
-                if let Some(array) = read.filter(|read| reads_fgref(read, registry)) {
-                    let (line_no, preview) = locate(&array);
-                    // The value lives only in the output rows, and the control default before the first write is not known.
-                    return Err(ParsingError::UnsupportedStatement {
-                        line_no,
-                        preview,
-                        statement: format!("Reading {}", array.as_str().trim()),
-                        hint: "FGREF can be set but not read back.".to_string(),
-                    });
-                }
-            }
             _ => {}
         }
     }
@@ -1063,16 +1166,15 @@ fn function_word(call: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> 
         return Ok(());
     };
     let arguments = parts.next();
-    let upper = name.as_str().to_uppercase();
-    if arguments.as_ref().is_some_and(has_omitted_argument) {
+    let upper = uppercase(name.as_str());
+    let Some(actual) = arguments.as_ref().map_or(Some(0), argument_count) else {
         return Err(omitted_argument_error(call, "expression", &upper, locate));
-    }
-    let actual = arguments
-        .as_ref()
-        .map_or(0, |arguments| arguments.clone().into_inner().count());
+    };
     match function_call(&upper, actual) {
         Ok(function) => {
-            let text = (function.kind == FunctionKind::Arithmetic)
+            // An argument is text only as a quoted string or a `<<` chain.
+            let may_hold_text = call.as_str().bytes().any(|byte| byte == b'"' || byte == b'<');
+            let text = (may_hold_text && function.kind == FunctionKind::Arithmetic)
                 .then(|| arguments.into_iter().flat_map(|arguments| arguments.into_inner()))
                 .and_then(|mut arguments| {
                     arguments.find(|argument| written_as_text(&unwrap_lone_operand(argument.clone())))
