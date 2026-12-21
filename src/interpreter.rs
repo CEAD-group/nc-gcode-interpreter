@@ -115,7 +115,7 @@ pub fn nc_to_table_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     if let Some(name) = extensions.duplicate_subprogram() {
         return Err(ParsingError::with_context(
             0,
@@ -155,19 +155,96 @@ pub(crate) fn build_state(
     iteration_limit: usize,
     axis_index_map: Option<HashMap<String, usize>>,
     allow_undefined_variables: bool,
-) -> State {
-    // Use the override if provided, otherwise use the default identifiers
-    let mut axis_identifiers: Vec<String> =
-        axis_identifiers.unwrap_or_else(|| DEFAULT_AXIS_IDENTIFIERS.iter().map(|&s| s.to_string()).collect());
-    if let Some(extra_axes) = extra_axes {
-        axis_identifiers.extend(extra_axes);
-    }
-    state::State::new(
+) -> Result<State, ParsingError> {
+    let axis_identifiers = resolve_axis_identifiers(axis_identifiers, extra_axes)?;
+    let axis_index_map = axis_index_map
+        .map(|map| canonical_axis_index_map(&axis_identifiers, map))
+        .transpose()?;
+    Ok(state::State::new(
         axis_identifiers,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    )
+    ))
+}
+
+/// The axes of a run by canonical name: the override or the defaults, then
+/// the extra axes. A name whose axis is already known counts once, whatever
+/// its spelling. A name the grammar cannot read is an `invalid_input` error.
+pub(crate) fn resolve_axis_identifiers(
+    axis_identifiers: Option<Vec<String>>,
+    extra_axes: Option<Vec<String>>,
+) -> Result<Vec<String>, ParsingError> {
+    let base = match axis_identifiers {
+        Some(names) => names,
+        None => DEFAULT_AXIS_IDENTIFIERS.iter().map(|&s| s.to_string()).collect(),
+    };
+    let configured = base
+        .into_iter()
+        .map(|name| ("axis_identifiers", name))
+        .chain(extra_axes.into_iter().flatten().map(|name| ("extra_axes", name)));
+    let mut axes: Vec<String> = Vec::new();
+    for (field, name) in configured {
+        if !is_identifier(&name) {
+            return Err(ParsingError::InvalidInput {
+                field: field.to_string(),
+                message: format!(
+                    "{name:?} cannot be an axis name: a name is ASCII letters, digits and underscores, \
+                     and does not start with a digit"
+                ),
+            });
+        }
+        let axis = state::canonical_axis_name(&name);
+        if !axes.contains(&axis) {
+            axes.push(axis);
+        }
+    }
+    Ok(axes)
+}
+
+/// Whether `name` has the shape of the grammar's `identifier` rule, the only
+/// form in which a program can write an axis name.
+fn is_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// `axis_index_map` keyed by canonical axis name, which is how
+/// `State::get_axis_index` looks an axis up. A key that is not an axis, or
+/// two keys that name the same axis, is an `invalid_input` error (#170).
+pub(crate) fn canonical_axis_index_map(
+    axis_identifiers: &[String],
+    map: HashMap<String, usize>,
+) -> Result<HashMap<String, usize>, ParsingError> {
+    let invalid = |message: String| ParsingError::InvalidInput {
+        field: "axis_index_map".to_string(),
+        message,
+    };
+    // Sorted, so the key an error names does not depend on hash order.
+    let mut entries: Vec<(String, usize)> = map.into_iter().collect();
+    entries.sort();
+    let mut canonical: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    let mut written: HashMap<String, String> = HashMap::with_capacity(entries.len());
+    for (key, index) in entries {
+        let axis = state::canonical_axis_name(&key);
+        if !axis_identifiers.contains(&axis) {
+            return Err(invalid(format!(
+                "'{key}' is not an axis; the axes are {} (extend them with extra_axes or axis_identifiers)",
+                axis_identifiers.join(", ")
+            )));
+        }
+        if let Some(other) = written.get(&axis) {
+            return Err(invalid(format!(
+                "'{other}' and '{key}' name the same axis {axis} (axis names are not case-sensitive)"
+            )));
+        }
+        canonical.insert(axis.clone(), index);
+        written.insert(axis, key);
+    }
+    Ok(canonical)
 }
 
 /// Install the curve flattener on the output when a tolerance was given
@@ -251,7 +328,7 @@ pub fn nc_to_row_stream_with_comment_rows(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     state.ext.omit_comment_rows = !comment_rows;
     let seed = apply_inputs(inputs, &mut state)?;
     let mut output = OutputRows::stream(sender);
@@ -377,7 +454,7 @@ pub fn nc_to_batch_stream_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     if let Some(name) = extensions.duplicate_subprogram() {
         return Err(ParsingError::with_context(
             0,
@@ -903,7 +980,7 @@ mod interpret_speed {
 
         // interpret + materialize into a Vec<Row> collect sink (no table build)
         let start = Instant::now();
-        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true);
+        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true).unwrap();
         let mut output = OutputRows::collect();
         interpret_file(&input, &mut state, &mut output).expect("interpret");
         let rows = output.finish().expect("finish");
@@ -963,7 +1040,7 @@ mod tests {
         let ptr = program.as_ptr();
         let source = SourceText::from(program);
         assert_eq!(source.as_str().as_ptr(), ptr);
-        let mut state = build_state(None, None, 10000, None, false);
+        let mut state = build_state(None, None, 10000, None, false).unwrap();
         state.set_source(source.clone());
         assert_eq!(state.get_line(2), Some("X10 Y="));
         assert_eq!(state.get_line(2).unwrap().as_ptr(), source.as_str()[14..].as_ptr());
@@ -1123,6 +1200,48 @@ mod tests {
         let names = column_names(&table);
         let fgref_at = names.iter().position(|n| *n == "FGREF[A]").unwrap();
         assert_eq!(names[fgref_at + 1], "FGREF[RA1]");
+    }
+
+    /// #170: the map is keyed by canonical axis name whatever case the caller wrote.
+    #[test]
+    fn axis_index_map_keys_are_canonical_axis_names() {
+        let axes = resolve_axis_identifiers(None, Some(vec!["ELX".to_string()])).unwrap();
+        let map = |entries: &[(&str, usize)]| entries.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let canonical = canonical_axis_index_map(&axes, map(&[("x", 1), ("Elx", 4)])).unwrap();
+        assert_eq!(canonical, map(&[("X", 1), ("ELX", 4)]));
+        assert_eq!(canonical_axis_index_map(&axes, canonical.clone()).unwrap(), canonical);
+
+        let message = |entries: &[(&str, usize)]| {
+            let error = canonical_axis_index_map(&axes, map(entries)).unwrap_err();
+            assert_eq!(error.kind(), "invalid_input");
+            error.to_string()
+        };
+        assert!(message(&[("AX1", 1)]).contains("'AX1' is not an axis"));
+        assert!(message(&[("x", 1), ("X", 2)]).contains("'X' and 'x' name the same axis X"));
+    }
+
+    /// The configured axes are canonical once, so every later lookup agrees.
+    #[test]
+    fn configured_axes_are_canonical_axis_names() {
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        // An axis named again counts once, whatever its spelling.
+        assert_eq!(
+            resolve_axis_identifiers(names(&["x", "y", "X"]), names(&["elx", "ELX", "Y", "_a1"])).unwrap(),
+            ["X", "Y", "ELX", "_A1"]
+        );
+        let defaults = resolve_axis_identifiers(None, None).unwrap();
+        assert_eq!(resolve_axis_identifiers(None, names(&["E", "e"])).unwrap(), defaults);
+
+        for name in ["", " ELX", "ELX\n", "E 1", "X-1", "EL.X", "1X", "straße"] {
+            let error = resolve_axis_identifiers(None, names(&[name])).unwrap_err();
+            assert_eq!(error.kind(), "invalid_input");
+            let expected = format!("Invalid extra_axes: {name:?} cannot be an axis name");
+            assert!(error.to_string().starts_with(&expected), "{error}");
+        }
+        let error = resolve_axis_identifiers(names(&["X", "Y Z"]), None).unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("Invalid axis_identifiers: \"Y Z\" cannot"));
     }
 
     /// An axis_index_map entry no longer turns FGREF into an indexed variable.
