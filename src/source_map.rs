@@ -1862,6 +1862,19 @@ pub(crate) mod tests {
             "VAR1=\"x\"",
             "PW",
             "$P_X[1]=\"c\"",
+            "PLC=<<R1",
+            "PLC[1]=R1<<R1",
+            "PLC=SUBSTR(\"abc\",1,1)",
+            "PLC=(SUBSTR(\"abc\",1,1))",
+            "R1=FGREF[X]",
+            "X=1+fgref[x]",
+            "R1=WW[1,2,3,4]",
+            "VV[0]=R1",
+            "R1=R1+SIN(0)*2",
+            "R1=SIN(R1<<R1)",
+            "R1=CTRANS(X,1)",
+            "$AA_IW[X]=1",
+            "R1=1+\"abc\"",
         ];
         let mut seed = seed;
         let mut next = |bound: usize| {
@@ -1910,6 +1923,53 @@ pub(crate) mod tests {
         ]
         .iter()
         .any(|program| parses(Rule::file, program))
+    }
+
+    /// The block check leaves a text unread when its characters show that no
+    /// rule can refuse it. Reading every text must give the same diagnostics.
+    #[test]
+    fn a_text_the_check_leaves_unread_holds_no_refusal() {
+        let soup = soup_lines(30_000, 0x94D0_49BB_1331_11EB);
+        let served = Registry {
+            is_subprogram: &|name| name == "FOO",
+            is_required: &|_| false,
+            missing_m_function: &|_| None,
+            is_external: &|name| name == "PLC",
+            main_program: true,
+        };
+        let plain = Registry {
+            is_subprogram: &|_| false,
+            is_external: &|_| false,
+            ..served
+        };
+        let mut words = Vec::new();
+        let mut refusals = std::collections::BTreeSet::new();
+        for line in fixture_lines().into_iter().chain(soup.iter().map(String::as_str)) {
+            for registry in [&served, &plain] {
+                let skipping = map_line_into(line, 1, registry, None, &mut words).1;
+                crate::block_check::READ_EVERYTHING.with(|flag| flag.set(true));
+                let reading = map_line_into(line, 1, registry, None, &mut words).1;
+                crate::block_check::READ_EVERYTHING.with(|flag| flag.set(false));
+                assert_eq!(skipping, reading, "{line:?}");
+                refusals.extend(reading);
+            }
+        }
+        // The lines hold what each skipped rule refuses.
+        for rule in [
+            "a string cannot be assigned to it",
+            "only a plain expression can be assigned to it",
+            "a frame value can only be assigned",
+            "single-character write is only allowed",
+            "is a read-only actual position",
+            "FGREF can be set but not read back",
+            "Invalid number of indices",
+            "cannot be used as a number",
+            "expected a number but got the string",
+            "does not take omitted arguments",
+            "argument(s), but received",
+        ] {
+            assert!(refusals.iter().any(|refusal| refusal.contains(rule)), "{rule}");
+        }
     }
 
     #[test]

@@ -81,6 +81,22 @@ impl<'i> CheckedBlock<'i> {
     }
 }
 
+/// Whether a rule may leave a text unread because `cannot_apply` says that
+/// nothing in it can be refused. A test reads every text and compares.
+fn may_skip(cannot_apply: bool) -> bool {
+    #[cfg(test)]
+    if READ_EVERYTHING.with(|flag| flag.get()) {
+        return false;
+    }
+    cannot_apply
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test to make [`may_skip`] skip nothing on this thread.
+    pub(crate) static READ_EVERYTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The most M functions one block holds: the row has five M cells.
 pub(crate) const MAX_M_CODES: usize = 5;
 
@@ -238,24 +254,28 @@ pub(crate) fn actual_position_name(pair: &Pair<Rule>) -> Option<String> {
 /// incremental value nor text, and a system variable that the provider does
 /// not serve takes no character and no actual position.
 fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    // Each rule needs a bracket, a dollar or a quote in the text; most assignments have none.
-    if !assignment
+    // A frame value and an increment have a parenthesis, a system variable a dollar, text a quote,
+    // a `<<` or the parenthesis of a function; most assignments have none.
+    let marked = assignment
         .as_str()
         .bytes()
-        .any(|byte| byte == b'(' || byte == b'$' || byte == b'"')
-    {
+        .any(|byte| matches!(byte, b'(' | b'$' | b'"' | b'<'));
+    if may_skip(!marked) {
         return Ok(());
     }
-    let Some((target, value)) = assignment_parts(assignment) else {
+    let mut parts = assignment.clone().into_inner();
+    let (Some(target), Some(value)) = (parts.next(), parts.next()) else {
         return Ok(());
     };
-    let text = written(&value) == Some(Written::Text);
-    // Every rule below needs one of these, and only then the names of the run.
-    let system_target = target.as_str().starts_with('$');
-    if !(text || system_target || matches!(value.as_rule(), Rule::frame_chain | Rule::axis_increment)) {
+    let served = served_name(&target, registry);
+    // Every rule below is about a served variable, a system variable or a frame value.
+    let named = served.is_some() || target.as_str().starts_with('$') || value.as_rule() == Rule::frame_chain;
+    if may_skip(!named) {
         return Ok(());
     }
-    match (served_name(&target, registry), value.as_rule()) {
+    let value = unwrap_lone_operand(value);
+    let text = written(&value) == Some(Written::Text);
+    match (served, value.as_rule()) {
         (None, Rule::frame_chain) => Err(context_error(
             assignment,
             "frame assignment",
@@ -939,7 +959,7 @@ fn lone_string<'i>(operand: &Pair<'i, Rule>) -> Option<Pair<'i, Rule>> {
 /// Refuse a quoted string among the operands of `expression` that an
 /// operator takes as a number.
 fn string_operands(expression: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
-    if !expression.as_str().contains('"') {
+    if may_skip(!expression.as_str().contains('"')) {
         return Ok(());
     }
     let parts: Vec<Pair<Rule>> = expression.clone().into_inner().collect();
@@ -1092,17 +1112,26 @@ pub(crate) const MAX_INDICES: usize = 3;
 /// evaluator does not have or with the wrong number of arguments, a read of
 /// FGREF, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
 pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
-    // Each rule needs a character of its own in the text; most words have none.
-    let (mut strings, mut calls, mut arrays) = (false, false, false);
-    for byte in pair.as_str().bytes() {
+    // Each rule needs its own characters in the text; most words have none.
+    let text = pair.as_str().as_bytes();
+    let (mut quotes, mut parentheses, mut brackets, mut commas) = (false, false, false, 0);
+    for byte in text {
         match byte {
-            b'"' => strings = true,
-            b'(' => calls = true,
-            b'[' => arrays = true,
+            b'"' => quotes = true,
+            b'(' => parentheses = true,
+            b'[' => brackets = true,
+            b',' => commas += 1,
             _ => {}
         }
     }
-    if !(strings || calls || arrays) {
+    // A string operand is quoted.
+    let strings = !may_skip(!quotes);
+    // A function and a frame value have their arguments in parentheses.
+    let calls = !may_skip(!parentheses);
+    // More than `MAX_INDICES` indices have that many commas between them.
+    let long_arrays = !may_skip(!(brackets && commas >= MAX_INDICES));
+    let fgref = !may_skip(!(brackets && text.windows(5).any(|name| name.eq_ignore_ascii_case(b"FGREF"))));
+    if !(strings || calls || long_arrays || fgref) {
         return Ok(());
     }
     // The walk below starts under `pair`.
@@ -1116,8 +1145,8 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
         let read = std::mem::replace(&mut operand_of_primary, rule == Rule::primary);
         match rule {
             Rule::expression if strings => string_operands(&operand, locate)?,
-            Rule::arith_fun => function_word(&operand, locate)?,
-            Rule::frame_term => {
+            Rule::arith_fun if calls => function_word(&operand, locate)?,
+            Rule::frame_term if calls => {
                 let mut parts = operand.clone().into_inner();
                 let name = parts.next().map_or("", |name| name.as_str());
                 if parts.next().as_ref().is_some_and(has_omitted_argument) {
@@ -1129,8 +1158,8 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                     ));
                 }
             }
-            Rule::variable_array => {
-                if read && reads_fgref(&operand, registry) {
+            Rule::variable_array if fgref || long_arrays => {
+                if fgref && read && reads_fgref(&operand, registry) {
                     let (line_no, preview) = locate(&operand);
                     // The value lives only in the output rows, and the control default before the first write is not known.
                     return Err(ParsingError::UnsupportedStatement {
@@ -1140,11 +1169,13 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                         hint: "FGREF can be set but not read back.".to_string(),
                     });
                 }
-                let indices = operand
-                    .clone()
-                    .into_inner()
-                    .nth(1)
-                    .map_or(0, |indices| indices.into_inner().count());
+                let indices = (!long_arrays).then_some(0).unwrap_or_else(|| {
+                    operand
+                        .clone()
+                        .into_inner()
+                        .nth(1)
+                        .map_or(0, |indices| indices.into_inner().count())
+                });
                 if indices > MAX_INDICES && served_name(&operand, registry).is_none() {
                     return Err(context_error(
                         &operand,
@@ -1174,7 +1205,7 @@ fn function_word(call: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> 
         Ok(function) => {
             // An argument is text only as a quoted string or a `<<` chain.
             let may_hold_text = call.as_str().bytes().any(|byte| byte == b'"' || byte == b'<');
-            let text = (may_hold_text && function.kind == FunctionKind::Arithmetic)
+            let text = (!may_skip(!may_hold_text) && function.kind == FunctionKind::Arithmetic)
                 .then(|| arguments.into_iter().flat_map(|arguments| arguments.into_inner()))
                 .and_then(|mut arguments| {
                     arguments.find(|argument| written_as_text(&unwrap_lone_operand(argument.clone())))
