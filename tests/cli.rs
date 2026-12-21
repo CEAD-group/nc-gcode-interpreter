@@ -210,3 +210,26 @@ fn misplaced_byte_order_mark_is_named() {
     assert!(stderr.contains("on line 2"), "{stderr}");
     assert!(stderr.contains("byte order mark (U+FEFF) at column 1"), "{stderr}");
 }
+
+#[test]
+fn malformed_axis_index_map_is_a_usage_error() {
+    let dir = std::env::temp_dir().join("nc-cli-test-axis-index-map");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let input = dir.join("program.mpf");
+    std::fs::write(&input, PROGRAM).expect("write input");
+    for (map, expected) in [
+        ("X:abc", "'X:abc': the index must be a whole number"),
+        ("X", "'X' is not AXIS:INDEX"),
+        (":1", "':1' has no axis name"),
+        ("X:1,X:2", "'X' is given more than once"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nc-gcode-interpreter"))
+            .arg(&input)
+            .args(["--axis-index-map", map])
+            .output()
+            .expect("binary should run");
+        assert!(!output.status.success(), "{map} was accepted");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{map}: {stderr}");
+    }
+}

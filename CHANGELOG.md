@@ -18,6 +18,45 @@ released to PyPI.
   and so are the JSON files of the Python CLI's `--variables` and `--start`.
   They were read with the locale encoding, so the same file could read
   differently on Windows.
+- A run whose interpreter thread fails now raises instead of returning an
+  empty result (#170). An `axis_index_map` key that is not an axis made the
+  thread panic, after which `nc_to_dataframe` returned an empty frame and
+  `nc_to_batches` and `nc_to_rows` yielded nothing, with no exception. That
+  key is now an `NcError` (kind `invalid_input`) naming the key and the
+  axes, raised by the call itself, before the run starts. A panic in the
+  thread raises a `RuntimeError` with the panic message from the `next()`
+  that follows the rows already produced, and a thread that ends with neither
+  a final state nor an error raises a `RuntimeError` as well. A panic on the
+  decode thread of a large streamed program keeps its message.
+- `axis_index_map` keys match axis names without regard to case, as axis
+  names in a program do: `{"x": 1}` gives `FL[X]` and `FL[x]` the index 1.
+  Before, a key was only found when the program wrote the axis exactly as
+  the key. Two keys that name the same axis, such as `x` and `X`, are an
+  `NcError` (kind `invalid_input`).
+- Configured axis names (`axis_identifiers`, `extra_axes`) are not
+  case-sensitive either (#170). Each is brought to its canonical upper-case
+  name once, so `extra_axes=["elx"]` is the axis `ELX` in every role. Before,
+  such an axis was an output column, but `TRANS ELX=2` failed with
+  "Unexpected axis", `FL[elx]` failed with "Undefined variable 'ELX'" and an
+  `axis_index_map` key for it was refused. What changes for a caller:
+  - the `translation` dict of the final state is keyed `ELX`, no longer `elx`
+    (`axes` and the output columns already were upper case);
+  - error texts that list the axes show the canonical names;
+  - an axis named again counts once, whatever its spelling: `extra_axes=["e"]`
+    next to the default `E` is the one axis `E`, as before;
+  - a name that a program could not write as an axis is an `NcError` (kind
+    `invalid_input`) naming the value: it must be ASCII letters, digits and
+    underscores and not start with a digit, so `""`, `" ELX"`, `"E 1"`,
+    `"X-1"` and non-ASCII names are refused. Before, such a name was
+    accepted and never matched. `axis_index_map` keys fold ASCII case only.
+  Such a name is refused by the call itself, before the run starts.
+- An exception raised while `nc_to_batches` or `nc_to_rows` converts a batch,
+  a row or an external-variable access for Python ends the run. Before, a
+  later `next()` could continue past the lost item or raise a second error
+  that hid the first.
+- The CLI's `--axis-index-map` refuses a malformed pair (`X:abc`, `X`,
+  `:1`, or an axis given twice) with a usage error. Before, such a pair was
+  dropped without a message.
 
 ## [v0.4.5] - 2026-12-08
 

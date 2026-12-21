@@ -10,7 +10,8 @@ pub fn fresh_state(input: &str) -> State {
         10_000,
         axis_index_map(),
         allow_undefined(),
-    );
+    )
+    .expect("the experiment's axis_index_map names known axes");
     state.set_input(input);
     state
 }

@@ -211,12 +211,18 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
+/// The name an axis is known by. Axis names are not case-sensitive and the
+/// grammar reads only ASCII names, so it is the ASCII upper case.
+pub(crate) fn canonical_axis_name(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
 impl State {
     /// Creates a new State with the given axis identifiers and configuration.
     ///
     /// # Arguments
     ///
-    /// * `axis_identifiers` - List of valid axis names (e.g., ["X", "Y", "Z", "E"])
+    /// * `axis_identifiers` - The axes by canonical name, as `resolve_axis_identifiers` gives them (e.g., ["X", "Y", "Z", "E"])
     /// * `iteration_limit` - Maximum number of iterations for loops
     /// * `axis_index_map` - Optional mapping of axis names to array indices (e.g., {"E": 4})
     pub fn new(
@@ -225,6 +231,7 @@ impl State {
         axis_index_map: Option<HashMap<String, usize>>,
         allow_undefined_variables: bool,
     ) -> Self {
+        debug_assert!(axis_identifiers.iter().all(|axis| *axis == canonical_axis_name(axis)));
         let mut symbols: HashMap<String, f64> = HashMap::new();
         symbols.insert("TRUE".to_string(), 1.0);
         symbols.insert("FALSE".to_string(), 0.0);
@@ -234,23 +241,13 @@ impl State {
             translation.insert(axis.clone(), 0.0);
         }
 
-        // Validate axis_index_map if provided
-        if let Some(map) = &axis_index_map {
-            for axis in map.keys() {
-                if !axis_identifiers.contains(&axis.to_uppercase()) {
-                    panic!("Axis '{}' in axis_index_map is not a valid axis", axis);
-                }
-            }
-        }
-
         // Pre-resolve every output-column key to its interned &'static str
         // once, up front. Axis identifiers are case-insensitive on lookup, so
-        // the registry is keyed by the uppercased name.
+        // the registry is keyed by the canonical name the identifiers have.
         let mut output_keys: FxMap<String, (ColKind, &'static str)> = FxMap::default();
         for axis in &axis_identifiers {
-            let upper = axis.to_uppercase();
-            let interned = crate::output::intern_column(&upper);
-            output_keys.insert(upper, (ColKind::Axis, interned));
+            let interned = crate::output::intern_column(axis);
+            output_keys.insert(axis.clone(), (ColKind::Axis, interned));
         }
         for &block in BLOCK_ADDRESSES {
             // Block addresses are constants; a direct static lookup is enough,
@@ -268,11 +265,10 @@ impl State {
         }
 
         for axis in &axis_identifiers {
-            let axis = axis.to_uppercase();
             if NON_AXIS_ADDRESSES.contains(&axis.as_str()) {
                 continue;
             }
-            let column = crate::output::fgref_column(&axis);
+            let column = crate::output::fgref_column(axis);
             let interned = crate::output::intern_column(&column);
             output_keys.insert(column, (ColKind::Modal, interned));
         }
@@ -519,7 +515,7 @@ impl State {
 
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
-        self.axis_identifiers.contains(&key.to_uppercase())
+        self.axis_identifiers.contains(&canonical_axis_name(key))
     }
 
     /// Checks if a given key is a block address (e.g. spline PW/SD/PL)
@@ -1177,21 +1173,17 @@ impl State {
         Some(self.other_machine(key, local))
     }
 
-    /// Gets the array index for an axis, if a mapping exists
+    /// The array index `axis_index_map` gives an axis, written in any case.
     pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, ParsingError> {
-        if let Some(map) = &self.axis_index_map {
-            map.get(axis).copied().ok_or_else(|| ParsingError::MissingAxisMapping {
+        // The map is keyed by canonical name (`canonical_axis_index_map`).
+        self.axis_index_map
+            .as_ref()
+            .and_then(|map| map.get(&canonical_axis_name(axis)).copied())
+            .ok_or_else(|| ParsingError::MissingAxisMapping {
                 line_no,
                 preview: preview.to_string(),
                 axis: axis.to_string(),
             })
-        } else {
-            Err(ParsingError::MissingAxisMapping {
-                line_no,
-                preview: preview.to_string(),
-                axis: axis.to_string(),
-            })
-        }
     }
 
     /// Snapshot the end-of-run state for the Python-facing `.state` dict. The
