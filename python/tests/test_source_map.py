@@ -166,7 +166,7 @@ def test_blocks_without_spaces_keep_their_words_and_carry_the_interpreter_error(
     assert diagnostics[0] is None and diagnostics[3] is None
     assert "The word 'N10G55' is not supported" in diagnostics[1]
     assert "The word 'N20G1X3' is not supported" in diagnostics[2]
-    assert smap.words.filter(pl.col("block_id") == 1)["kind"].cast(pl.String).to_list() == ["call"]
+    assert smap.words.filter(pl.col("block_id") == 1)["kind"].cast(pl.String).to_list() == ["unseparated_words"]
     with pytest.raises(NcError, match="The word 'N10G55' is not supported"):
         nc_to_dataframe(program)
 
@@ -465,7 +465,13 @@ def test_names_the_run_refuses_are_refused_with_its_message(names, message):
         ("fgref[A]=57.296", "axis_setting", ("fgref[A]=57.296", "fgref", "A", "57.296")),
         ("ACCLIMA[X]=50", "assignment", ("ACCLIMA[X]=50", "ACCLIMA", "X", "50")),
         ("X10.5Y20.5", "unseparated_words", ("X10.5Y20.5", None, None, "X10.5Y20.5")),
-        ("N10G55", "call", ("N10G55", "N10G55", None, None)),
+        ("N10G55", "unseparated_words", ("N10G55", None, None, "N10G55")),
+        ("X1Y2", "unseparated_words", ("X1Y2", None, None, "X1Y2")),
+        ("G1X3", "unseparated_words", ("G1X3", None, None, "G1X3")),
+        ("M3S1000", "unseparated_words", ("M3S1000", None, None, "M3S1000")),
+        ("T1D1", "unseparated_words", ("T1D1", None, None, "T1D1")),
+        ("X1 Y2Z3", "unseparated_words", ("Y2Z3", None, None, "Y2Z3")),
+        ("X1Y2 P2", "unseparated_words", ("X1Y2 P2", None, None, "X1Y2 P2")),
         ("WHEN $AA_IM[X]>5 DO M8", "synchronized_action", ("WHEN $AA_IM[X]>5 DO M8", "WHEN", None, "$AA_IM[X]>5 DO M8")),
     ],
 )
@@ -473,6 +479,16 @@ def test_the_words_of_the_merged_rules_have_their_kinds(line, kind, word):
     smap = nc_source_map(line)
     assert words_as_text(line, smap)[-1] == (kind, *word)
     coverage_holds(line, smap)
+
+
+def test_words_written_together_are_a_call_when_a_subprogram_has_that_name():
+    line = "N10G55"
+    assert words_as_text(line, nc_source_map(line))[-1][0] == "unseparated_words"
+    supplied = nc_source_map(line, subprograms={"N10G55": "M17\n"})
+    assert words_as_text(line, supplied)[0] == ("call", "N10G55", "N10G55", None, None)
+    assert supplied.blocks["diagnostic"].to_list()[0] is None
+    # A word that is no name and no run of words keeps the kind of a call.
+    assert words_as_text("Q7", nc_source_map("Q7"))[-1][0] == "call"
 
 
 def test_a_synchronized_action_follows_the_words_of_its_block():

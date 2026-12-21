@@ -72,7 +72,7 @@ pub(crate) fn starts_with_a_din_word(name: &str) -> bool {
 
 /// Whether something follows the digits of the DIN word `name` starts with
 /// (`M2X`, `M3_`, `X10Y`, `N10G55`): only then are words written together.
-fn runs_past_a_din_word(name: &str) -> bool {
+pub(crate) fn runs_past_a_din_word(name: &str) -> bool {
     starts_with_a_din_word(name) && name[1..].bytes().any(|b| !b.is_ascii_digit())
 }
 

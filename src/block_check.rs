@@ -786,6 +786,14 @@ fn uncallable(call: &Pair<Rule>, parts: &CallParts, target: CallTarget, locate: 
     ))
 }
 
+/// Whether the check refuses the call word as words written without a blank
+/// (`X1Y2`, `N10G55`), which is how the map names its kind.
+#[cfg_attr(not(test), allow(dead_code))] // The CLI binary has no map.
+pub(crate) fn is_unseparated_words(call: &Pair<Rule>, registry: &Registry) -> bool {
+    let parts = call_parts(call);
+    crate::words::runs_past_a_din_word(&parts.name) && call_target(&parts, registry) != CallTarget::Subprogram
+}
+
 /// Whether the call is the predefined procedure `FGROUP(...)`.
 pub(crate) fn is_fgroup(parts: &CallParts) -> bool {
     parts.name == "FGROUP" && parts.text.contains('(')

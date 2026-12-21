@@ -875,6 +875,7 @@ fn map_line_into(
         line,
         words: std::mem::take(words),
         kind: BlockKind::Statement,
+        registry,
     };
     let mut refusal = None;
     let locate: crate::block_check::Locate = &|_| (line_no, String::new());
@@ -919,6 +920,8 @@ struct Walker<'l> {
     line: &'l str,
     words: Vec<Word>,
     kind: BlockKind,
+    /// The names of the run, which decide what a call word is.
+    registry: &'l Registry<'l>,
 }
 
 impl Walker<'_> {
@@ -1156,6 +1159,10 @@ impl Walker<'_> {
 
     fn call(&mut self, pair: Pair<Rule>) {
         let span = pair_range(&pair);
+        // The kind follows the refusal of the check, which reads the same call.
+        if crate::block_check::is_unseparated_words(&crate::types::Pair::from(pair.clone()), self.registry) {
+            return self.unseparated_words(&pair, None);
+        }
         let (mut path, mut target, mut repetitions) = (None, None, None);
         let mut pcall = false;
         for part in pair.into_inner() {
