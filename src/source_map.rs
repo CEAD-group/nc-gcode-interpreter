@@ -712,18 +712,21 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
         let mut words = Vec::new();
         for segment in &spec.segments {
             let source = &self.sources[segment.source];
+            // No M function is replaced in a replacement subprogram. What such a subprogram calls
+            // cannot be told from the text.
+            let replacements = &self.names.m_function_subprograms;
+            let in_replacement = replacements
+                .values()
+                .any(|name| name.eq_ignore_ascii_case(&self.source_names[segment.source]));
+            let replacement = |number: u32| replacements.get(&number).filter(|_| !in_replacement);
             let registry = &Registry {
                 is_subprogram: &|name| self.registry.contains(name),
                 is_required: &|name| self.names.required_subprograms.iter().any(|required| required == name),
                 missing_m_function: &|number| {
-                    let name = self.names.m_function_subprograms.get(&number)?;
+                    let name = replacement(number)?;
                     (!self.registry.contains(name)).then(|| name.clone())
                 },
-                // A subprogram that a replacement calls cannot be told from the text.
-                replaces_m_function: &|number| {
-                    let replacement = self.names.m_function_subprograms.get(&number);
-                    replacement.is_some_and(|name| !self.source_names[segment.source].eq_ignore_ascii_case(name))
-                },
+                replaces_m_function: &|number| replacement(number).is_some(),
                 is_external: &|name| self.names.external_variables.iter().any(|served| served == name),
                 // The main program is the first source.
                 main_program: segment.source == 0,
@@ -1992,6 +1995,8 @@ pub(crate) mod tests {
             "CTRANS(X,1)",
             "$AA_IW[X]",
             "M6",
+            "M07",
+            "COOL",
             "TC",
             "BAR",
             "PLC",

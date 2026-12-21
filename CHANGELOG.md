@@ -99,6 +99,9 @@ released to PyPI.
     because they decide what a word is: a word that names a supplied
     subprogram is a call, and an M function mapped to a subprogram that is
     not supplied is refused.
+  - One diagnostic depends on how a block is reached and can stand on a
+    block that the run accepts: a replaced M function beside a call, a
+    return or a program end, in a subprogram that a replacement calls.
   - A null diagnostic does not say that the block runs. Values, undefined
     variables, variable types, axis names, jump destinations and the text
     of a called subprogram are checked when the block executes.
@@ -261,14 +264,27 @@ released to PyPI.
 
 ### Fixed
 
-- An M function that a subprogram replaces (`m_function_subprograms`) is the
-  one call of its block. `M06 FOO` ran `FOO` and silently dropped the
-  replacement of `M06`, and `M06 M06` ran it twice. A block with a replaced
-  M function and a call (`M06 FOO`, `FOO M06`), or with two replaced M
-  functions, is now a `parse_context` error, as the control raises alarm
-  14016 for it (MD10716 `$MN_M_NO_FCT_CYCLE_NAME`). Inside the replacement
-  subprogram itself the M function is not replaced and stays an ordinary
-  word.
+- An M function that a subprogram replaces (`m_function_subprograms`)
+  follows the rules of the control (Basic Functions 3.17.2.1, MD10716,
+  alarm 14016):
+  - Its block holds no second replaced M function, no subprogram call, no
+    return and no program end. `M06 FOO` ran `FOO` and silently dropped the
+    replacement of `M06`, `M06 M06` ran it twice, and `M06 M30` ran it after
+    the end of the program. Such a block (`M06 FOO`, `FOO M06`, `M06 M07`
+    with both replaced, `M06 M30`, `M30 M06`, `M06 M17`, `M06 M2`) is now a
+    `parse_context` error. A call that only reaches the output
+    (`M06 MSG("a")`, a cycle that is not supplied) is no subprogram call
+    and runs as before.
+  - Within a replacement subprogram, and in what it calls, no M function is
+    replaced. Before, only the M function of that subprogram itself was
+    left alone, so with `{6: "TC", 7: "COOL"}` an `M07` inside `TC` ran
+    `COOL`. It is now an ordinary M function there.
+  - The source map applies the rule to the text: no M function is replaced
+    in a subprogram that is a replacement. A subprogram that a replacement
+    calls is also called from elsewhere, or not, which the text does not
+    say, so the map reads its M functions as replaced. For such a
+    subprogram the map can show this diagnostic on a block that the run
+    accepts when it comes from the replacement.
 - A call with a repeat count and no axis word (`FOO P3`) is no motion block.
   Its count was taken for an axis value, so the block raised
   `feed_not_programmed` under `G1` without a feed, and it used up the

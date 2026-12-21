@@ -2677,7 +2677,7 @@ M30
         extra_axes: &'static [&'static str],
     }
 
-    const NAMES: [Names; 4] = [
+    const NAMES: [Names; 5] = [
         Names {
             subprograms: &[],
             required: &[],
@@ -2710,6 +2710,18 @@ M30
             m_functions: &[],
             external: &[],
             extra_axes: &["S1", "Q"],
+        },
+        // Two M function replacements; the first programs the M function of the second.
+        Names {
+            subprograms: &[
+                ("TC", "G0 X7\nM07\nM07 FOO\nM17\n"),
+                ("COOL", "G0 X8\nM17\n"),
+                ("FOO", "M17\n"),
+            ],
+            required: &[],
+            m_functions: &[(6, "TC"), (7, "COOL")],
+            external: &[],
+            extra_axes: &[],
         },
     ];
 
@@ -2888,17 +2900,21 @@ M30
     }
 
     #[test]
-    fn a_replaced_m_function_is_the_one_call_of_its_block() {
-        // MD10716: a block with an M function replacement holds no other call (alarm 14016).
+    fn a_replaced_m_function_shares_its_block_with_no_call_return_or_end() {
+        // Basic Functions 3.17.2.1 and alarm 14016.
         let _guard = env_lock();
-        let names = &NAMES[2];
+        let names = &NAMES[4];
         for program in [
-            "X1\nM3 FOO",
-            "X1\nFOO M3",
-            "X1\nG1 F1 X2 M3 FOO",
-            "X1\nM3 FOO P2",
-            "X1\nM3 M03",
-            "X1\nM5 M3 M3",
+            "X1\nM06 FOO",
+            "X1\nFOO M06",
+            "X1\nG0 X2 M06 FOO",
+            "X1\nM06 FOO P2",
+            "X1\nM06 M06",
+            "X1\nM5 M06 M07",
+            "X1\nM06 M30",
+            "X1\nM30 M06",
+            "X1\nM06 M17",
+            "X1\nM2 M07",
         ] {
             let diagnostics = names.diagnostics(program);
             for stage1 in [false, true] {
@@ -2917,9 +2933,22 @@ M30
                 assert!(matches!(origin, crate::errors::Origin::Text), "{program:?}: {origin:?}");
             }
         }
-        // An M function that no subprogram replaces is no call.
+        // A call that only reaches the output is no subprogram call, an M function without a
+        // replacement is free, and TC itself programs `M07 FOO`, where nothing is replaced.
+        let program = "M06 MSG(\"a\")\nMSG(\"a\") M06\nM06 STOPRE\nM07 CYCLE9(1)\nM5 FOO\nM3 M5\nM06\nM30";
+        assert!(names.diagnostics(program).iter().all(Option::is_none));
         for stage1 in [false, true] {
-            assert!(names.run("M5 FOO\nM3 M5\nM3", stage1).is_none());
+            assert!(names.run(program, stage1).is_none());
+        }
+        // Two calls stay the limit of the output row, which is no rule of the control.
+        for stage1 in [false, true] {
+            let error = names.run("FOO MSG(\"a\")", stage1).expect("two calls");
+            assert!(
+                error.error.to_string().contains("one call per block"),
+                "{}",
+                error.error
+            );
+            assert!(!error.error.to_string().contains("14016"), "{}", error.error);
         }
     }
 

@@ -696,12 +696,20 @@ impl PresetAlone {
 
 /// A block holds one subprogram call: the output row has one call cell, and
 /// a second call would silently replace the first. A repeat count before the
-/// name would otherwise run the call once or set a variable P. An M function
-/// that a subprogram replaces is a call of its block (MD10716, alarm 14016).
+/// name would otherwise run the call once or set a variable P.
+///
+/// A block with an M function that a subprogram replaces holds no second
+/// replacement, no subprogram call, no return and no program end (Basic
+/// Functions 3.17.2.1, MD10716, alarm 14016). A call that only reaches the
+/// output (`MSG(...)`) is no subprogram call.
 #[derive(Default)]
 struct CallOrder<'i> {
     first: Option<Pair<'i, Rule>>,
     count_before: Option<Pair<'i, Rule>>,
+    /// The replaced M function of the block.
+    replaced: Option<Pair<'i, Rule>>,
+    /// The first word that a replaced M function cannot share its block with.
+    excluded: Option<(Pair<'i, Rule>, &'static str)>,
     error: Option<ParsingError>,
 }
 
@@ -713,7 +721,9 @@ impl<'i> CallOrder<'i> {
         }
         if word.as_rule() == Rule::m_command {
             if m_function_number(word.as_str()).is_some_and(|number| (registry.replaces_m_function)(number)) {
-                self.one_call(word, locate);
+                self.replaced_m_function(word, locate);
+            } else if crate::interpret_rules::is_end_of_program_m_code(word.as_str().trim()) {
+                self.excludes_replacement(word, "the return or program end", locate);
             }
             return;
         }
@@ -766,29 +776,54 @@ impl<'i> CallOrder<'i> {
             ));
             return;
         }
-        self.one_call(call, locate);
+        if let Some(first) = &self.first {
+            self.error = Some(context_error(
+                call,
+                "subprogram call",
+                format!(
+                    "{} follows the call {} in the same block; program one call per block",
+                    call.as_str().trim(),
+                    first.as_str().trim()
+                ),
+                locate,
+            ));
+            return;
+        }
+        self.first = Some(call.clone());
+        if target == CallTarget::Subprogram {
+            self.excludes_replacement(call, "the subprogram call", locate);
+        }
     }
 
-    /// Take `call`, a call word or a replaced M function, as the call of the block.
-    fn one_call(&mut self, call: &Pair<'i, Rule>, locate: Locate) {
-        let Some(first) = &self.first else {
-            self.first = Some(call.clone());
-            return;
-        };
-        let replaced = |word: &Pair<Rule>| word.as_rule() == Rule::m_command;
-        let named = |word: &Pair<Rule>| match replaced(word) {
-            true => format!("the M function {}", word.as_str().trim()),
-            false => format!("the call {}", word.as_str().trim()),
-        };
-        let mut message = format!(
-            "{} follows {} in the same block; program one call per block",
-            call.as_str().trim(),
-            named(first)
-        );
-        if replaced(call) || replaced(first) {
-            message.push_str(". An M function that a subprogram replaces is a call (MD10716, alarm 14016)");
+    /// Read an M function that a subprogram replaces.
+    fn replaced_m_function(&mut self, word: &Pair<'i, Rule>, locate: Locate) {
+        if let Some(first) = self.replaced.clone() {
+            self.replacement_error(word, &first, "the replaced M function", locate);
+        } else if let Some((other, what)) = self.excluded.clone() {
+            self.replacement_error(word, &other, what, locate);
+        } else {
+            self.replaced = Some(word.clone());
         }
-        self.error = Some(context_error(call, "subprogram call", message, locate));
+    }
+
+    /// Read a word that the block of a replaced M function cannot hold.
+    fn excludes_replacement(&mut self, word: &Pair<'i, Rule>, what: &'static str, locate: Locate) {
+        if let Some(replaced) = self.replaced.clone() {
+            self.replacement_error(word, &replaced, "the replaced M function", locate);
+        } else {
+            self.excluded.get_or_insert_with(|| (word.clone(), what));
+        }
+    }
+
+    fn replacement_error(&mut self, word: &Pair<Rule>, first: &Pair<Rule>, what: &str, locate: Locate) {
+        let message = format!(
+            "{} follows {what} {} in the same block. A block with an M function that a subprogram replaces \
+             holds no second replacement, no subprogram call, no return and no program end \
+             (Basic Functions 3.17.2.1, alarm 14016)",
+            word.as_str().trim(),
+            first.as_str().trim()
+        );
+        self.error = Some(context_error(word, "M function replacement", message, locate));
     }
 
     fn verdict(self) -> Result<(), ParsingError> {

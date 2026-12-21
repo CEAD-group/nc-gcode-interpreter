@@ -1495,10 +1495,12 @@ fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, Run
 }
 
 /// The subprogram that replaces the M function `number` at this point of
-/// the run. The replacement does not apply inside itself.
+/// the run. Within a replacement subprogram, and in what it calls, no M
+/// function is replaced (Basic Functions 3.17.2.1).
 fn replacing_subprogram(number: u32, state: &State) -> Option<&String> {
     let name = state.ext.m_functions.get(&number)?;
-    (!state.ext.frames.iter().any(|frame| &frame.name == name)).then_some(name)
+    let replaces = |frame: &crate::subprogram::Frame| state.ext.m_functions.values().any(|name| name == &frame.name);
+    (!state.ext.frames.iter().any(replaces)).then_some(name)
 }
 
 /// Call `check` with the names of the run, as the block check reads them.
@@ -1507,7 +1509,7 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
         is_subprogram: &|name| state.ext.subprograms.contains_key(name),
         is_required: &|name| state.ext.required.contains(name),
         missing_m_function: &|number| {
-            let name = state.ext.m_functions.get(&number)?;
+            let name = replacing_subprogram(number, state)?;
             (!state.ext.subprograms.contains_key(name)).then(|| name.clone())
         },
         replaces_m_function: &|number| replacing_subprogram(number, state).is_some(),
