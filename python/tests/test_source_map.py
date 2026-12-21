@@ -376,6 +376,21 @@ class IterableProvider:
         pass
 
 
+def test_a_provider_without_names_is_the_same_error_for_the_map_and_the_run():
+    class Nameless:
+        def read(self, name, indices):
+            return 0.0
+
+        def write(self, name, indices, value):
+            pass
+
+    with pytest.raises(AttributeError, match="has no attribute 'names'") as run:
+        nc_to_dataframe("X1\n", external_variables=Nameless())
+    with pytest.raises(AttributeError) as mapped:
+        nc_source_map("X1\n", external_variables=Nameless())
+    assert str(mapped.value) == str(run.value)
+
+
 def test_the_names_of_a_provider_are_its_names_attribute():
     # The run reads `names`, so the map does too, also when the provider is iterable.
     program = "DEF REAL PLC_VALUE\n"

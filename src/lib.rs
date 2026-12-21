@@ -1491,10 +1491,11 @@ mod python_bindings {
                     "external_variables must be a list of names, not a single string",
                 ));
             }
-            Some(names) => names
-                .try_iter()?
-                .map(|name| name?.extract::<String>())
-                .collect::<PyResult<_>>()?,
+            Some(names) => match names.try_iter() {
+                Ok(names) => names.map(|name| name?.extract::<String>()).collect::<PyResult<_>>()?,
+                // Neither names nor a provider: the error the run gives for it.
+                Err(_) => provider_names(names)?,
+            },
         };
         let main = if input_is_path {
             let text = std::fs::read_to_string(&*input)
