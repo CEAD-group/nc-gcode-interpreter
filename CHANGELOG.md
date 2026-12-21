@@ -8,6 +8,16 @@ released to PyPI.
 
 ### Fixed
 
+- A program, subprogram or definition file that starts with a UTF-8 byte
+  order mark (U+FEFF) is read as if the mark were absent (#141). It was
+  refused with a parse error on line 1. Only one leading mark is skipped. A
+  mark anywhere else outside a comment or a string is still refused, and the
+  parse error now names it with its column, because the mark has zero width
+  and the line shown looks valid.
+- A definition file given as a path is read as UTF-8, like the program path,
+  and so are the JSON files of the Python CLI's `--variables` and `--start`.
+  They were read with the locale encoding, so the same file could read
+  differently on Windows.
 - A run whose interpreter thread fails now raises instead of returning an
   empty result (#170). An `axis_index_map` key that is not an axis made the
   thread panic, after which `nc_to_dataframe` returned an empty frame and

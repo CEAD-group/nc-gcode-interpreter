@@ -143,6 +143,7 @@ enum DefinitionLine {
 /// are interpreted; line numbers in errors are those of the file. Returns
 /// whether the file switches the transformation off (TRAFOOF).
 fn read_definition_file(text: &str, state: &mut State) -> Result<bool, ParsingError> {
+    let text = crate::interpreter::without_byte_order_mark(text);
     let mut transformation_off = false;
     let mut kept = String::with_capacity(text.len());
     let mut declared = HashSet::new();
@@ -195,18 +196,8 @@ fn classify_definition_line(
     if trimmed.starts_with('%') || trimmed.to_uppercase().starts_with("$PATH") {
         return Ok(DefinitionLine::Skip);
     }
-    let parsed = NCParser::parse(Rule::single_line, line).map_err(|e| {
-        let column = match &e.line_col {
-            pest::error::LineColLocation::Pos((_, col)) | pest::error::LineColLocation::Span((_, col), _) => *col,
-        };
-        ParsingError::ParsingContext {
-            line_no,
-            column: Some(column),
-            preview: line.to_string(),
-            context: "definition file".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
-        }
-    })?;
+    let parsed = NCParser::parse(Rule::single_line, line)
+        .map_err(|e| crate::interpreter::syntax_error(&e, line_no, Some(line), "definition file"))?;
     let block = parsed
         .into_iter()
         .next()

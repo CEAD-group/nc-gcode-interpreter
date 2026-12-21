@@ -523,21 +523,8 @@ fn execute_streamed(
 
 fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<Pair<'i, Rule>, ParsingError> {
     let mut parsed = NCParser::parse(Rule::single_line, line).map_err(|e| {
-        let (local_line, column) = match e.line_col {
-            pest::error::LineColLocation::Pos(pos) => pos,
-            pest::error::LineColLocation::Span(start, _) => start,
-        };
-        let line_no = offset + local_line;
-        ParsingError::ParsingContext {
-            line_no,
-            column: Some(column),
-            preview: state
-                .get_line(line_no)
-                .unwrap_or("(could not retrieve line)")
-                .to_string(),
-            context: "line parsing".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
-        }
+        let line_no = offset + crate::interpreter::error_position(&e).0;
+        crate::interpreter::syntax_error(&e, line_no, state.get_line(line_no), "line parsing")
     })?;
     let block = parsed
         .next()
@@ -881,21 +868,8 @@ fn sparse_source(lines: &[&str], decode_results: &[Vec<DecodeResult>], input_byt
 /// column, with the original line as preview.
 fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::iterators::Pairs<'i, Rule>, ParsingError> {
     let mut parsed = NCParser::parse(Rule::sparse_lines, sparse).map_err(|e| {
-        let (line_no, col) = match &e.line_col {
-            pest::error::LineColLocation::Pos(pos) => *pos,
-            pest::error::LineColLocation::Span(start, _) => *start,
-        };
-        let preview = state
-            .get_line(line_no)
-            .unwrap_or("(could not retrieve line)")
-            .to_string();
-        ParsingError::ParsingContext {
-            line_no,
-            column: Some(col),
-            preview,
-            context: "line parsing".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
-        }
+        let line_no = crate::interpreter::error_position(&e).0;
+        crate::interpreter::syntax_error(&e, line_no, state.get_line(line_no), "line parsing")
     })?;
     Ok(parsed
         .next()
