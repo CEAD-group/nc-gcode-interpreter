@@ -2381,6 +2381,31 @@ M30
     }
 
     #[test]
+    fn a_string_ends_on_its_line() {
+        // #178: both drivers and the map stop at the line that opens the string.
+        let _guard = env_lock();
+        for (program, line) in [
+            ("MSG(\"a\nb\")\nG1 X1 F1", 1),
+            ("IF 1==1\nMSG(\"A\nB\")\nENDIF", 2),
+            ("R1=1\nDEF STRING[9] STR1=\"a\r\nb\"", 2),
+        ] {
+            for names in &NAMES {
+                let diagnostics = names.diagnostics(program);
+                for stage1 in [false, true] {
+                    let error = names.run(program, stage1).unwrap_or_else(|| panic!("{program:?} runs"));
+                    assert_eq!(
+                        error.error.location().map(|location| location.line),
+                        Some(line),
+                        "{program:?}"
+                    );
+                    let origin = assert_error_is_mapped(program, &error, &diagnostics);
+                    assert!(matches!(origin, crate::errors::Origin::Text), "{program:?}: {origin:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn map_diagnostics_are_the_refusals_of_the_interpreter() {
         // #163: each line as a program. A line with a diagnostic does not run, and
         // its error is the diagnostic: no value is evaluated before the block check.

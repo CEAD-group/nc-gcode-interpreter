@@ -1911,6 +1911,8 @@ pub(crate) mod tests {
             "R1=CTRANS(X,1)",
             "$AA_IW[X]=1",
             "R1=1+\"abc\"",
+            "MSG(\"A",
+            "B\")",
         ];
         let mut seed = seed;
         let mut next = |bound: usize| {

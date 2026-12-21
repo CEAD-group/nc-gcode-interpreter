@@ -112,6 +112,12 @@ released to PyPI.
   refused with a parse error on line 1. Only one leading mark is skipped; a
   mark anywhere else is still refused.
 
+- A string literal ends on its line (#178). A string that continued on the
+  next line ran when the whole program was parsed at once and was a parse
+  error on the line-by-line path. It is now a parse error on the line that
+  opens the string on both paths, and the source map shows the same error
+  on that line.
+
 ## [v0.4.5] - 2026-12-08
 
 ### Added

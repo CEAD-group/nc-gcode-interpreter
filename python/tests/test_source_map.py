@@ -388,6 +388,26 @@ def test_the_names_of_a_provider_are_its_names_attribute():
     assert nc_source_map(program, external_variables=names).blocks["diagnostic"][0] == diagnostic
 
 
+@pytest.mark.parametrize(
+    "program, line",
+    [
+        ('MSG("a\nb")\nG1 X1 F1\n', 1),
+        ('IF 1==1\nMSG("A\nB")\nENDIF\n', 2),
+        ('X1\nDEF STRING[9] STR1="a\r\nb"\n', 2),
+    ],
+)
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_string_ends_on_its_line(program, line, stage1, monkeypatch):
+    # #178: no row can carry the id of a block the map does not have.
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(program, include_block_ids=True)
+    assert excinfo.value.line == line
+    blocks = nc_source_map(program).blocks
+    assert blocks["kind"][line - 1] == "unparsed"
+    assert blocks["diagnostic"][line - 1] in " ".join(str(excinfo.value).split())
+
+
 def test_names_the_run_serves_are_not_refused():
     served = ["fgref", "$AA_IW"]
     assert nc_source_map("R1=FGREF[X]\n$AA_IW[X]=1\n", external_variables=served).blocks["diagnostic"].to_list() == [
