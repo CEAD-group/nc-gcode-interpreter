@@ -8,6 +8,63 @@ released to PyPI.
 
 ### Added
 
+- `ACC[<axis>]=<pct>`, `JERKLIM[<axis>]=<pct>` and `VELOLIM[<axis>]=<pct>`
+  are modal per-axis state, like `FGREF[<axis>]` (#168, manual 3.7.7,
+  4.14.11.2 and 4.14.11.1). Each programmed axis gets a forward-filled float
+  column named as programmed with the axis in upper case (`JERKLIM[X]`,
+  `ACC[RA1]`), placed after the `FGREF` columns. A column exists only when
+  the program or the start state sets it, and null means 100 %, the value
+  from machine data. The index is an axis name, so no `axis_index_map` entry
+  is needed; these statements used to need one, were then stored as an array
+  variable and never reached the output.
+  - The value may be an expression and is checked after evaluation: a whole
+    number from 1 to 200 for `ACC` and `JERKLIM`, from 1 to 100 for
+    `VELOLIM`. Any other value is an error of the new kind
+    `value_out_of_range`. A fraction (`ACC[X]=50.5`) is refused and not
+    rounded: the manual gives the type as INT in 3.7.7 and as unsigned REAL
+    in 5.2.2, so what the control stores for a fraction is not established.
+    A whole number written or computed as a REAL (`50.0`, `0.5*100`) is
+    accepted. A computed value that equals a whole number by the relative
+    tolerance of 1e-12 the control uses to compare REAL values (manual
+    4.1.3.6), such as `1.1*100`, is stored as that whole number.
+  - The index is resolved by one rule, shared with `FGREF`. A configured
+    channel axis is taken, also one named like a spindle (`S1` in
+    `axis_identifiers`). Otherwise a spindle (`S`, `S<n>`, `SPI(<n>)`) is an
+    `unsupported_statement` error, because spindles are not modelled; the
+    message says that `JERKLIM` and `FGREF` have no spindle form. Any other
+    index, including the addresses `N`, `F`, `D` and `T`, is an
+    `unexpected_axis` error whose text lists the channel axes only.
+  - `JERKLIM` acts only while `SOFT` is active. A motion block that runs
+    with a `JERKLIM` other than 100 while `BRISK` or `DRIVE` is active gives
+    a warning, once per axis and run, and the value stays in its column.
+    While `gg21_accel_profile` is still null the reset value of G group 21
+    decides (machine data MD20150, `BRISK` from the factory), so the first
+    such motion block gives one warning per run that names
+    `start["g_groups"]["gg21_accel_profile"]` as the place to state it.
+  - `unsupported_statement` errors instead of a silently dropped value: the
+    coupling variants `ACCLIMA`, `JERKLIMA` and `VELOLIMA` (manual 4.14.2.2),
+    reading any of the settings (`R1=JERKLIM[X]`), `SET` or `REP` on them or
+    on `FGREF`, and a command without its axis index, written (`ACC=50`) or
+    read (`R1=ACC`), which used to be a variable.
+  - None of the commands, `FGREF` included, is a variable name. A
+    `variables` entry or a `start["symbol_table"]` or `start["string_table"]`
+    entry of such a name is an `invalid_input` error, and so is such a name
+    among the `names` of an `external_variables` provider, refused before the
+    provider is called. `DEF REAL
+    ACC[X]=50`, `DEF REAL FGREF[A]=50`, `DEF REAL ACC[5]` and `DEF INT
+    JERKLIM` are `reserved_name_used_as_variable` errors; they used to be
+    accepted, and a value given with an axis index was dropped.
+  - The `start` input and the returned state carry them under the keys
+    `acc`, `jerklim` and `velolim`, each a dict of axis to percentage next
+    to `fgref`, so a run that resumes from a returned state keeps them. The
+    start values are checked by the same rule as programmed values. Two
+    keys that name the same axis (`{"x": 50, "X": 60}`) are an
+    `invalid_input` error, also under `fgref`.
+  - The interpreter does not model the reset of these values at M30 or at a
+    channel reset (MD32320 `DYN_LIMIT_RESET_MASK` bit 0). The returned state
+    carries what the program set last, and a run starts with what `start`
+    gives it.
+
 - `nc_source_map(program, subprograms=None, lines=None, ...)` (#163) parses a
   program without executing it and returns a `SourceMap` with two polars
   tables. `blocks` has one row per line of the main program and of each
@@ -20,7 +77,10 @@ released to PyPI.
   arguments, strings (also in a condition, a `CASE` or a `RET`), the path of
   a `PCALL`, a repeat count (`P3`) and lines that never run are all mapped.
   Every byte of a parsed line that is not a space or a tab lies in one
-  top-level word.
+  top-level word. A per-axis setting (`ACC[X]=50`) is an `axis_setting`
+  word, words written without a blank between them (#140) are one
+  `unseparated_words` word, and a synchronized action is one
+  `synchronized_action` word from its first keyword to the end of the block.
   - `kind` is what the grammar reads the line as. `unparsed` is a line the
     grammar cannot read; it has no words.
   - `diagnostic` is the error the interpreter raises for the block before
@@ -29,8 +89,12 @@ released to PyPI.
     without spaces (#140), a second call in the block, an unknown G code, a
     frame instruction after another statement or with words it does not
     take, a sixth M code, `RET` with arguments, an unknown function or a
-    wrong number of arguments, a read of `FGREF`). A refused block keeps its
-    kind and its words. Pass the names of the run (`subprograms`,
+    wrong number of arguments, a word that is no valid name and no supplied
+    subprogram, a synchronized action, a per-axis setting that is read,
+    written without its axis index, filled with `SET` or `REP`, written as
+    a coupling variant or for the spindle `S` or `SPI(<n>)`). A refused
+    block keeps its kind and its words. The names given to the map are
+    refused with the `ValueError` message of the run. Pass the names of the run (`subprograms`,
     `required_subprograms`, `m_function_subprograms`, `external_variables`),
     because they decide what a word is: a word that names a supplied
     subprogram is a call, and an M function mapped to a subprogram that is
@@ -52,6 +116,91 @@ released to PyPI.
   the innermost subprogram for a row produced inside a call.
 
 ### Changed
+
+- A synchronized action is an `unsupported_statement` error (manual 4.18,
+  #138 asks to parse and skip them). A block that holds `DO`, with or
+  without `ID=<n>` or `IDS=<n>` and a `WHEN`, `WHENEVER`, `FROM` or `EVERY`
+  condition before it, is refused whole and none of its words runs. Before,
+  `DO` was taken as a call of an unknown subprogram and the actions after it
+  ran as statements of the program (`ID=1 DO R1=5` set `R1`), and the forms
+  with a condition were parse errors. `DO`, `WHEN`, `WHENEVER`, `FROM` and
+  `EVERY` are no subprogram names any more: one of them as a name in
+  `subprograms`, `required_subprograms` or `m_function_subprograms` is an
+  `invalid_input` error. They stay usable as variable names.
+- The inputs that name subprograms are checked as one, by the call itself,
+  before the run starts. Two `subprograms` keys that differ only in case
+  were a plain `ValueError` there and are now an `NcError` of kind
+  `invalid_input` with the text `Invalid subprograms: more than one entry
+  for FOO (names are not case-sensitive)`. `NcError` is a `ValueError`, so
+  `except ValueError` still catches it.
+- `FOR` takes a numeric variable of the program as its counter. A per-axis
+  setting, an axis or a block address as counter (`FOR ACC[X]=1 TO 3`, `FOR
+  Y=1 TO 3`) is an `unsupported_statement` error; before, the loop body was
+  skipped without a message, and `NC_VM=1` panicked.
+- `FGREF` values are checked by one rule for the program and the `start`
+  input: a number of 0 or more, as the address takes an unsigned REAL
+  (manual 5.2.2). A negative `FGREF[<axis>]` in a program was accepted and
+  is now a `value_out_of_range` error; `start={"fgref": {"A": 0}}` was an
+  `invalid_input` error and is now accepted, so every returned state is a
+  valid start.
+- `FGREF[S]`, `FGREF[S1]` and `FGREF[SPI(1)]` are `unsupported_statement`
+  errors like the spindle index of the other per-axis settings; `FGREF[S]`
+  was an `unexpected_axis` error. The `unexpected_axis` text of `FGROUP` and
+  `FGREF` lists the channel axes only, without `N`, `F`, `S`, `D` and `T`.
+- `sanitize_dataframe` places the per-axis setting columns after the other
+  value columns in the order `FGREF`, `ACC`, `JERKLIM`, `VELOLIM`, as
+  `nc_to_dataframe` does; it used to sort them alphabetically among the
+  other columns.
+- A key of `start` that names an axis (under `axes`, `translation`,
+  `fine_translation`, `axis_scale`, `fgref`, `acc`, `jerklim` and `velolim`,
+  and the names in `fgroup`) is resolved by the rule of the configured axis
+  names (#170): ASCII case is ignored and the key is otherwise taken as
+  written. A key with blanks around it (`" x "`), or one that only Unicode
+  case folding maps onto an axis, was accepted and is now an `invalid_input`
+  error, as it is in `axis_index_map`. The names of an `fgroup` list may
+  still have blanks around the commas.
+- A block whose words are written without a blank between them is refused
+  with an `unsupported_statement` error on its line when it runs (#140). The
+  words are not split: a numeric extension must be followed by `=` or
+  another special character (manual 3.2.2.3), which suggests that the
+  controller reads `X10Y20` as two words, but this has not been checked on a
+  controller. Both execution paths raise the same error, which names the
+  word as written, for every form: `N10G55`, `N20G1X3`, `X10Y20`, a leading
+  M word (`M3S1000`, `M30X5`), decimal, negative and leading-dot values
+  (`X10.5Y20.5`, `X-10Y-20`, `X.5Y1`), the `=` forms (`X=10Y=20`,
+  `X10Y=20`, `M30B=-2`), an underscore after a number (`X10_Y20`),
+  lowercase, a frame instruction (`TRANS X10Y20`) and a word with
+  parentheses (`N10G55(1)`). `M3S1000`, `M30X5`, `M30B=-2` and `X10_Y20`
+  were read as two words, and `X10Y=20` stored a variable `X10Y`; the others
+  were called as a subprogram with a warning, so their words had no effect,
+  or gave a generic parse error. A value in brackets or quotes ends its word
+  unambiguously, so the next word may still follow it without a blank
+  (`Z=IC(-10)E=IC(2)`, `T="A"M6`).
+- These forms are refused when their block runs, like every statement the
+  interpreter does not support. The forms that were a parse error
+  (`X10.5Y20.5`, `X=10Y=20`) stopped the whole program before; in a block
+  that never runs, such as the body of `IF 0`, they are now not refused.
+- A bare word is called only when it is a registered subprogram or a valid
+  name: one that starts with two letters or underscores (manual 3.15.5), or
+  an L number such as `L100`. Any other word, with or without arguments, is
+  refused with an `unsupported_statement` error: an axis word with a letter
+  typo (`Y2O`), `R10`, a single letter. These were recorded as subprogram
+  calls. A registered subprogram takes precedence whatever its name
+  (`subprograms={"A1B": ...}`).
+- An assignment to a name that nothing declares and that starts with an
+  address letter and a digit (`M30B=-2`, `X10Y=20`, `Q7=5`) is refused with
+  the same error. So is an element of such a name (`M3FL[E]=5`,
+  `M3FL[0]=SET(1,2)`), before its index is resolved, so the error names the
+  word and not a missing `axis_index_map` entry. A name that exists only
+  because `allow_undefined_variables` gave an undefined read the value 0 is
+  not declared (`R1=M30B` then `M30B=-2`, or `M30B=M30B+1`). Declared
+  variables (`DEF REAL X1A`), names supplied through `variables` or `start`,
+  PROC parameters, R parameters, axes and NC addresses are unchanged.
+- `iteration_limit=0` is refused (#179) with `NcError` of kind
+  `invalid_input` on `nc_to_dataframe`, `nc_to_batches` and `nc_to_rows`,
+  raised by the call itself, before the run starts, and with an error from
+  the command line (`--iteration_limit 0`). It stopped every loop before or
+  after its first pass, depending on the execution path.
 
 - A block with a skip marker (`/`, `/1`) is refused with an
   `unsupported_statement` error on its line when it runs, instead of a parse
@@ -78,6 +227,16 @@ released to PyPI.
   other kind than its type, a `DEF` of a served variable or of a block
   address (`PW`, `SD`, `PL`, ...), a quoted string as a `FOR` counter, as
   the value of a served variable or as a character of a system variable.
+  The refusals of #140 and #168 that the text decides are checked at the
+  same point: words without a blank, a word that is no valid name, a
+  synchronized action, a per-axis setting without its axis index, read
+  back, filled with `SET` or `REP`, written as a coupling variant or for
+  the spindle `S` or `SPI(<n>)`, a `DEF` of a setting command, and a
+  per-axis setting or a block address as a `FOR` counter. A block with one
+  of these reports it before an error that the run finds in the same block
+  (an unknown axis in `FOR ACC[Q]=1 TO 2`, an undefined variable beside
+  `N10G55`). `ACC[S1]` stays a matter of the run, because a machine may
+  have an axis named `S1`.
   The arguments of a call that reaches the output as written (`MSG(...)`, a
   cycle that is not supplied) are not evaluated and not checked.
 
@@ -94,23 +253,76 @@ released to PyPI.
 
 - A subprogram with an empty name is refused; it could not be called.
 
-- A block whose words have no spaces between them (`N10G55`, `N20G1X3`,
-  `X10Y20`) or that holds an axis word with a letter typo (`Y2O`) is refused
-  with an `unsupported_statement` error on its line when it runs (#140). It
-  was called as a subprogram with only a warning, so its words had no
-  effect. A subprogram called by its name starts with two letters or an
-  underscore and a letter (manual 4.2.1.2), so such a word cannot be a call.
-  `L10`, calls with arguments and other names are unchanged.
-
 ### Fixed
+
+- A call with a repeat count and no axis word (`FOO P3`) is no motion block.
+  Its count was taken for an axis value, so the block raised
+  `feed_not_programmed` under `G1` without a feed, and it used up the
+  once-per-axis `JERKLIM` warning (#168) before the first real motion. A
+  block now moves when it holds a value for a channel axis.
+- A program, subprogram or definition file that starts with a UTF-8 byte
+  order mark (U+FEFF) is read as if the mark were absent (#141). It was
+  refused with a parse error on line 1. Only one leading mark is skipped. A
+  mark anywhere else outside a comment or a string is still refused, and the
+  parse error now names it with its column, because the mark has zero width
+  and the line shown looks valid.
+- A definition file given as a path is read as UTF-8, like the program path,
+  and so are the JSON files of the Python CLI's `--variables` and `--start`.
+  They were read with the locale encoding, so the same file could read
+  differently on Windows.
+- A run whose interpreter thread fails now raises instead of returning an
+  empty result (#170). An `axis_index_map` key that is not an axis made the
+  thread panic, after which `nc_to_dataframe` returned an empty frame and
+  `nc_to_batches` and `nc_to_rows` yielded nothing, with no exception. That
+  key is now an `NcError` (kind `invalid_input`) naming the key and the
+  axes, raised by the call itself, before the run starts. A panic in the
+  thread raises a `RuntimeError` with the panic message from the `next()`
+  that follows the rows already produced, and a thread that ends with neither
+  a final state nor an error raises a `RuntimeError` as well. A panic on the
+  decode thread of a large streamed program keeps its message.
+- `axis_index_map` keys match axis names without regard to case, as axis
+  names in a program do: `{"x": 1}` gives `FL[X]` and `FL[x]` the index 1.
+  Before, a key was only found when the program wrote the axis exactly as
+  the key. Two keys that name the same axis, such as `x` and `X`, are an
+  `NcError` (kind `invalid_input`).
+- Configured axis names (`axis_identifiers`, `extra_axes`) are not
+  case-sensitive either (#170). Each is brought to its canonical upper-case
+  name once, so `extra_axes=["elx"]` is the axis `ELX` in every role. Before,
+  such an axis was an output column, but `TRANS ELX=2` failed with
+  "Unexpected axis", `FL[elx]` failed with "Undefined variable 'ELX'" and an
+  `axis_index_map` key for it was refused. What changes for a caller:
+  - the `translation` dict of the final state is keyed `ELX`, no longer `elx`
+    (`axes` and the output columns already were upper case);
+  - error texts that list the axes show the canonical names;
+  - an axis named again counts once, whatever its spelling: `extra_axes=["e"]`
+    next to the default `E` is the one axis `E`, as before;
+  - a name that a program could not write as an axis is an `NcError` (kind
+    `invalid_input`) naming the value: it must be ASCII letters, digits and
+    underscores and not start with a digit, so `""`, `" ELX"`, `"E 1"`,
+    `"X-1"` and non-ASCII names are refused. Before, such a name was
+    accepted and never matched. `axis_index_map` keys fold ASCII case only.
+  Such a name is refused by the call itself, before the run starts.
+- An exception raised while `nc_to_batches` or `nc_to_rows` converts a batch,
+  a row or an external-variable access for Python ends the run. Before, a
+  later `next()` could continue past the lost item or raise a second error
+  that hid the first.
+- The CLI's `--axis-index-map` refuses a malformed pair (`X:abc`, `X`,
+  `:1`, or an axis given twice) with a usage error. Before, such a pair was
+  dropped without a message.
+- A `FOR` loop counts its passes against `iteration_limit` (#179), by the
+  rule that `WHILE`, `LOOP` and `REPEAT` already follow: a loop entry that
+  reaches `iteration_limit` passes raises `NcError` of kind `loop_limit`. A
+  body that sets its counter back (`FOR R1=1 TO 2` / `R1=1` / `ENDFOR`) no
+  longer runs without end. A `FOR` loop with `iteration_limit` passes or more
+  ran before and now raises as well; raise the limit for such a program.
+- A `loop_limit` error names its line (#179): `NcError.line` and `line_text`
+  hold the line of the `FOR`, `WHILE`, `LOOP` or `REPEAT` statement, or of the
+  backward jump. They were `None` before. The message names them and the
+  parameter to raise: `Loop limit of 10000 reached on line 1: FOR R1=1 TO
+  10000 (raise iteration_limit to allow more passes)`.
 
 - A repeat count after a G keyword (`BSPLINE P=2`) is refused on every path.
   The fast path ran it as an assignment to `P`.
-
-- A program, subprogram or definition file that starts with a UTF-8 byte
-  order mark (U+FEFF) is read as if the mark were absent (#141). It was
-  refused with a parse error on line 1. Only one leading mark is skipped; a
-  mark anywhere else is still refused.
 
 - A string literal ends on its line (#178). A string that continued on the
   next line ran when the whole program was parsed at once and was a parse

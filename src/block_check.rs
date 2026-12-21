@@ -13,9 +13,10 @@
 //! Not covered, because the run decides them (each such error names its
 //! [`crate::errors::Cause`] where it is made): values, whether an operand is
 //! a number or a string, the axes and work offsets of the machine, what the
-//! provider answers, the text of a called subprogram, jump destinations and
-//! the modal state.
+//! provider answers, the text of a called subprogram, jump destinations, the
+//! modal state and the names the run has declared.
 
+use crate::axis_settings::AxisSetting;
 use crate::errors::ParsingError;
 use crate::interpret_rules::{call_parts, unwrap_lone_operand, CallParts, FRAME_KEYWORDS, ORIENTATION_FRAME_COMMANDS};
 use crate::types::{Pair, Rule};
@@ -115,6 +116,7 @@ pub(crate) fn check_block<'i>(
     let mut words = Ok(());
     let mut preset = PresetAlone::default();
     let mut order = CallOrder::default();
+    let mut action = None;
     for item in items {
         let word = match item.as_rule() {
             Rule::statement => item.clone().into_inner().next(),
@@ -128,7 +130,7 @@ pub(crate) fn check_block<'i>(
             (Some(call), _) => {
                 let parts = call_parts(call);
                 let target = call_target(&parts, registry);
-                order.call(call, &parts, locate);
+                order.call(call, &parts, target, locate);
                 // After an error the words are not read, but the rules about the whole block still count the calls.
                 if words.is_ok() {
                     words = call_word(call, &parts, target, registry, locate);
@@ -145,6 +147,7 @@ pub(crate) fn check_block<'i>(
                     words = statement_word(word, registry, locate, &mut m_codes);
                 }
             }
+            (None, None) if item.as_rule() == Rule::synchronized_action => action = Some(item),
             (None, None) => {
                 if words.is_ok() {
                     words = check_item(&item, registry, locate);
@@ -153,6 +156,9 @@ pub(crate) fn check_block<'i>(
         }
     }
     // The rules about a whole block come before the rules about its words.
+    if let Some(action) = action {
+        return Err(synchronized_action_error(&action, locate));
+    }
     preset.verdict(&calls, locate)?;
     order.verdict()?;
     words?;
@@ -167,6 +173,14 @@ pub(crate) fn check_block<'i>(
 /// that holds its statement.
 #[cfg_attr(not(test), allow(dead_code))] // The CLI binary has no map.
 pub(crate) fn check_structure_line(line: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
+    // The run refuses the block of the statement that the closer ends, at this line.
+    if let Some(action) = line
+        .clone()
+        .into_inner()
+        .find(|part| part.as_rule() == Rule::synchronized_action)
+    {
+        return Err(synchronized_action_error(&action, locate));
+    }
     line.clone()
         .into_inner()
         .try_for_each(|part| head_words(&part, registry, locate))
@@ -199,6 +213,13 @@ fn head_words(head: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<
             if let Some((target, value)) = assignment_parts(&counter) {
                 if let (Some(name), Some(Written::Text)) = (plain_variable(&target), written(&value)) {
                     return Err(for_counter_string_error(&counter, &name, locate));
+                }
+                if setting_command(&target).is_some() {
+                    return Err(for_counter_error(&counter, "a per-axis setting", locate));
+                }
+                // The addresses are those of the language, not of a machine.
+                if plain_variable(&target).is_some_and(|name| crate::state::BLOCK_ADDRESSES.contains(&name.as_str())) {
+                    return Err(for_counter_error(&counter, "a block address", locate));
                 }
             }
         }
@@ -249,10 +270,173 @@ pub(crate) fn actual_position_name(pair: &Pair<Rule>) -> Option<String> {
     (name == "$AA_IW" || name == "$AA_IM").then_some(name)
 }
 
+/// The per-axis setting whose command names the array `array`
+/// (`ACC[X]`), `None` for any other array and for a coupling variant.
+pub(crate) fn setting_command(array: &Pair<Rule>) -> Option<AxisSetting> {
+    let name = array.clone().into_inner().next()?;
+    (name.as_rule() == Rule::identifier)
+        .then(|| AxisSetting::from_command(name.as_str()))
+        .flatten()
+}
+
+/// The setting the array `array` names, by its command or by its coupling
+/// variant (`ACCLIMA[X]`), which is refused for reads and writes alike.
+fn array_setting(array: &Pair<Rule>, locate: Locate) -> Result<Option<AxisSetting>, ParsingError> {
+    let Some(name) = array.clone().into_inner().next() else {
+        return Ok(None);
+    };
+    if name.as_rule() != Rule::identifier {
+        return Ok(None);
+    }
+    if let Some(setting) = AxisSetting::from_coupling_command(name.as_str()) {
+        let (line_no, preview) = locate(array);
+        return Err(ParsingError::UnsupportedStatement {
+            line_no,
+            preview,
+            statement: name.as_str().to_uppercase(),
+            hint: format!(
+                "It limits a following axis of an axis coupling, and couplings are not modelled. Only {}[<axis>] is interpreted.",
+                setting.spec().command
+            ),
+        });
+    }
+    Ok(AxisSetting::from_command(name.as_str()))
+}
+
+/// The index of a per-axis setting as the run names its axis: uppercase, empty unless there is exactly one.
+pub(crate) fn setting_index(array: &Pair<Rule>) -> String {
+    let mut indices = array.clone().into_inner().nth(1).into_iter().flat_map(Pair::into_inner);
+    match (indices.next(), indices.next()) {
+        (Some(single), None) => single.as_str().trim().to_uppercase(),
+        _ => String::new(),
+    }
+}
+
+/// How an index of a per-axis setting names a spindle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpindleIndex {
+    /// `S` or `SPI(<n>)`, which no axis can be named.
+    Always,
+    /// `S<n>`, unless the machine has an axis of that name.
+    UnlessAxis,
+}
+
+/// Whether the index `index` (uppercase) of a per-axis setting names a spindle.
+pub(crate) fn spindle_index(index: &str) -> Option<SpindleIndex> {
+    if index == "S" || index.starts_with("SPI(") {
+        return Some(SpindleIndex::Always);
+    }
+    let number = index.strip_prefix('S')?;
+    number
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some(SpindleIndex::UnlessAxis)
+}
+
+/// A per-axis setting programmed for a spindle, which is not modelled.
+pub(crate) fn spindle_setting_error(setting: AxisSetting, array: &Pair<Rule>, locate: Locate) -> ParsingError {
+    let spec = setting.spec();
+    let command = spec.command;
+    let hint = if spec.spindle_form {
+        format!("Spindles are not modelled. Only {command}[<axis>] for a channel axis is interpreted.")
+    } else {
+        format!(
+            "{command} has no spindle form, and spindles are not modelled. It takes a channel axis: {command}[<axis>]."
+        )
+    };
+    let (line_no, preview) = locate(array);
+    ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("{} for a spindle", array.as_str().trim()),
+        hint,
+    }
+}
+
+/// The refusal of the variable `variable` when a per-axis setting, or its
+/// coupling variant, reserves its name: without an axis index it would be
+/// stored or read as a variable.
+fn bare_setting(variable: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    let name = variable.as_str().trim();
+    let Some(setting) = AxisSetting::reserving(name) else {
+        return Ok(());
+    };
+    let (line_no, preview) = locate(variable);
+    let command = setting.spec().command;
+    let name = name.to_uppercase();
+    Err(ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("{name} without an axis index"),
+        hint: format!(
+            "{name} is a reserved NC command, not a variable; the per-axis setting is written {command}[<axis>]=<value>."
+        ),
+    })
+}
+
+/// Whether `text`, which starts at a name, may start at the name of a per-axis setting.
+fn may_name_setting(text: &str) -> bool {
+    // Every command and coupling variant starts with one of these letters.
+    if !matches!(
+        text.as_bytes().first(),
+        Some(b'A' | b'a' | b'F' | b'f' | b'J' | b'j' | b'V' | b'v')
+    ) {
+        return false;
+    }
+    let length = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    AxisSetting::reserving(&text[..length]).is_some()
+}
+
+/// The target of an assignment whose value is `value`, as far as the
+/// per-axis settings decide it: a setting takes an axis index, its coupling
+/// variant is not modelled, and neither is a spindle.
+fn setting_target(target: &Pair<Rule>, value: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    match target.as_rule() {
+        Rule::variable => bare_setting(target, locate),
+        // Text written to an element is a character of a STRING variable, which the run refuses by its own rule.
+        Rule::variable_array if value.as_rule() == Rule::expression => {
+            let Some(setting) = array_setting(target, locate)? else {
+                return Ok(());
+            };
+            match spindle_index(&setting_index(target)) {
+                Some(SpindleIndex::Always) => Err(spindle_setting_error(setting, target, locate)),
+                // Whether the index is an axis of the machine is the run's to say.
+                Some(SpindleIndex::UnlessAxis) | None => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `SET` and `REP` fill an array, and a per-axis setting is none: the values would be stored as variables.
+fn array_write_word(word: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    if may_skip(!may_name_setting(word.as_str())) {
+        return Ok(());
+    }
+    let Some(target) = word.clone().into_inner().next() else {
+        return Ok(());
+    };
+    let Some(setting) = array_setting(&target, locate)? else {
+        return Ok(());
+    };
+    let command = setting.spec().command;
+    let (line_no, preview) = locate(word);
+    Err(ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("SET or REP on {command}"),
+        hint: format!("{command} takes one value per axis: {command}[<axis>]=<value>."),
+    })
+}
+
 /// What an assignment may put where, as far as the names decide: a frame
 /// value goes to a served variable only, a served variable takes neither an
-/// incremental value nor text, and a system variable that the provider does
-/// not serve takes no character and no actual position.
+/// incremental value nor text, a system variable that the provider does not
+/// serve takes no character and no actual position, and a per-axis setting
+/// is written `<command>[<axis>]`.
 fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
     // A frame value and an increment have a parenthesis, a system variable a dollar, text a quote,
     // a `<<` or the parenthesis of a function; most assignments have none.
@@ -260,7 +444,8 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         .as_str()
         .bytes()
         .any(|byte| matches!(byte, b'(' | b'$' | b'"' | b'<'));
-    if may_skip(!marked) {
+    let setting = !may_skip(!may_name_setting(assignment.as_str()));
+    if may_skip(!marked) && !setting {
         return Ok(());
     }
     let mut parts = assignment.clone().into_inner();
@@ -268,8 +453,8 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         return Ok(());
     };
     let served = served_name(&target, registry);
-    // Every rule below is about a served variable, a system variable or a frame value.
-    let named = served.is_some() || target.as_str().starts_with('$') || value.as_rule() == Rule::frame_chain;
+    // Every rule below is about a served variable, a system variable, a frame value or a per-axis setting.
+    let named = served.is_some() || target.as_str().starts_with('$') || value.as_rule() == Rule::frame_chain || setting;
     if may_skip(!named) {
         return Ok(());
     }
@@ -294,6 +479,9 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         (Some(name), _) if text => Err(string_to_served_error(assignment, &name, locate)),
         (Some(_), _) => Ok(()),
         (None, _) => {
+            if setting {
+                setting_target(&target, &value, locate)?;
+            }
             let system_variable = (target.as_rule() == Rule::variable_array)
                 .then(|| target.clone().into_inner().next())
                 .flatten()
@@ -331,6 +519,8 @@ fn statement_word(
             m_word(word, *m_codes, registry, locate)?;
         }
         Rule::assignment => assignment_word(word, registry, locate)?,
+        Rule::assignment_multi => array_write_word(word, locate)?,
+        Rule::unseparated_words => return Err(unseparated_words_error(word, locate)),
         _ => {}
     }
     check_operands(word, registry, locate)
@@ -360,6 +550,13 @@ fn check_item(item: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<
             }
         }),
         Rule::frame_op => {
+            if let Some(words) = item
+                .clone()
+                .into_inner()
+                .find(|word| word.as_rule() == Rule::unseparated_words)
+            {
+                return Err(unseparated_words_error(&words, locate));
+            }
             frame_words(item, locate)?;
             assignment_words(item, registry, locate)?;
             check_operands(item, registry, locate)
@@ -381,6 +578,24 @@ fn check_item(item: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<
 fn context_error(pair: &Pair<Rule>, context: &str, message: String, locate: Locate) -> ParsingError {
     let (line_no, preview) = locate(pair);
     ParsingError::with_context(line_no, preview, context.to_string(), message)
+}
+
+/// The actions of a synchronized action belong to the main run (manual 4.18),
+/// so no word of its block runs as an ordinary statement.
+fn synchronized_action_error(action: &Pair<Rule>, locate: Locate) -> ParsingError {
+    let (line_no, preview) = locate(action);
+    ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: "A synchronized action (NC programming manual 4.18)".to_string(),
+        hint: "Synchronized actions are not executed by this interpreter, so the block is refused, not run as ordinary statements.".to_string(),
+    }
+}
+
+/// The words of a block are separated by blanks (#140); the grammar spans words written together as one pair.
+fn unseparated_words_error(words: &Pair<Rule>, locate: Locate) -> ParsingError {
+    let (line_no, preview) = locate(words);
+    crate::words::unseparated_words_error(words.as_str(), line_no, preview)
 }
 
 /// Whether a skipped block runs depends on the skip levels the operator
@@ -473,7 +688,7 @@ impl<'i> CallOrder<'i> {
         }
     }
 
-    fn call(&mut self, call: &Pair<'i, Rule>, parts: &CallParts, locate: Locate) {
+    fn call(&mut self, call: &Pair<'i, Rule>, parts: &CallParts, target: CallTarget, locate: Locate) {
         if self.error.is_some() {
             return;
         }
@@ -491,6 +706,11 @@ impl<'i> CallOrder<'i> {
             && parts.repetitions.is_none()
             && crate::modal_groups::classify_g_command(&parts.name).is_some();
         if is_g_keyword {
+            return;
+        }
+        // Refused here, so the first word that is no call is the one reported.
+        if let Some(error) = uncallable(call, parts, target, locate) {
+            self.error = Some(error);
             return;
         }
         if let Some(count) = self.count_before.as_ref().filter(|_| self.first.is_none()) {
@@ -525,6 +745,23 @@ impl<'i> CallOrder<'i> {
     fn verdict(self) -> Result<(), ParsingError> {
         self.error.map_or(Ok(()), Err)
     }
+}
+
+/// The refusal of a call word that is neither a supplied subprogram, which
+/// takes precedence, nor a callable name: calling a word like N10G55 or Y2O
+/// would silently lose its commands (#140).
+fn uncallable(call: &Pair<Rule>, parts: &CallParts, target: CallTarget, locate: Locate) -> Option<ParsingError> {
+    if target == CallTarget::Subprogram || crate::words::is_callable_name(&parts.name) {
+        return None;
+    }
+    let (line_no, preview) = locate(call);
+    Some(crate::words::invalid_name_error(
+        &parts.name,
+        parts.text.trim(),
+        crate::words::NameUse::Call,
+        line_no,
+        preview,
+    ))
 }
 
 /// Whether the call is the predefined procedure `FGROUP(...)`.
@@ -615,9 +852,15 @@ fn call_word(
             locate,
         ));
     }
-    if parts.text.contains('(') {
+    if !parts.text.contains('(') && bare_word(call, name, decorated, locate)? {
         return Ok(());
     }
+    // The order of the calls has refused every such word but a count that no call follows (`P3`).
+    uncallable(call, parts, target, locate).map_or(Ok(()), Err)
+}
+
+/// The readings of a call word without arguments that are no call. Whether the word is a G command.
+fn bare_word(call: &Pair<Rule>, name: &str, decorated: bool, locate: Locate) -> Result<bool, ParsingError> {
     // A frame instruction is read as one only at the start of a block
     // (manual 3.12.2.1); here it follows another statement, and `G1 MIRROR X0`
     // would move X to 0. The G table does not hold every frame keyword (CROTS).
@@ -657,14 +900,9 @@ fn call_word(
                 locate,
             ));
         }
-        return Ok(());
+        return Ok(true);
     }
-    // Y2O, X10Y20 or N10G55 cannot be a call by name; calling it would lose the move (#140).
-    if looks_like_axis_word_typo(name) {
-        let (line_no, preview) = locate(call);
-        return Err(unseparated_words_error(parts.text.trim(), line_no, preview));
-    }
-    Ok(())
+    Ok(false)
 }
 
 /// What a call word is. It decides what the run does with the arguments, so
@@ -1044,6 +1282,23 @@ pub(crate) fn for_counter_string_error(assignment: &Pair<Rule>, name: &str, loca
     )
 }
 
+/// A FOR counter that is `what` and so no numeric variable of the program,
+/// which the loop reads and increments in the symbol table.
+pub(crate) fn for_counter_error(assignment: &Pair<Rule>, what: &str, locate: Locate) -> ParsingError {
+    let written = assignment
+        .clone()
+        .into_inner()
+        .next()
+        .map_or("", |target| target.as_str().trim());
+    let (line_no, preview) = locate(assignment);
+    ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("FOR with the counter {written}"),
+        hint: format!("A FOR counter must be a numeric variable of the program; {written} is {what}."),
+    }
+}
+
 /// The target and the value of an assignment, the value unwrapped from a lone `string_expression`.
 fn assignment_parts<'i>(assignment: &Pair<'i, Rule>) -> Option<(Pair<'i, Rule>, Pair<'i, Rule>)> {
     let mut parts = assignment.clone().into_inner();
@@ -1078,6 +1333,21 @@ fn definition_items(definition: &Pair<Rule>, registry: &Registry, locate: Locate
                 locate,
             ));
         }
+        // A setting command is no variable name, in any shape of declaration.
+        let base = match target.as_rule() {
+            Rule::variable => Some(target.as_str().trim()),
+            Rule::variable_array => target.clone().into_inner().next().map(|name| name.as_str()),
+            _ => None,
+        };
+        if let Some((base, setting)) = base.and_then(|base| Some((base, AxisSetting::reserving(base)?))) {
+            let (line_no, preview) = locate(&item);
+            return Err(ParsingError::ReservedNameUsedAsVariable {
+                name: base.to_uppercase(),
+                reason: format!("names the per-axis setting {}", setting.spec().command),
+                line_no,
+                preview,
+            });
+        }
         let declared = match target.as_rule() {
             Rule::variable_single_char => Some(target.as_str().to_uppercase()),
             _ => plain_variable(&target),
@@ -1085,7 +1355,12 @@ fn definition_items(definition: &Pair<Rule>, registry: &Registry, locate: Locate
         // The addresses are those of the language, not of a machine.
         if let Some(name) = declared.filter(|name| crate::state::BLOCK_ADDRESSES.contains(&name.as_str())) {
             let (line_no, preview) = locate(&item);
-            return Err(ParsingError::ReservedNameUsedAsVariable { name, line_no, preview });
+            return Err(ParsingError::ReservedNameUsedAsVariable {
+                name,
+                reason: "is a reserved block address (spline PW/SD/PL)".to_string(),
+                line_no,
+                preview,
+            });
         }
         let Some(name) = plain_variable(&target) else { continue };
         if item.as_rule() != Rule::assignment {
@@ -1110,17 +1385,19 @@ pub(crate) const MAX_INDICES: usize = 3;
 
 /// Refuse the operands under `pair` that no run can evaluate: a function the
 /// evaluator does not have or with the wrong number of arguments, a read of
-/// FGREF, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
+/// a per-axis setting, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
 pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
     // Each rule needs its own characters in the text; most words have none.
     let text = pair.as_str().as_bytes();
-    let (mut quotes, mut parentheses, mut brackets, mut commas) = (false, false, false, 0);
+    let (mut quotes, mut parentheses, mut brackets, mut commas, mut letters) = (false, false, false, 0, false);
     for byte in text {
         match byte {
             b'"' => quotes = true,
             b'(' => parentheses = true,
             b'[' => brackets = true,
             b',' => commas += 1,
+            // Every command of a per-axis setting holds a C or an E.
+            b'C' | b'c' | b'E' | b'e' => letters = true,
             _ => {}
         }
     }
@@ -1130,8 +1407,8 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
     let calls = !may_skip(!parentheses);
     // More than `MAX_INDICES` indices have that many commas between them.
     let long_arrays = !may_skip(!(brackets && commas >= MAX_INDICES));
-    let fgref = !may_skip(!(brackets && text.windows(5).any(|name| name.eq_ignore_ascii_case(b"FGREF"))));
-    if !(strings || calls || long_arrays || fgref) {
+    let settings = !may_skip(!(letters && holds_setting_command(text)));
+    if !(strings || calls || long_arrays || settings) {
         return Ok(());
     }
     // The walk below starts under `pair`.
@@ -1158,15 +1435,20 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                     ));
                 }
             }
-            Rule::variable_array if fgref || long_arrays => {
-                if fgref && read && reads_fgref(&operand, registry) {
+            Rule::variable if settings && read => bare_setting(&operand, locate)?,
+            Rule::variable_array if settings || long_arrays => {
+                if let Some(setting) = (settings && read)
+                    .then(|| array_setting(&operand, locate))
+                    .transpose()?
+                    .flatten()
+                {
                     let (line_no, preview) = locate(&operand);
                     // The value lives only in the output rows, and the control default before the first write is not known.
                     return Err(ParsingError::UnsupportedStatement {
                         line_no,
                         preview,
                         statement: format!("Reading {}", operand.as_str().trim()),
-                        hint: "FGREF can be set but not read back.".to_string(),
+                        hint: format!("{} can be set but not read back.", setting.spec().command),
                     });
                 }
                 let indices = (!long_arrays).then_some(0).unwrap_or_else(|| {
@@ -1234,17 +1516,13 @@ fn function_word(call: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> 
     }
 }
 
-/// Whether `read` is an element of FGREF that the provider does not serve.
-fn reads_fgref(read: &Pair<Rule>, registry: &Registry) -> bool {
-    read.as_rule() == Rule::variable_array && is_fgref(read) && !(registry.is_external)("FGREF")
-}
-
-/// Whether an array reference names FGREF.
-pub(crate) fn is_fgref(pair: &Pair<Rule>) -> bool {
-    pair.clone()
-        .into_inner()
-        .next()
-        .is_some_and(|name| name.as_rule() == Rule::identifier && name.as_str().eq_ignore_ascii_case("FGREF"))
+/// Whether `text` holds the command of a per-axis setting, which every coupling variant starts with.
+fn holds_setting_command(text: &[u8]) -> bool {
+    AxisSetting::ALL.iter().any(|setting| {
+        let command = setting.spec().command.as_bytes();
+        text.windows(command.len())
+            .any(|name| name.eq_ignore_ascii_case(command))
+    })
 }
 
 /// A PROC header with parameters in the main program: no call binds them.
@@ -1465,30 +1743,4 @@ fn return_arguments(part: &Pair<Rule>, locate: Locate) -> Result<(), ParsingErro
         ));
     }
     Ok(())
-}
-
-/// True for words that look like an axis word with a typo or a missing
-/// space: a letter directly followed by a digit, with more letters later
-/// (Y2O, X10Y20, N10G55). A subprogram called by its name starts with two
-/// letters or an underscore and a letter (manual 4.2.1.2), so such a word is
-/// never a call; `L10` (an L subprogram number) has no later letter.
-pub(crate) fn looks_like_axis_word_typo(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.next().is_some_and(|c| c.is_ascii_digit())
-        && chars.any(|c| c.is_ascii_alphabetic())
-}
-
-/// The error for a parenless word of the [`looks_like_axis_word_typo`] shape
-/// (#140): reading it as a call would silently drop the words it holds.
-fn unseparated_words_error(name: &str, line_no: usize, preview: String) -> ParsingError {
-    ParsingError::UnsupportedStatement {
-        line_no,
-        preview,
-        statement: format!("The word '{name}'"),
-        hint: "It is not a subprogram name, which starts with two letters or an underscore and a letter \
-               (manual 4.2.1.2). Separate the words with spaces (N10 G55 instead of N10G55), or correct \
-               the axis word (Y20 instead of Y2O)."
-            .to_string(),
-    }
 }

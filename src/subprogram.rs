@@ -8,6 +8,7 @@
 //! * an [`ExternalVariables`] provider that answers reads and receives writes
 //!   of the variable names it serves (I/O, PLC data, actual positions, ...).
 
+use crate::errors::ParsingError;
 use crate::interpreter::SourceText;
 use crate::output::BatchStreamSink;
 use crate::types::{Pair, Rule};
@@ -136,16 +137,13 @@ impl ParsedBody {
             crate::structure_scan::check_structures(text).map_err(|e| e.to_string())?;
             crate::types::NCParser::parse(Rule::file, text)
                 .map_err(|e| {
-                    let line = match &e.line_col {
-                        pest::error::LineColLocation::Pos(pos) => pos.0,
-                        pest::error::LineColLocation::Span(start, _) => start.0,
-                    };
+                    let line = crate::interpreter::error_position(&e).0;
                     let written = crate::block_ids::lines(text)
                         .nth(line - 1)
-                        .map_or("", |range| &text[range.start..range.end]);
+                        .map(|range| &text[range.start..range.end]);
                     format!(
                         "line {line} of the subprogram does not parse: {}",
-                        crate::interpreter::line_parse_message(written, &e)
+                        crate::interpreter::syntax_message(&e, written)
                     )
                 })?
                 .next()
@@ -218,10 +216,86 @@ impl std::fmt::Debug for ExtState {
     }
 }
 
+/// Extensions whose names are checked. A run takes its extensions only in
+/// this form, so no entry point can skip the check.
+pub struct CheckedExtensions(Extensions);
+
+impl std::ops::Deref for CheckedExtensions {
+    type Target = Extensions;
+
+    fn deref(&self) -> &Extensions {
+        &self.0
+    }
+}
+
+impl Extensions {
+    /// Check the inputs that name subprograms and served variables. A caller
+    /// that starts a worker thread does this first, so a bad name is refused
+    /// before the run starts and before the provider is called.
+    pub fn checked(self) -> Result<CheckedExtensions, ParsingError> {
+        self.check()?;
+        Ok(CheckedExtensions(self))
+    }
+
+    fn check(&self) -> Result<(), ParsingError> {
+        let external = self.external.iter().flat_map(|(names, _)| names);
+        match names_error(
+            self.subprograms.keys(),
+            &self.required_subprograms,
+            self.m_functions.values(),
+            external,
+        ) {
+            Some((field, message)) => Err(ParsingError::InvalidInput {
+                field: field.to_string(),
+                message,
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why the names given to a run or a map cannot be used: the input and the
+/// reason. The run and the map refuse by this one rule.
+pub fn names_error<'a>(
+    subprograms: impl IntoIterator<Item = &'a String> + Clone,
+    required: impl IntoIterator<Item = &'a String>,
+    m_functions: impl IntoIterator<Item = &'a String>,
+    external: impl IntoIterator<Item = &'a String>,
+) -> Option<(&'static str, String)> {
+    if let Some(reason) = subprogram_names_error(subprograms.clone()) {
+        return Some(("subprograms", reason));
+    }
+    let named = subprograms
+        .into_iter()
+        .map(|name| ("subprograms", name))
+        .chain(required.into_iter().map(|name| ("required_subprograms", name)))
+        .chain(m_functions.into_iter().map(|name| ("m_function_subprograms", name)));
+    for (field, name) in named {
+        // The grammar reads such a word as the start of a synchronized action: no call could reach it.
+        let keywords = crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS;
+        if keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(name)) {
+            return Some((
+                field,
+                format!(
+                    "{} is a keyword of synchronized actions (manual 4.18) and cannot name a subprogram",
+                    name.to_uppercase()
+                ),
+            ));
+        }
+    }
+    // A served name is a variable name, so the reservation of `variables` and `start` holds for it.
+    for name in external {
+        if let Some(reserved) = crate::axis_settings::reserved_name(base_name(name)) {
+            return Some(("external_variables", format!("{name} {reserved}")));
+        }
+    }
+    None
+}
+
 /// Why `names` cannot be the subprograms of a run or a map, or `None`. Names
 /// are case-insensitive, so two that differ only in case would shadow each
 /// other, and no call can name an empty one.
-pub fn subprogram_names_error<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<String> {
+fn subprogram_names_error<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<String> {
     let mut seen = HashSet::new();
     for name in names {
         if name.trim().is_empty() {
@@ -239,7 +313,8 @@ pub fn subprogram_names_error<'a>(names: impl IntoIterator<Item = &'a String>) -
 
 impl ExtState {
     /// The extension state of a run of the main program `main`.
-    pub fn new(extensions: Extensions, main: &str) -> Result<Self, crate::errors::ParsingError> {
+    pub fn new(extensions: CheckedExtensions, main: &str) -> Result<Self, crate::errors::ParsingError> {
+        let extensions = extensions.0;
         let texts: Vec<(String, String)> = extensions.subprograms.into_iter().collect();
         // Resolved once here, so a call only reads the id of its subprogram's line 1.
         let mut first_blocks: Vec<Option<u32>> = vec![None; texts.len()];

@@ -1,6 +1,7 @@
 """Source map: byte ranges of every block and word, from a parse without execution (#163)."""
 
 import io
+import re
 
 import polars as pl
 import pytest
@@ -424,14 +425,69 @@ def test_a_string_ends_on_its_line(program, line, stage1, monkeypatch):
 
 
 def test_names_the_run_serves_are_not_refused():
-    served = ["fgref", "$AA_IW"]
-    assert nc_source_map("R1=FGREF[X]\n$AA_IW[X]=1\n", external_variables=served).blocks["diagnostic"].to_list() == [
+    served = ["plc", "$AA_IW"]
+    assert nc_source_map("R1=PLC[1,2,3,4]\n$AA_IW[X]=1\n", external_variables=served).blocks["diagnostic"].to_list() == [
         None,
         None,
     ]
     subprograms = {"TC": "M17\n"}
     names = {"m_function_subprograms": {6: "tc"}, "required_subprograms": ["TC"]}
     assert nc_source_map("M6\nTC\n", subprograms=subprograms, **names).blocks["diagnostic"].to_list() == [None] * 3
+
+
+@pytest.mark.parametrize(
+    "names, message",
+    [
+        ({"external_variables": ["fgref"]}, "Invalid external_variables: fgref is a reserved NC command"),
+        ({"subprograms": {"when": "M17\n"}}, "Invalid subprograms: WHEN is a keyword of synchronized actions"),
+        ({"required_subprograms": ["DO"]}, "Invalid required_subprograms: DO is a keyword of synchronized actions"),
+        ({"m_function_subprograms": {6: "every"}}, "Invalid m_function_subprograms: EVERY is a keyword"),
+        ({"subprograms": {"a": "", "A": ""}}, "Invalid subprograms: more than one entry for A"),
+    ],
+)
+def test_names_the_run_refuses_are_refused_with_its_message(names, message):
+    with pytest.raises(ValueError, match=re.escape(message)) as mapped:
+        nc_source_map("X1\n", **names)
+    with pytest.raises(ValueError, match=re.escape(message)) as run:
+        run_names = dict(names)
+        if "external_variables" in names:
+            provider = Served()
+            provider.names = tuple(names["external_variables"])
+            run_names["external_variables"] = provider
+        nc_to_dataframe("X1\n", **run_names)
+    assert str(mapped.value) in str(run.value)
+
+
+@pytest.mark.parametrize(
+    "line, kind, word",
+    [
+        ("ACC[X]=50", "axis_setting", ("ACC[X]=50", "ACC", "X", "50")),
+        ("fgref[A]=57.296", "axis_setting", ("fgref[A]=57.296", "fgref", "A", "57.296")),
+        ("ACCLIMA[X]=50", "assignment", ("ACCLIMA[X]=50", "ACCLIMA", "X", "50")),
+        ("X10.5Y20.5", "unseparated_words", ("X10.5Y20.5", None, None, "X10.5Y20.5")),
+        ("N10G55", "call", ("N10G55", "N10G55", None, None)),
+        ("WHEN $AA_IM[X]>5 DO M8", "synchronized_action", ("WHEN $AA_IM[X]>5 DO M8", "WHEN", None, "$AA_IM[X]>5 DO M8")),
+    ],
+)
+def test_the_words_of_the_merged_rules_have_their_kinds(line, kind, word):
+    smap = nc_source_map(line)
+    assert words_as_text(line, smap)[-1] == (kind, *word)
+    coverage_holds(line, smap)
+
+
+def test_a_synchronized_action_follows_the_words_of_its_block():
+    program = "ID=1 G1 X2 DO M8 ; note\nR1=0\nWHILE R1<1\nR1=R1+1\nENDWHILE DO M3\n"
+    smap = nc_source_map(program)
+    kinds = [word[0] for word in words_as_text(program, smap)]
+    assert kinds[:5] == ["assignment", "g_command", "address", "synchronized_action", "comment"]
+    assert kinds[-2:] == ["control", "synchronized_action"]
+    diagnostics = smap.blocks["diagnostic"].to_list()
+    assert diagnostics[0].startswith("A synchronized action") and diagnostics[4].startswith("A synchronized action")
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(program.split("\n", 1)[1])
+    assert excinfo.value.line == 4
+    assert diagnostics[4] in " ".join(str(excinfo.value).split())
+    coverage_holds(program, smap)
 
 
 def test_a_proc_header_with_parameters_is_refused_in_the_main_program_only():

@@ -1,3 +1,4 @@
+use crate::axis_settings::AxisSettingStore;
 use crate::errors::{Cause, ParsingError, RunError};
 use crate::frame::{self, FrameKind, Matrix3, Plane};
 use crate::interpreter::SourceText;
@@ -20,10 +21,35 @@ use std::sync::Arc;
 /// this change, so the default hasher costs nothing there.
 pub(crate) type FxMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
 
+#[cfg(test)]
+thread_local! {
+    /// The warnings of the current thread while a test collects them.
+    static CAPTURED_WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Emit an interpreter warning to stderr. Callers pass `format_args!(...)` so
 /// the message is only formatted at the point of emission.
 pub fn emit_warning(args: std::fmt::Arguments) {
+    #[cfg(test)]
+    {
+        let captured = CAPTURED_WARNINGS.with(|warnings| {
+            let mut warnings = warnings.borrow_mut();
+            warnings.as_mut().map(|list| list.push(args.to_string())).is_some()
+        });
+        if captured {
+            return;
+        }
+    }
     eprintln!("{}", args);
+}
+
+/// Run `run` and return its result with the warnings it emitted on this thread.
+#[cfg(test)]
+pub fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    CAPTURED_WARNINGS.with(|warnings| *warnings.borrow_mut() = Some(Vec::new()));
+    let result = run();
+    let warnings = CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().take());
+    (result, warnings.unwrap_or_default())
 }
 
 /// Block addresses: per-block values that are emitted to the output like axes,
@@ -58,7 +84,7 @@ const UNSUPPORTED_ADDRESSES: &[(&str, &str)] = &[
     ("K1", "CIP intermediate point (I1= J1= K1=)"),
 ];
 
-/// Addresses in the configured axis list that are not channel axes (FGROUP, FGREF).
+/// Addresses in the configured axis list that are not channel axes (FGROUP, the per-axis settings).
 pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 
 /// Which kind of output column an assignment key resolves to. Variables (which
@@ -68,7 +94,7 @@ pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 pub enum ColKind {
     Axis,
     Block,
-    /// Modal per-axis setting such as `FGREF[<axis>]`: forward-filled, never a variable.
+    /// Modal value such as FZ: forward-filled.
     Modal,
 }
 
@@ -186,6 +212,9 @@ pub struct State {
     pub(crate) ext: crate::subprogram::ExtState,
     /// Declared type per variable base name (uppercase), recorded by DEF.
     pub var_types: HashMap<String, VarType>,
+    /// Names that exist only because `allow_undefined_variables` gave an
+    /// undefined read the value 0. Such a name is defined, not declared.
+    implicit_zeros: std::collections::HashSet<String>,
     /// Names assigned without a declaration, when the run collects them.
     pub undeclared: Option<crate::undeclared::UndeclaredNames>,
     /// Set while a DEF initializer is assigned: that assignment is the declaration.
@@ -198,9 +227,10 @@ pub struct State {
     /// The T and transformation column values at the end of the run.
     pub tool: Option<String>,
     pub transformation: Option<String>,
-    /// The FGROUP value and FGREF radii (axis, radius) at the end of the run.
+    /// The FGROUP value at the end of the run.
     pub fgroup: Option<String>,
-    pub fgref: Vec<(String, f64)>,
+    /// The per-axis settings (axis, value) at the end of the run.
+    pub axis_settings: AxisSettingStore,
 }
 
 pub(crate) struct SuppressedFrame {
@@ -211,20 +241,28 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
+/// The text of a line for an error message, with the one fallback for a line that is not there.
+pub(crate) fn line_preview(line: Option<&str>) -> String {
+    line.unwrap_or("(could not retrieve line)").to_string()
+}
+
+/// The name an axis is known by. Axis names are not case-sensitive and the
+/// grammar reads only ASCII names, so it is the ASCII upper case.
+pub(crate) fn canonical_axis_name(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
 impl State {
-    /// Creates a new State with the given axis identifiers and configuration.
-    ///
-    /// # Arguments
-    ///
-    /// * `axis_identifiers` - List of valid axis names (e.g., ["X", "Y", "Z", "E"])
-    /// * `iteration_limit` - Maximum number of iterations for loops
-    /// * `axis_index_map` - Optional mapping of axis names to array indices (e.g., {"E": 4})
-    pub fn new(
-        axis_identifiers: Vec<String>,
-        iteration_limit: usize,
-        axis_index_map: Option<HashMap<String, usize>>,
-        allow_undefined_variables: bool,
-    ) -> Self {
+    /// The state of a run. It takes only resolved options, so a state with
+    /// an unchecked axis name, map key or loop limit cannot be built.
+    pub fn new(options: crate::interpreter::RunOptions) -> Self {
+        let crate::interpreter::ResolvedOptions {
+            axis_identifiers,
+            iteration_limit,
+            axis_index_map,
+            allow_undefined_variables,
+        } = options.into_parts();
+        debug_assert!(axis_identifiers.iter().all(|axis| *axis == canonical_axis_name(axis)));
         let mut symbols: HashMap<String, f64> = HashMap::new();
         symbols.insert("TRUE".to_string(), 1.0);
         symbols.insert("FALSE".to_string(), 0.0);
@@ -234,23 +272,13 @@ impl State {
             translation.insert(axis.clone(), 0.0);
         }
 
-        // Validate axis_index_map if provided
-        if let Some(map) = &axis_index_map {
-            for axis in map.keys() {
-                if !axis_identifiers.contains(&axis.to_uppercase()) {
-                    panic!("Axis '{}' in axis_index_map is not a valid axis", axis);
-                }
-            }
-        }
-
         // Pre-resolve every output-column key to its interned &'static str
         // once, up front. Axis identifiers are case-insensitive on lookup, so
-        // the registry is keyed by the uppercased name.
+        // the registry is keyed by the canonical name the identifiers have.
         let mut output_keys: FxMap<String, (ColKind, &'static str)> = FxMap::default();
         for axis in &axis_identifiers {
-            let upper = axis.to_uppercase();
-            let interned = crate::output::intern_column(&upper);
-            output_keys.insert(upper, (ColKind::Axis, interned));
+            let interned = crate::output::intern_column(axis);
+            output_keys.insert(axis.clone(), (ColKind::Axis, interned));
         }
         for &block in BLOCK_ADDRESSES {
             // Block addresses are constants; a direct static lookup is enough,
@@ -265,16 +293,6 @@ impl State {
             output_keys
                 .entry(name.to_string())
                 .or_insert((kind, crate::output::intern_column(name)));
-        }
-
-        for axis in &axis_identifiers {
-            let axis = axis.to_uppercase();
-            if NON_AXIS_ADDRESSES.contains(&axis.as_str()) {
-                continue;
-            }
-            let column = crate::output::fgref_column(&axis);
-            let interned = crate::output::intern_column(&column);
-            output_keys.insert(column, (ColKind::Modal, interned));
         }
 
         let mut one_letter_keys = [None; 128];
@@ -320,6 +338,7 @@ impl State {
             one_letter_keys,
             ext: crate::subprogram::ExtState::default(),
             var_types: HashMap::new(),
+            implicit_zeros: std::collections::HashSet::new(),
             undeclared: None,
             declaring: false,
             g_groups: Vec::new(),
@@ -327,7 +346,7 @@ impl State {
             tool: None,
             transformation: None,
             fgroup: None,
-            fgref: Vec::new(),
+            axis_settings: AxisSettingStore::default(),
         }
     }
 
@@ -369,31 +388,117 @@ impl State {
     /// Before an assignment stores `key`: list its name when nothing declares
     /// it, or count the use when it is listed. `column` is the 1-based column
     /// of the name when the caller knows it.
-    pub fn note_assignment(&mut self, key: &str, line_no: usize, column: Option<usize>) {
+    /// An undeclared name that starts with a DIN word is refused (#140):
+    /// `M30B=-2` would store a variable M30B and drop both words. `written`
+    /// is the target as the program spells it.
+    pub fn note_assignment(
+        &mut self,
+        key: &str,
+        written: &str,
+        line_no: usize,
+        column: Option<usize>,
+    ) -> Result<(), RunError> {
         use crate::undeclared::Use;
-        let Some(names) = self.undeclared.as_mut() else {
-            return;
-        };
         if self.declaring {
-            return;
+            return Ok(());
         }
         let base = crate::subprogram::base_name(key);
+        self.check_assignment_name(base, Some(key), written, line_no)?;
+        let Some(names) = self.undeclared.as_mut() else {
+            return Ok(());
+        };
         let kind = if base.len() == key.len() {
             Use::Assignment
         } else {
             Use::IndexedAssignment
         };
         if names.count(base, kind) {
-            return;
+            return Ok(());
         }
-        let declared = self.symbol_table.contains_key(key)
-            || self.string_table.contains_key(key)
-            // An index outside a declared array is no undeclared name.
-            || (kind == Use::IndexedAssignment && self.var_types.contains_key(base))
-            || crate::undeclared::is_predefined(base);
-        if !declared {
+        if !self.is_declared(key, base) {
             self.list_undeclared(base, kind, line_no, column);
         }
+        Ok(())
+    }
+
+    /// The name rule of an assignment target (#140): a name that starts with
+    /// a DIN word is refused unless something declares it. `key` is `None`
+    /// for an array element whose index is not resolved yet, so that the
+    /// word is refused before its index can fail for another reason
+    /// (`M3ACC[X]=50` without an `axis_index_map`).
+    pub fn check_assignment_name(
+        &self,
+        base: &str,
+        key: Option<&str>,
+        written: &str,
+        line_no: usize,
+    ) -> Result<(), RunError> {
+        if self.declaring || !crate::words::starts_with_a_din_word(base) {
+            return Ok(());
+        }
+        let declared = match key {
+            Some(key) => self.is_declared(key, base),
+            None => self.is_declared_array(base),
+        };
+        if declared {
+            return Ok(());
+        }
+        let used_as = crate::words::NameUse::Assignment;
+        let preview = self.line_preview(line_no);
+        // What declares a name is the run's to know: a DEF that ran, an input, an earlier assignment.
+        Err(crate::words::invalid_name_error(base, written, used_as, line_no, preview).at_run(Cause::Declared))
+    }
+
+    /// Whether something declares an array named `base`: a declaration, a
+    /// name the control defines, or an element that exists.
+    fn is_declared_array(&self, base: &str) -> bool {
+        let is_element = |key: &String| key.len() != base.len() && crate::subprogram::base_name(key) == base;
+        self.var_types.contains_key(base)
+            || crate::undeclared::is_predefined(base)
+            || self
+                .symbol_table
+                .keys()
+                .any(|key| is_element(key) && !self.is_implicit_zero(key, base))
+            || self.string_table.keys().any(is_element)
+    }
+
+    /// Give `key`, which nothing defines, the value 0, as
+    /// `allow_undefined_variables` asks of an undefined read. The read does
+    /// not declare the name, so the name rule of a later assignment still
+    /// applies (`R1=M30B` then `M30B=-2`, or `M30B=M30B+1`).
+    pub fn initialize_undefined(&mut self, key: &str, line_no: usize) {
+        self.note_undefined_read(key, line_no);
+        self.symbol_table.insert(key.to_string(), 0.0);
+        self.implicit_zeros.insert(key.to_string());
+    }
+
+    /// Record that the main program declares `base`, which ends an implicit
+    /// initialisation of that name. A program level below it tracks its own
+    /// declarations as locals, and the caller's names keep their standing.
+    pub fn note_declaration(&mut self, base: &str) {
+        if self.ext.frames.is_empty() && !self.implicit_zeros.is_empty() {
+            self.implicit_zeros
+                .retain(|key| crate::subprogram::base_name(key) != base);
+        }
+    }
+
+    /// Whether `key` exists only through an undefined read. A local of the
+    /// current program level (a DEF or a PROC parameter) is declared, also
+    /// when the caller has an implicit name of the same spelling.
+    fn is_implicit_zero(&self, key: &str, base: &str) -> bool {
+        self.implicit_zeros.contains(key) && !self.ext.frames.last().is_some_and(|frame| frame.locals.contains(base))
+    }
+
+    /// Whether something declares the assignment target `key`, whose name
+    /// without an index is `base`: a variable that was declared, supplied or
+    /// assigned, a declared array, or a name the control defines. A name that
+    /// only an undefined read initialised is not declared.
+    fn is_declared(&self, key: &str, base: &str) -> bool {
+        (self.symbol_table.contains_key(key) && !self.is_implicit_zero(key, base))
+            || self.string_table.contains_key(key)
+            // An index outside a declared array is no undeclared name.
+            || (base.len() != key.len() && self.var_types.contains_key(base))
+            || crate::undeclared::is_predefined(base)
     }
 
     /// Count a read of a variable that exists, when its name is listed.
@@ -517,9 +622,56 @@ impl State {
         Some(&input[start..end])
     }
 
+    /// The text of line `line_no` for an error message.
+    pub(crate) fn line_preview(&self, line_no: usize) -> String {
+        line_preview(self.get_line(line_no))
+    }
+
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
-        self.axis_identifiers.contains(&key.to_uppercase())
+        self.canonical_axis(key).is_some()
+    }
+
+    /// The canonical name of the configured axis that `name` names, `None`
+    /// when it names none. This is the one resolver for an axis name that
+    /// comes from outside the program, such as a key of `start`: the name is
+    /// taken as written, without regard to ASCII case (#170).
+    pub fn canonical_axis(&self, name: &str) -> Option<String> {
+        let axis = canonical_axis_name(name);
+        self.axis_identifiers.contains(&axis).then_some(axis)
+    }
+
+    /// The canonical name of the channel axis that `name` names. The
+    /// configured axis list also holds the addresses N, F, S, D and T, which
+    /// FGROUP and the per-axis settings reject.
+    pub fn canonical_channel_axis(&self, name: &str) -> Option<String> {
+        self.canonical_axis(name)
+            .filter(|axis| !NON_AXIS_ADDRESSES.contains(&axis.as_str()))
+    }
+
+    /// Whether `name`, written in any case, names a channel axis.
+    pub fn is_channel_axis(&self, name: &str) -> bool {
+        self.canonical_channel_axis(name).is_some()
+    }
+
+    /// The output columns of the channel axes.
+    pub fn channel_axis_columns(&self) -> Vec<&'static str> {
+        self.axis_identifiers
+            .iter()
+            .filter(|axis| self.is_channel_axis(axis))
+            .map(|axis| crate::output::intern_column(axis))
+            .collect()
+    }
+
+    /// The channel axes, comma-separated, for error messages.
+    pub fn channel_axes(&self) -> String {
+        let axes: Vec<&str> = self
+            .axis_identifiers
+            .iter()
+            .map(String::as_str)
+            .filter(|axis| self.is_channel_axis(axis))
+            .collect();
+        axes.join(", ")
     }
 
     /// Checks if a given key is a block address (e.g. spline PW/SD/PL)
@@ -1173,10 +1325,13 @@ impl State {
         Some(self.other_machine(key, local))
     }
 
-    /// Gets the array index for an axis, if a mapping exists
+    /// The array index `axis_index_map` gives an axis, written in any case.
     pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, RunError> {
-        if let Some(map) = &self.axis_index_map {
-            map.get(axis).copied().ok_or_else(|| {
+        // The map is keyed by canonical name (`canonical_axis_index_map`).
+        self.axis_index_map
+            .as_ref()
+            .and_then(|map| map.get(&canonical_axis_name(axis)).copied())
+            .ok_or_else(|| {
                 ParsingError::MissingAxisMapping {
                     line_no,
                     preview: preview.to_string(),
@@ -1184,14 +1339,6 @@ impl State {
                 }
                 .at_run(Cause::Machine)
             })
-        } else {
-            Err(ParsingError::MissingAxisMapping {
-                line_no,
-                preview: preview.to_string(),
-                axis: axis.to_string(),
-            }
-            .at_run(Cause::Machine))
-        }
     }
 
     /// Snapshot the end-of-run state for the Python-facing `.state` dict. The
@@ -1241,7 +1388,7 @@ impl State {
             tool: self.tool.clone(),
             transformation: self.transformation.clone(),
             fgroup: self.fgroup.clone(),
-            fgref: self.fgref.clone(),
+            axis_settings: self.axis_settings.clone(),
         }
     }
 }
@@ -1250,7 +1397,8 @@ impl State {
 /// numeric sub-tables keep their `f64` values; `string_table` carries the
 /// `DEF STRING` variables (a numeric sub-dict cannot hold them). The Python
 /// binding turns this into `{axes, symbol_table, translation, rotation,
-/// string_table, g_groups, feed, tool, transformation, fgroup, fgref}`.
+/// string_table, g_groups, feed, tool, transformation, fgroup}` plus one
+/// key per `AxisSetting`.
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // fields read only by the python-feature bindings, not the bin
 pub struct FinalState {
@@ -1277,6 +1425,27 @@ pub struct FinalState {
     pub tool: Option<String>,
     pub transformation: Option<String>,
     pub fgroup: Option<String>,
-    /// FGREF reference radius per axis, sorted by axis.
-    pub fgref: Vec<(String, f64)>,
+    /// The per-axis settings, each sorted by axis.
+    pub axis_settings: AxisSettingStore,
+}
+
+/// The one rule of `iteration_limit`: it bounds the body passes of one loop
+/// entry (WHILE, FOR, LOOP, REPEAT) and the backward jumps of one scope pass.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PassCounter(usize);
+
+impl PassCounter {
+    /// Count one pass; the pass that reaches the limit fails at `line_no`.
+    pub(crate) fn count(&mut self, state: &State, line_no: usize) -> Result<(), RunError> {
+        self.0 += 1;
+        if self.0 >= state.iteration_limit {
+            return Err(ParsingError::LoopLimit {
+                limit: state.iteration_limit.to_string(),
+                line_no,
+                preview: state.line_preview(line_no),
+            }
+            .at_run(Cause::Flow));
+        }
+        Ok(())
+    }
 }

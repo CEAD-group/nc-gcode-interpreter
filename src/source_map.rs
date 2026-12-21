@@ -81,6 +81,9 @@ kinds! {
         Comment => "comment",
         Path => "path",
         Repetitions => "repetitions",
+        AxisSetting => "axis_setting",
+        UnseparatedWords => "unseparated_words",
+        SynchronizedAction => "synchronized_action",
     }
 }
 
@@ -444,8 +447,8 @@ impl<'t> ChunkBuilder<'t> {
 /// Why a map cannot be made.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MapError {
-    /// The subprogram names cannot be told apart or called; the reason.
-    Subprograms(String),
+    /// A name given to the map cannot be used: the input and the reason, as the run words them.
+    Names { field: &'static str, message: String },
     /// More lines than a `block_id` can number.
     TooManyBlocks,
 }
@@ -453,7 +456,7 @@ pub enum MapError {
 impl std::fmt::Display for MapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MapError::Subprograms(reason) => write!(f, "subprograms has {reason}"),
+            MapError::Names { field, message } => write!(f, "Invalid {field}: {message}"),
             MapError::TooManyBlocks => {
                 write!(
                     f,
@@ -603,8 +606,11 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
     /// Scan the sources. With `lines` (1-based, inclusive) only those lines
     /// of the main program are mapped, with the ids a full map gives them.
     pub fn new(main: T, subprograms: Vec<(String, T)>, lines: Option<(usize, usize)>) -> Result<Self, MapError> {
-        if let Some(reason) = crate::subprogram::subprogram_names_error(subprograms.iter().map(|(name, _)| name)) {
-            return Err(MapError::Subprograms(reason));
+        let none = std::iter::empty::<&String>;
+        if let Some((field, message)) =
+            crate::subprogram::names_error(subprograms.iter().map(|(name, _)| name), none(), none(), none())
+        {
+            return Err(MapError::Names { field, message });
         }
         let registry: HashSet<String> = subprograms.iter().map(|(name, _)| name.to_uppercase()).collect();
         let (mut names, mut texts): (Vec<String>, Vec<T>) = subprograms.into_iter().unzip();
@@ -653,8 +659,17 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
         })
     }
 
-    /// Map with the names of a run. They match without regard to case.
-    pub fn with_names(mut self, names: RunNames) -> Self {
+    /// Map with the names of a run, which are refused as the run refuses
+    /// them. They match without regard to case.
+    pub fn with_names(mut self, names: RunNames) -> Result<Self, MapError> {
+        if let Some((field, message)) = crate::subprogram::names_error(
+            std::iter::empty::<&String>(),
+            &names.required_subprograms,
+            names.m_function_subprograms.values(),
+            &names.external_variables,
+        ) {
+            return Err(MapError::Names { field, message });
+        }
         let upper = |names: Vec<String>| names.iter().map(|name| name.to_uppercase()).collect();
         self.names = RunNames {
             required_subprograms: upper(names.required_subprograms),
@@ -665,7 +680,7 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
                 .collect(),
             external_variables: upper(names.external_variables),
         };
-        self
+        Ok(self)
     }
 
     /// The source names in id order: `""` for the main program, then the
@@ -934,6 +949,7 @@ impl Walker<'_> {
                     self.push(None, WordKind::Label, pair_range(&pair), name, None, None);
                 }
                 Rule::comment => self.comment(&pair),
+                Rule::synchronized_action => self.synchronized_action(pair),
                 Rule::statement => {
                     let inner = pair.into_inner().next().expect("a statement holds one word");
                     self.statement(inner);
@@ -1058,6 +1074,7 @@ impl Walker<'_> {
             }
             Rule::assignment | Rule::assignment_multi => self.assignment(pair, None),
             Rule::non_returning_function_call => self.call(pair),
+            Rule::unseparated_words => self.unseparated_words(&pair, None),
             rule => unreachable!("a statement holds no {rule:?}"),
         }
     }
@@ -1076,6 +1093,22 @@ impl Walker<'_> {
         self.words[word as usize].group = g_group(text);
     }
 
+    /// A synchronized action: its first keyword and the rest of the block.
+    fn synchronized_action(&mut self, pair: Pair<Rule>) {
+        let span = pair_range(&pair);
+        let keyword = pair.into_inner().next().map(|p| pair_range(&p));
+        let value = keyword
+            .as_ref()
+            .and_then(|keyword| self.rest_after(keyword.end, span.end));
+        self.push(None, WordKind::SynchronizedAction, span, keyword, None, value);
+    }
+
+    /// Words written without a blank between them, which the grammar spans as one.
+    fn unseparated_words(&mut self, pair: &Pair<Rule>, parent: Option<u32>) {
+        let span = pair_range(pair);
+        self.push(parent, WordKind::UnseparatedWords, span.clone(), None, None, Some(span));
+    }
+
     /// An assignment as a statement, a frame argument or a definition item.
     fn assignment(&mut self, pair: Pair<Rule>, parent: Option<u32>) {
         let span = pair_range(&pair);
@@ -1089,7 +1122,15 @@ impl Walker<'_> {
         }
         let (name, index) = self.target(&target);
         let value = inner.next().map(|p| pair_range(&p));
-        let word = self.push(parent, WordKind::Assignment, span, Some(name), index, value);
+        // `ACC[X]=50` sets a modal value of the axis and is no variable.
+        let setting =
+            index.is_some() && crate::axis_settings::AxisSetting::from_command(&self.line[name.clone()]).is_some();
+        let kind = if setting {
+            WordKind::AxisSetting
+        } else {
+            WordKind::Assignment
+        };
+        let word = self.push(parent, kind, span, Some(name), index, value);
         self.strings(pair, word);
     }
 
@@ -1162,6 +1203,7 @@ impl Walker<'_> {
         for argument in inner {
             match argument.as_rule() {
                 Rule::assignment => self.assignment(argument, Some(word)),
+                Rule::unseparated_words => self.unseparated_words(&argument, Some(word)),
                 rule => unreachable!("a frame instruction holds no {rule:?}"),
             }
         }
@@ -1286,6 +1328,7 @@ impl Walker<'_> {
                 Rule::skip_marker => self.skip_marker(&part),
                 Rule::block_number => self.block_number(&part),
                 Rule::comment => self.comment(&part),
+                Rule::synchronized_action => self.synchronized_action(part),
                 Rule::structure_word => {
                     let span = pair_range(&part);
                     self.push(None, WordKind::Control, span.clone(), Some(span), None, None);
@@ -1371,7 +1414,7 @@ pub(crate) mod tests {
             (
                 "JERKLIM[RA1]=100 + 50",
                 &[(
-                    "assignment",
+                    "axis_setting",
                     "JERKLIM[RA1]=100 + 50",
                     t("JERKLIM"),
                     t("RA1"),
@@ -1605,8 +1648,20 @@ pub(crate) mod tests {
             ("G1 MIRROR X0", "The frame instruction MIRROR after another statement"),
             ("G0 X1 TRANS X5", "The frame instruction TRANS after another statement"),
             ("CALL FOO", "FOO follows the call CALL"),
-            ("DEFINE X AS Y", "X follows the call DEFINE"),
-            ("WHEN TRUE DO M3", "TRUE follows the call WHEN"),
+            ("DEFINE XX AS Y", "XX follows the call DEFINE"),
+            ("DEFINE X AS Y", "The word 'X' is not supported"),
+            ("WHEN TRUE DO M3", "A synchronized action"),
+            ("ID=1 EVERY $AA_IM[X]>5 DO M8", "A synchronized action"),
+            ("N10G55", "The words of a block must be separated by a space"),
+            ("TRANS X1Y2", "The word 'X1Y2' is not supported"),
+            ("ACC=50", "ACC without an axis index"),
+            ("R1=VELOLIM", "VELOLIM without an axis index"),
+            ("R1=ACC[X]", "ACC can be set but not read back"),
+            ("ACCLIMA[X]=50", "couplings are not modelled"),
+            ("JERKLIM[SPI(1)]=50", "JERKLIM has no spindle form"),
+            ("ACC[S]=50", "ACC[S] for a spindle"),
+            ("ACC[X]=SET(1,2)", "SET or REP on ACC"),
+            ("DEF REAL JERKLIM", "names the per-axis setting JERKLIM"),
             ("REPEATB LBL1", "LBL1 follows the call REPEATB"),
             ("P3 FOO", "P3 before the call FOO"),
             ("P=3 FOO", "P=3 before the call FOO"),
@@ -1617,7 +1672,8 @@ pub(crate) mod tests {
             ("M1 M2 M3 M4 M5 M6", "Too many M commands"),
             ("N20G1X3 Y0 Z0", "The word 'N20G1X3'"),
             ("FOO P0", "repetitions must be an integer from 1 to 9999"),
-            ("PCALL G64", "G64 is a G command, not a subprogram"),
+            ("PCALL SOFT", "SOFT is a G command, not a subprogram"),
+            ("PCALL G64", "The word 'G64' is not supported"),
             ("PRESETON(X, 1) Y2", "PRESETON must be alone in the block"),
             ("PRESETON(X)", "PRESETON takes one to eight pairs"),
             ("FGROUP(X) P2", "FGROUP is a predefined procedure"),
@@ -1687,6 +1743,49 @@ pub(crate) mod tests {
             "x100 g1 m3",
             "G01 X=R1+1 Y=IC(2) Z=(R2*2)",
             "JERKLIM[RA1]=100 + 50",
+            "ACC[X]=50 JERKLIM[Y]=120 VELOLIM[Z]=80 FGREF[X]=57.296",
+            "ACC[X]=0",
+            "ACC=50",
+            "R1=ACC",
+            "R1=ACC[X]+1",
+            "ACCLIMA[X]=50",
+            "R1=JERKLIMA[X]",
+            "ACC[S1]=50",
+            "ACC[SPI(1)]=50",
+            "JERKLIM[S]=50",
+            "VELOLIM[X]=SET(1,2)",
+            "VELOLIMA[X]=REP(1)",
+            "DEF REAL ACC",
+            "DEF REAL VELOLIM[3]",
+            "DEF REAL JERKLIM=5",
+            "DEF INT ACCLIMA[2]=SET(1,2)",
+            "FOR ACC[X]=1 TO 2",
+            "FOR ACC=1 TO 2",
+            "FOR PW=1 TO 2",
+            "FOR X=1 TO 2",
+            "WHEN $AA_IM[X]>5 DO M8",
+            "ID=1 WHENEVER R1>1 DO R2=1",
+            "G1 X1 DO M3 ; action",
+            "DO",
+            "G54 N10G55",
+            "M3S1000",
+            "G1 F1000 X10 Y2O",
+            "X1 Y",
+            "Q7(1)",
+            "_1",
+            "X=(5)N10",
+            "M30B=-2",
+            "Q7=5",
+            "M3ACC[X]=50",
+            "TRANS X1Y2",
+            "ROT X10Y20",
+            "G1 F100 Z=IC(-10)E=IC(2)",
+            "T=\"A\"M6",
+            "P3",
+            "P3 Y2O",
+            "Y2O FOO",
+            "A1B A1B S1000 IC(2) IC(2)",
+            "N10 \u{FEFF}G1 X1",
             "$MA_X[AX1]=2",
             "R1=R2*2 R3=SIN(30)",
             "T=\"TOOL 1\" D1",
@@ -1913,6 +2012,64 @@ pub(crate) mod tests {
             "R1=1+\"abc\"",
             "MSG(\"A",
             "B\")",
+            // #140: words without a blank, and names that are no call or no variable.
+            "M3S1000",
+            "X10Y20",
+            "X10.5Y20.5",
+            "X-10Y-20",
+            "X=10Y=20",
+            "Y2O",
+            "X1Y",
+            "X1MSG(1)",
+            "R10",
+            "Q7(1)",
+            "_1",
+            "A1B",
+            "M3M8",
+            "M30B=-2",
+            "X10Y=20",
+            "Q7=5",
+            "Q7=\"a\"",
+            "R1=M30B",
+            "M3ACC[X]=50",
+            "Z=IC(-10)E=IC(2)",
+            "T=\"A\"M6",
+            "X1EX3",
+            // #168: the per-axis settings and their refusals.
+            "ACC[X]=50",
+            "ACC[X]=0",
+            "JERKLIM[Y]=150.5",
+            "VELOLIM[X]=101",
+            "jerklim[x]=R1",
+            "ACC=50",
+            "ACC",
+            "VELOLIM",
+            "R1=ACC",
+            "R1=JERKLIM[X]",
+            "ACCLIMA[X]=50",
+            "R1=VELOLIMA[X]",
+            "ACC[S1]=50",
+            "ACC[S]=50",
+            "VELOLIM[SPI(1)]=50",
+            "JERKLIM[SPI(1)]=5",
+            "ACC[X]=SET(1,2)",
+            "FGREF[X]=REP(1)",
+            "ACC[Q]=5",
+            "ACC[X]=\"a\"",
+            "ACC[X]=1",
+            "PW=1",
+            "X=1",
+            // Synchronized actions.
+            "WHEN",
+            "WHENEVER",
+            "EVERY",
+            "FROM",
+            "DO",
+            "ID=1",
+            "IDS=2",
+            "$AA_IM[X]>5",
+            // #141: a byte order mark inside the text.
+            "\u{FEFF}",
         ];
         let mut seed = seed;
         let mut next = |bound: usize| {
@@ -2000,6 +2157,10 @@ pub(crate) mod tests {
             "single-character write is only allowed",
             "is a read-only actual position",
             "FGREF can be set but not read back",
+            "without an axis index",
+            "couplings are not modelled",
+            "for a spindle",
+            "SET or REP on",
             "Invalid number of indices",
             "cannot be used as a number",
             "expected a number but got the string",
@@ -2233,12 +2394,12 @@ pub(crate) mod tests {
         let duplicate = SourceMapper::new("X1", vec![("a".to_string(), ""), ("A".to_string(), "")], None);
         assert_eq!(
             duplicate.err().map(|error| error.to_string()).as_deref(),
-            Some("subprograms has more than one entry for A (names are not case-sensitive)")
+            Some("Invalid subprograms: more than one entry for A (names are not case-sensitive)")
         );
         let unnamed = SourceMapper::new("X1", vec![(" ".to_string(), "")], None);
         assert_eq!(
             unnamed.err().map(|error| error.to_string()).as_deref(),
-            Some("subprograms has an entry with an empty name")
+            Some("Invalid subprograms: an entry with an empty name")
         );
     }
 
