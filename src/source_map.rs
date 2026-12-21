@@ -719,6 +719,11 @@ impl<T: AsRef<str> + Sync> SourceMapper<T> {
                     let name = self.names.m_function_subprograms.get(&number)?;
                     (!self.registry.contains(name)).then(|| name.clone())
                 },
+                // A subprogram that a replacement calls cannot be told from the text.
+                replaces_m_function: &|number| {
+                    let replacement = self.names.m_function_subprograms.get(&number);
+                    replacement.is_some_and(|name| !self.source_names[segment.source].eq_ignore_ascii_case(name))
+                },
                 is_external: &|name| self.names.external_variables.iter().any(|served| served == name),
                 // The main program is the first source.
                 main_program: segment.source == 0,
@@ -831,6 +836,7 @@ pub fn map_line(line: &str) -> MappedLine {
         is_subprogram: &|_| false,
         is_required: &|_| false,
         missing_m_function: &|_| None,
+        replaces_m_function: &|_| false,
         is_external: &|_| false,
         main_program: true,
     };
@@ -2129,6 +2135,7 @@ pub(crate) mod tests {
             is_subprogram: &|name| name == "FOO",
             is_required: &|_| false,
             missing_m_function: &|_| None,
+            replaces_m_function: &|_| false,
             is_external: &|name| name == "PLC",
             main_program: true,
         };

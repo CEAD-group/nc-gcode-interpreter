@@ -2888,6 +2888,42 @@ M30
     }
 
     #[test]
+    fn a_replaced_m_function_is_the_one_call_of_its_block() {
+        // MD10716: a block with an M function replacement holds no other call (alarm 14016).
+        let _guard = env_lock();
+        let names = &NAMES[2];
+        for program in [
+            "X1\nM3 FOO",
+            "X1\nFOO M3",
+            "X1\nG1 F1 X2 M3 FOO",
+            "X1\nM3 FOO P2",
+            "X1\nM3 M03",
+            "X1\nM5 M3 M3",
+        ] {
+            let diagnostics = names.diagnostics(program);
+            for stage1 in [false, true] {
+                let error = names.run(program, stage1).unwrap_or_else(|| panic!("{program:?} runs"));
+                assert!(
+                    error.error.to_string().contains("alarm 14016"),
+                    "{program:?}: {}",
+                    error.error
+                );
+                assert_eq!(
+                    error.error.location().map(|location| location.line),
+                    Some(2),
+                    "{program:?}"
+                );
+                let origin = assert_error_is_mapped(program, &error, &diagnostics);
+                assert!(matches!(origin, crate::errors::Origin::Text), "{program:?}: {origin:?}");
+            }
+        }
+        // An M function that no subprogram replaces is no call.
+        for stage1 in [false, true] {
+            assert!(names.run("M5 FOO\nM3 M5\nM3", stage1).is_none());
+        }
+    }
+
+    #[test]
     fn the_refusals_of_the_merged_rules_are_diagnostics() {
         // #140, #168 and the synchronized actions: the text decides, on both drivers and in the map.
         let _guard = env_lock();

@@ -7,7 +7,7 @@ M6) and no relation to any real machine's files.
 
 import polars as pl
 import pytest
-from nc_gcode_interpreter import NcError, nc_to_batches, nc_to_dataframe
+from nc_gcode_interpreter import NcError, nc_source_map, nc_to_batches, nc_to_dataframe
 
 GUARD = """PROC AT_POSE(VAR BOOL RESULT, VAR REAL POSE[2], REAL TOLERANCE)
 RESULT = FALSE
@@ -398,6 +398,26 @@ def test_two_calls_in_one_block_are_an_error(line):
         nc_to_dataframe(f"G1 F100 X0\n{line}\n")
     with pytest.raises(NcError, match="in the same block"):
         nc_to_dataframe(f"G1 F100 X0\n{line}\n", subprograms={"FOO": "G1 X2\n"})
+
+
+@pytest.mark.parametrize("line", ["M06 FOO", "FOO M06", "G1 X1 M06 FOO", "M06 FOO P2", "M06 M06"])
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_replaced_m_function_is_the_one_call_of_its_block(line, stage1, monkeypatch):
+    # MD10716: no other call in a block with an M function replacement (alarm 14016).
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    names = {
+        "subprograms": {"FOO": "G1 X2\n", "TC": "G0 Z50\n"},
+        "m_function_subprograms": {6: "TC"},
+    }
+    with pytest.raises(NcError, match="alarm 14016") as raised:
+        nc_to_dataframe(f"G1 F100 X0\n{line}\n", **names)
+    assert raised.value.line == 2
+    diagnostics = nc_source_map(f"G1 F100 X0\n{line}\n", **names).blocks["diagnostic"].to_list()
+    assert diagnostics[0] is None
+    assert "alarm 14016" in diagnostics[1]
+    # Without the replacement the M function is no call.
+    df, _ = nc_to_dataframe(f"G1 F100 X0\n{line}\n", subprograms=names["subprograms"])
+    assert "subprogram" not in df.columns or "TC" not in df["subprogram"].to_list()
 
 
 def test_keyword_g_commands_next_to_a_call_stay_g_commands():

@@ -1064,25 +1064,29 @@ fn call_subprogram(
     )
 }
 
-/// Run the subprogram that replaces an M function programmed in this block,
-/// if one is configured. The replacement does not apply inside itself.
-fn run_m_function_subprograms(
+/// Run the subprogram that replaces an M function of the block that ends
+/// here, if one is configured. The block check leaves the block no other
+/// call, so its row is still the last one.
+pub(crate) fn run_m_function_subprograms(
     block_line: usize,
-    m_codes: &[String],
     checked: Checked,
     output: &mut Output,
     state: &mut State,
 ) -> Result<(), RunError> {
-    for code in m_codes {
+    if state.ext.m_functions.is_empty() {
+        return Ok(());
+    }
+    let m_codes = match output.last_mut().expect("row started").get("M") {
+        Some(Value::StrList(codes)) => codes.clone(),
+        _ => Vec::new(),
+    };
+    for code in &m_codes {
         let Some(number) = crate::block_check::m_function_number(code) else {
             continue;
         };
-        let Some(name) = state.ext.m_functions.get(&number).cloned() else {
+        let Some(name) = replacing_subprogram(number, state).cloned() else {
             continue;
         };
-        if state.ext.frames.iter().any(|frame| frame.name == name) {
-            continue;
-        }
         let preview = state.get_line(block_line).unwrap_or("").to_string();
         // The block check refuses an M function whose subprogram is not supplied.
         run_subprogram(&name, None, 1, block_line, preview, checked, output, state)?;
@@ -1490,6 +1494,13 @@ fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, Run
         .map_err(|message| annotate_error(&pair, "subprogram call", message, state).at_run(Cause::Value))
 }
 
+/// The subprogram that replaces the M function `number` at this point of
+/// the run. The replacement does not apply inside itself.
+fn replacing_subprogram(number: u32, state: &State) -> Option<&String> {
+    let name = state.ext.m_functions.get(&number)?;
+    (!state.ext.frames.iter().any(|frame| &frame.name == name)).then_some(name)
+}
+
 /// Call `check` with the names of the run, as the block check reads them.
 fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Registry) -> T) -> T {
     check(&crate::block_check::Registry {
@@ -1499,6 +1510,7 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
             let name = state.ext.m_functions.get(&number)?;
             (!state.ext.subprograms.contains_key(name)).then(|| name.clone())
         },
+        replaces_m_function: &|number| replacing_subprogram(number, state).is_some(),
         is_external: &|name| state.ext.has_external() && state.ext.is_external(name),
         // The main program is the only level, or the first of the call stack.
         main_program: state.ext.frames.len() <= 1,
@@ -4183,13 +4195,7 @@ pub(crate) fn interpret_block(
                 output.seed_assumed_starts(&mut state.assumed_starts);
                 output.finish_block_frame(state, line_no)?;
                 state.end_offset_block(suppressed)?;
-                if !state.ext.m_functions.is_empty() {
-                    let m_codes = match output.last_mut().expect("row started").get("M") {
-                        Some(Value::StrList(codes)) => codes.clone(),
-                        _ => Vec::new(),
-                    };
-                    run_m_function_subprograms(line_no, &m_codes, checked.witness(), output, state)?;
-                }
+                run_m_function_subprograms(line_no, checked.witness(), output, state)?;
             }
             Ok(flow)
         }

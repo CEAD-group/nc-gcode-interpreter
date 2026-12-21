@@ -321,6 +321,9 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     // A frame block is no statement, and its comment or block number can still give a row.
     output.note_frame_change(state);
     state.end_offset_block(suppressed)?;
+    if had_statements {
+        super::run_m_function_subprograms(line_no, checked.witness(), output, state)?;
+    }
     Ok(match flow {
         BlockFlow::Continue => Step::Continue,
         BlockFlow::EndProgram => Step::EndProgram,

@@ -258,6 +258,14 @@ released to PyPI.
 
 ### Fixed
 
+- An M function that a subprogram replaces (`m_function_subprograms`) is the
+  one call of its block. `M06 FOO` ran `FOO` and silently dropped the
+  replacement of `M06`, and `M06 M06` ran it twice. A block with a replaced
+  M function and a call (`M06 FOO`, `FOO M06`), or with two replaced M
+  functions, is now a `parse_context` error, as the control raises alarm
+  14016 for it (MD10716 `$MN_M_NO_FCT_CYCLE_NAME`). Inside the replacement
+  subprogram itself the M function is not replaced and stays an ordinary
+  word.
 - A call with a repeat count and no axis word (`FOO P3`) is no motion block.
   Its count was taken for an axis value, so the block raised
   `feed_not_programmed` under `G1` without a feed, and it used up the

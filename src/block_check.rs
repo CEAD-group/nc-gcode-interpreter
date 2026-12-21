@@ -30,6 +30,9 @@ pub(crate) struct Registry<'a> {
     /// The subprogram that replaces the M function of this number, when it
     /// is not among the supplied subprograms.
     pub missing_m_function: &'a dyn Fn(u32) -> Option<String>,
+    /// Whether a subprogram replaces the M function of this number in the
+    /// block. It does not inside the replacement itself.
+    pub replaces_m_function: &'a dyn Fn(u32) -> bool,
     /// Whether the external provider serves the variable of this name.
     pub is_external: &'a dyn Fn(&str) -> bool,
     /// The block is in the main program, which no call binds parameters for.
@@ -142,7 +145,7 @@ pub(crate) fn check_block<'i>(
                 });
             }
             (None, Some(word)) => {
-                order.word(word);
+                order.word(word, registry, locate);
                 if words.is_ok() {
                     words = statement_word(word, registry, locate, &mut m_codes);
                 }
@@ -666,7 +669,8 @@ impl PresetAlone {
 
 /// A block holds one subprogram call: the output row has one call cell, and
 /// a second call would silently replace the first. A repeat count before the
-/// name would otherwise run the call once or set a variable P.
+/// name would otherwise run the call once or set a variable P. An M function
+/// that a subprogram replaces is a call of its block (MD10716, alarm 14016).
 #[derive(Default)]
 struct CallOrder<'i> {
     first: Option<Pair<'i, Rule>>,
@@ -675,10 +679,18 @@ struct CallOrder<'i> {
 }
 
 impl<'i> CallOrder<'i> {
-    /// Read a statement word that is no call.
-    fn word(&mut self, word: &Pair<'i, Rule>) {
-        if self.error.is_none()
-            && word.as_rule() == Rule::assignment
+    /// Read a statement word that is no call word.
+    fn word(&mut self, word: &Pair<'i, Rule>, registry: &Registry, locate: Locate) {
+        if self.error.is_some() {
+            return;
+        }
+        if word.as_rule() == Rule::m_command {
+            if m_function_number(word.as_str()).is_some_and(|number| (registry.replaces_m_function)(number)) {
+                self.one_call(word, locate);
+            }
+            return;
+        }
+        if word.as_rule() == Rule::assignment
             && word
                 .as_str()
                 .split('=')
@@ -727,20 +739,29 @@ impl<'i> CallOrder<'i> {
             ));
             return;
         }
-        if let Some(first) = &self.first {
-            self.error = Some(context_error(
-                call,
-                "subprogram call",
-                format!(
-                    "{} follows the call {} in the same block; program one call per block",
-                    call.as_str().trim(),
-                    first.as_str().trim()
-                ),
-                locate,
-            ));
+        self.one_call(call, locate);
+    }
+
+    /// Take `call`, a call word or a replaced M function, as the call of the block.
+    fn one_call(&mut self, call: &Pair<'i, Rule>, locate: Locate) {
+        let Some(first) = &self.first else {
+            self.first = Some(call.clone());
             return;
+        };
+        let replaced = |word: &Pair<Rule>| word.as_rule() == Rule::m_command;
+        let named = |word: &Pair<Rule>| match replaced(word) {
+            true => format!("the M function {}", word.as_str().trim()),
+            false => format!("the call {}", word.as_str().trim()),
+        };
+        let mut message = format!(
+            "{} follows {} in the same block; program one call per block",
+            call.as_str().trim(),
+            named(first)
+        );
+        if replaced(call) || replaced(first) {
+            message.push_str(". An M function that a subprogram replaces is a call (MD10716, alarm 14016)");
         }
-        self.first = Some(call.clone());
+        self.error = Some(context_error(call, "subprogram call", message, locate));
     }
 
     fn verdict(self) -> Result<(), ParsingError> {
