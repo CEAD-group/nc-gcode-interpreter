@@ -18,6 +18,7 @@ mod state;
 mod structure_scan;
 pub mod subprogram;
 pub mod undeclared;
+mod words;
 // Only the Python bindings interpret on a worker thread.
 #[cfg(any(test, feature = "python"))]
 mod worker;

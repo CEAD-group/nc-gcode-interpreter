@@ -109,6 +109,43 @@ released to PyPI.
   case folding maps onto an axis, was accepted and is now an `invalid_input`
   error, as it is in `axis_index_map`. The names of an `fgroup` list may
   still have blanks around the commas.
+- A block whose words are written without a blank between them is refused
+  with an `unsupported_statement` error on its line when it runs (#140). The
+  words are not split: a numeric extension must be followed by `=` or
+  another special character (manual 3.2.2.3), which suggests that the
+  controller reads `X10Y20` as two words, but this has not been checked on a
+  controller. Both execution paths raise the same error, which names the
+  word as written, for every form: `N10G55`, `N20G1X3`, `X10Y20`, a leading
+  M word (`M3S1000`, `M30X5`), decimal, negative and leading-dot values
+  (`X10.5Y20.5`, `X-10Y-20`, `X.5Y1`), the `=` forms (`X=10Y=20`,
+  `X10Y=20`, `M30B=-2`), an underscore after a number (`X10_Y20`),
+  lowercase, a frame instruction (`TRANS X10Y20`) and a word with
+  parentheses (`N10G55(1)`). `M3S1000`, `M30X5`, `M30B=-2` and `X10_Y20`
+  were read as two words, and `X10Y=20` stored a variable `X10Y`; the others
+  were called as a subprogram with a warning, so their words had no effect,
+  or gave a generic parse error. A value in brackets or quotes ends its word
+  unambiguously, so the next word may still follow it without a blank
+  (`Z=IC(-10)E=IC(2)`, `T="A"M6`).
+- These forms are refused when their block runs, like every statement the
+  interpreter does not support. The forms that were a parse error
+  (`X10.5Y20.5`, `X=10Y=20`) stopped the whole program before; in a block
+  that never runs, such as the body of `IF 0`, they are now not refused.
+- A bare word is called only when it is a registered subprogram or a valid
+  name: one that starts with two letters or underscores (manual 3.15.5), or
+  an L number such as `L100`. Any other word, with or without arguments, is
+  refused with an `unsupported_statement` error: an axis word with a letter
+  typo (`Y2O`), `R10`, a single letter. These were recorded as subprogram
+  calls. A registered subprogram takes precedence whatever its name
+  (`subprograms={"A1B": ...}`).
+- An assignment to a name that nothing declares and that starts with an
+  address letter and a digit (`M30B=-2`, `X10Y=20`, `Q7=5`) is refused with
+  the same error. So is an element of such a name (`M3FL[E]=5`,
+  `M3FL[0]=SET(1,2)`), before its index is resolved, so the error names the
+  word and not a missing `axis_index_map` entry. A name that exists only
+  because `allow_undefined_variables` gave an undefined read the value 0 is
+  not declared (`R1=M30B` then `M30B=-2`, or `M30B=M30B+1`). Declared
+  variables (`DEF REAL X1A`), names supplied through `variables` or `start`,
+  PROC parameters, R parameters, axes and NC addresses are unchanged.
 
 ### Fixed
 

@@ -212,6 +212,9 @@ pub struct State {
     pub(crate) ext: crate::subprogram::ExtState,
     /// Declared type per variable base name (uppercase), recorded by DEF.
     pub var_types: HashMap<String, VarType>,
+    /// Names that exist only because `allow_undefined_variables` gave an
+    /// undefined read the value 0. Such a name is defined, not declared.
+    implicit_zeros: std::collections::HashSet<String>,
     /// Names assigned without a declaration, when the run collects them.
     pub undeclared: Option<crate::undeclared::UndeclaredNames>,
     /// Set while a DEF initializer is assigned: that assignment is the declaration.
@@ -334,6 +337,7 @@ impl State {
             one_letter_keys,
             ext: crate::subprogram::ExtState::default(),
             var_types: HashMap::new(),
+            implicit_zeros: std::collections::HashSet::new(),
             undeclared: None,
             declaring: false,
             g_groups: Vec::new(),
@@ -383,31 +387,122 @@ impl State {
     /// Before an assignment stores `key`: list its name when nothing declares
     /// it, or count the use when it is listed. `column` is the 1-based column
     /// of the name when the caller knows it.
-    pub fn note_assignment(&mut self, key: &str, line_no: usize, column: Option<usize>) {
+    /// An undeclared name that starts with a DIN word is refused (#140):
+    /// `M30B=-2` would store a variable M30B and drop both words. `written`
+    /// is the target as the program spells it.
+    pub fn note_assignment(
+        &mut self,
+        key: &str,
+        written: &str,
+        line_no: usize,
+        column: Option<usize>,
+    ) -> Result<(), ParsingError> {
         use crate::undeclared::Use;
-        let Some(names) = self.undeclared.as_mut() else {
-            return;
-        };
         if self.declaring {
-            return;
+            return Ok(());
         }
         let base = crate::subprogram::base_name(key);
+        self.check_assignment_name(base, Some(key), written, line_no)?;
+        let Some(names) = self.undeclared.as_mut() else {
+            return Ok(());
+        };
         let kind = if base.len() == key.len() {
             Use::Assignment
         } else {
             Use::IndexedAssignment
         };
         if names.count(base, kind) {
-            return;
+            return Ok(());
         }
-        let declared = self.symbol_table.contains_key(key)
-            || self.string_table.contains_key(key)
-            // An index outside a declared array is no undeclared name.
-            || (kind == Use::IndexedAssignment && self.var_types.contains_key(base))
-            || crate::undeclared::is_predefined(base);
-        if !declared {
+        if !self.is_declared(key, base) {
             self.list_undeclared(base, kind, line_no, column);
         }
+        Ok(())
+    }
+
+    /// The name rule of an assignment target (#140): a name that starts with
+    /// a DIN word is refused unless something declares it. `key` is `None`
+    /// for an array element whose index is not resolved yet, so that the
+    /// word is refused before its index can fail for another reason
+    /// (`M3ACC[X]=50` without an `axis_index_map`).
+    pub fn check_assignment_name(
+        &self,
+        base: &str,
+        key: Option<&str>,
+        written: &str,
+        line_no: usize,
+    ) -> Result<(), ParsingError> {
+        if self.declaring || !crate::words::starts_with_a_din_word(base) {
+            return Ok(());
+        }
+        let declared = match key {
+            Some(key) => self.is_declared(key, base),
+            None => self.is_declared_array(base),
+        };
+        if declared {
+            return Ok(());
+        }
+        let used_as = crate::words::NameUse::Assignment;
+        let preview = self
+            .get_line(line_no)
+            .unwrap_or("(could not retrieve line)")
+            .to_string();
+        Err(crate::words::invalid_name_error(
+            base, written, used_as, line_no, preview,
+        ))
+    }
+
+    /// Whether something declares an array named `base`: a declaration, a
+    /// name the control defines, or an element that exists.
+    fn is_declared_array(&self, base: &str) -> bool {
+        let is_element = |key: &String| key.len() != base.len() && crate::subprogram::base_name(key) == base;
+        self.var_types.contains_key(base)
+            || crate::undeclared::is_predefined(base)
+            || self
+                .symbol_table
+                .keys()
+                .any(|key| is_element(key) && !self.is_implicit_zero(key, base))
+            || self.string_table.keys().any(is_element)
+    }
+
+    /// Give `key`, which nothing defines, the value 0, as
+    /// `allow_undefined_variables` asks of an undefined read. The read does
+    /// not declare the name, so the name rule of a later assignment still
+    /// applies (`R1=M30B` then `M30B=-2`, or `M30B=M30B+1`).
+    pub fn initialize_undefined(&mut self, key: &str, line_no: usize) {
+        self.note_undefined_read(key, line_no);
+        self.symbol_table.insert(key.to_string(), 0.0);
+        self.implicit_zeros.insert(key.to_string());
+    }
+
+    /// Record that the main program declares `base`, which ends an implicit
+    /// initialisation of that name. A program level below it tracks its own
+    /// declarations as locals, and the caller's names keep their standing.
+    pub fn note_declaration(&mut self, base: &str) {
+        if self.ext.frames.is_empty() && !self.implicit_zeros.is_empty() {
+            self.implicit_zeros
+                .retain(|key| crate::subprogram::base_name(key) != base);
+        }
+    }
+
+    /// Whether `key` exists only through an undefined read. A local of the
+    /// current program level (a DEF or a PROC parameter) is declared, also
+    /// when the caller has an implicit name of the same spelling.
+    fn is_implicit_zero(&self, key: &str, base: &str) -> bool {
+        self.implicit_zeros.contains(key) && !self.ext.frames.last().is_some_and(|frame| frame.locals.contains(base))
+    }
+
+    /// Whether something declares the assignment target `key`, whose name
+    /// without an index is `base`: a variable that was declared, supplied or
+    /// assigned, a declared array, or a name the control defines. A name that
+    /// only an undefined read initialised is not declared.
+    fn is_declared(&self, key: &str, base: &str) -> bool {
+        // Asked first: it needs no table, and an R parameter is the usual target.
+        crate::undeclared::is_predefined(base)
+            || (self.symbol_table.contains_key(key) && !self.is_implicit_zero(key, base))
+            || self.string_table.contains_key(key)
+            // An index outside a declared array is no undeclared name.
+            || (base.len() != key.len() && self.var_types.contains_key(base))
     }
 
     /// Count a read of a variable that exists, when its name is listed.

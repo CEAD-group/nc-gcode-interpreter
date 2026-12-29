@@ -22,6 +22,7 @@ mod structure_scan;
 mod subprogram;
 mod types;
 mod undeclared;
+mod words;
 
 use axis_settings::AxisSetting;
 use interpreter::nc_to_table;
