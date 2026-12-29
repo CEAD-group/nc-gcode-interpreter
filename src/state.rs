@@ -494,11 +494,12 @@ impl State {
     /// assigned, a declared array, or a name the control defines. A name that
     /// only an undefined read initialised is not declared.
     fn is_declared(&self, key: &str, base: &str) -> bool {
-        (self.symbol_table.contains_key(key) && !self.is_implicit_zero(key, base))
+        // Asked first: it needs no table, and an R parameter is the usual target.
+        crate::undeclared::is_predefined(base)
+            || (self.symbol_table.contains_key(key) && !self.is_implicit_zero(key, base))
             || self.string_table.contains_key(key)
             // An index outside a declared array is no undeclared name.
             || (base.len() != key.len() && self.var_types.contains_key(base))
-            || crate::undeclared::is_predefined(base)
     }
 
     /// Count a read of a variable that exists, when its name is listed.

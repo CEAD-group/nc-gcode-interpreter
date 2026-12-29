@@ -26,6 +26,7 @@ use crate::interpret_rules::{
     canonical_block_number, insert_m_key, interpret_block, is_end_of_program_m_code, resolve_jump, scan_jump_targets,
     BlockFlow,
 };
+use crate::keyword_list::KeywordList;
 use crate::modal_groups::{classify_g_command, normalize_g_command};
 use crate::state::{ColKind, PassCounter, State};
 use crate::types::{NCParser, Pair, Rule, Value};
@@ -928,14 +929,24 @@ const WORD_OPERATORS: &[&str] = &["DIV", "MOD", "AND", "OR", "XOR", "B_AND", "B_
 
 /// Frame words the grammar path interprets or rejects, never the fast path.
 fn is_frame_keyword(word: &str) -> bool {
-    crate::interpret_rules::FRAME_KEYWORDS
-        .iter()
-        .chain(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS)
-        .any(|kw| kw.eq_ignore_ascii_case(word))
+    const FRAME: KeywordList = KeywordList::new(crate::interpret_rules::FRAME_KEYWORDS);
+    const ORIENTATION: KeywordList = KeywordList::new(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS);
+    FRAME.contains(word) || ORIENTATION.contains(word)
 }
 
 fn is_reserved_word(word: &str) -> bool {
-    RESERVED_WORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
+    const RESERVED: KeywordList = KeywordList::new(RESERVED_WORDS);
+    RESERVED.contains(word)
+}
+
+fn is_word_operator(word: &str) -> bool {
+    const OPERATORS: KeywordList = KeywordList::new(WORD_OPERATORS);
+    OPERATORS.contains(word)
+}
+
+fn is_synchronized_action_keyword(word: &str) -> bool {
+    const KEYWORDS: KeywordList = KeywordList::new(crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS);
+    KEYWORDS.contains(word)
 }
 
 /// First byte of the grammar's `identifier` rule (ASCII_ALPHA or `_`,
@@ -1372,10 +1383,8 @@ fn decode_line_inner<'a>(
                             || word.eq_ignore_ascii_case("FGROUP")
                             || word.eq_ignore_ascii_case("PRESETON")
                             || word.eq_ignore_ascii_case("PRESETONS")
-                            || WORD_OPERATORS.iter().any(|op| op.eq_ignore_ascii_case(word))
-                            || crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS
-                                .iter()
-                                .any(|kw| kw.eq_ignore_ascii_case(word))
+                            || is_word_operator(word)
+                            || is_synchronized_action_keyword(word)
                         {
                             return DecodeResult::NeedsGrammar;
                         }

@@ -5,6 +5,7 @@
 //! under its own key. [`AxisSetting::spec`] is the one definition every layer
 //! (assignment, output columns, start input, final state) consults.
 
+use crate::keyword_list;
 use std::ops::{Index, IndexMut};
 
 /// A modal per-axis setting.
@@ -159,8 +160,27 @@ impl AxisSetting {
         }
     }
 
+    /// The lengths of the commands and of the coupling variants (`keyword_list::lengths`).
+    const NAME_LENGTHS: (u64, u64) = {
+        let (mut commands, mut couplings) = (0, 0);
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            let spec = Self::ALL[i].spec();
+            commands |= keyword_list::lengths(&[spec.command]);
+            if let Some(coupling) = spec.coupling_command {
+                couplings |= keyword_list::lengths(&[coupling]);
+            }
+            i += 1;
+        }
+        (commands, couplings)
+    };
+
     /// The setting a command name programs, in any case.
     pub fn from_command(name: &str) -> Option<AxisSetting> {
+        // Almost every name the interpreter asks about has another length.
+        if !keyword_list::admits(Self::NAME_LENGTHS.0, name) {
+            return None;
+        }
         Self::ALL
             .into_iter()
             .find(|setting| setting.spec().command.eq_ignore_ascii_case(name))
@@ -168,6 +188,9 @@ impl AxisSetting {
 
     /// The setting whose coupling variant (`ACCLIMA`, ...) `name` is.
     pub fn from_coupling_command(name: &str) -> Option<AxisSetting> {
+        if !keyword_list::admits(Self::NAME_LENGTHS.1, name) {
+            return None;
+        }
         Self::ALL.into_iter().find(|setting| {
             setting
                 .spec()
@@ -262,6 +285,33 @@ mod tests {
         assert_eq!(AxisSetting::reserving("Fgref"), Some(AxisSetting::Fgref));
         assert_eq!(AxisSetting::reserving("ACCX"), None);
         assert_eq!(commands(), ["FGREF", "ACC", "JERKLIM", "VELOLIM"]);
+    }
+
+    /// The length test of the name lookups skips no name that a search of the specs finds.
+    #[test]
+    fn a_name_lookup_finds_what_the_specs_hold() {
+        let mut names: Vec<String> = (0..12).map(|n| "A".repeat(n)).collect();
+        for setting in AxisSetting::ALL {
+            let spec = setting.spec();
+            for name in [Some(spec.command), spec.coupling_command].into_iter().flatten() {
+                names.extend([name.to_string(), name.to_lowercase(), format!("{name}A")]);
+                names.push(name[..name.len() - 1].to_string());
+            }
+        }
+        for name in &names {
+            let command = AxisSetting::ALL
+                .into_iter()
+                .find(|setting| setting.spec().command.eq_ignore_ascii_case(name));
+            let coupling = AxisSetting::ALL.into_iter().find(|setting| {
+                setting
+                    .spec()
+                    .coupling_command
+                    .is_some_and(|coupling| coupling.eq_ignore_ascii_case(name))
+            });
+            assert_eq!(AxisSetting::from_command(name), command, "{name}");
+            assert_eq!(AxisSetting::from_coupling_command(name), coupling, "{name}");
+            assert_eq!(AxisSetting::reserving(name), command.or(coupling), "{name}");
+        }
     }
 
     #[test]

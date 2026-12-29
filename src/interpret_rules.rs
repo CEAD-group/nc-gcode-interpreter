@@ -1728,7 +1728,8 @@ fn check_array_target_name(target: &Pair<Rule>, state: &State) -> Result<(), Run
     let Some(name) = target.clone().into_inner().next() else {
         return Ok(());
     };
-    if name.as_rule() != Rule::identifier {
+    // The rule reads only names that start with a DIN word, in either case.
+    if name.as_rule() != Rule::identifier || !crate::words::starts_with_a_din_word(name.as_str().trim()) {
         return Ok(());
     }
     let base = name.as_str().trim().to_uppercase();

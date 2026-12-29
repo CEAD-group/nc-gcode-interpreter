@@ -118,16 +118,23 @@ block_number           =  { integer }
 // forms like `(A == 1 AND B == 1)` and `R11 = R10 >= 100` parse uniformly.
 condition              =  { expression }
 relational_operator    =  { "<=" | ">=" | "==" | "<>" | "<" | ">" }
+// Every alternative starts with a letter, an underscore or "$" (a system
+// variable), and the block has skipped the blanks in front, so the lookahead
+// changes no parse. It keeps the end of a block, where `statement+` asks for
+// one more statement, from trying all of them. A test holds the alternatives
+// to that first character.
 statement              =  {
-    axis_word
-  | g_command_numbered
-  | m_command
-  | tool_selection
-  | assignment_multi
-  | assignment
-  | g_command
-  | (!call_shaped ~ unseparated_words)
-  | non_returning_function_call
+    &(ASCII_ALPHA | "_" | "$") ~ (
+        axis_word
+      | g_command_numbered
+      | m_command
+      | tool_selection
+      | assignment_multi
+      | assignment
+      | g_command
+      | (!call_shaped ~ unseparated_words)
+      | non_returning_function_call
+    )
 }
 // The words of a block are separated by blanks (#140). A DIN word (manual
 // 3.2.2.1 and 3.2.2.3: an address letter and a number, or an address, "="
