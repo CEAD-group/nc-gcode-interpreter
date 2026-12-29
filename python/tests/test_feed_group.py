@@ -59,7 +59,8 @@ def test_column_order_after_axes():
         # N, F, S, D and T are in the default axis list but are not channel axes.
         "FGROUP(X,F)\n",
         "FGROUP(N)\n",
-        "FGREF[S]=1\n",
+        "FGROUP(S)\n",
+        "FGREF[F]=1\n",
         "FGREF[T]=1\n",
     ],
 )
@@ -68,6 +69,16 @@ def test_unknown_axis_errors(program):
         nc_to_dataframe(program)
     assert exc.value.kind == "unexpected_axis"
     assert exc.value.line == 1
+    assert not {"N", "F", "S", "D", "T"} & set(str(exc.value).split("Valid axes are: ")[1].split(", "))
+
+
+@pytest.mark.parametrize("index", ["S", "S1", "SPI(1)"])
+def test_fgref_of_a_spindle_is_refused_like_the_other_settings(index):
+    """One rule for every per-axis setting: a spindle is not modelled (#168)."""
+    with pytest.raises(NcError) as exc:
+        nc_to_dataframe(f"FGREF[{index}]=1\n")
+    assert (exc.value.kind, exc.value.line) == ("unsupported_statement", 1)
+    assert "FGREF has no spindle form" in str(exc.value)
 
 
 def test_stage1_fast_path_agrees():

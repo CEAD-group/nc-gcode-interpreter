@@ -3,11 +3,13 @@
 extern crate pest_derive;
 mod types;
 
+mod axis_settings;
 mod errors;
 pub mod flatten;
 mod frame;
 mod interpret_rules;
 pub mod interpreter;
+mod keyword_list;
 mod line_driver;
 mod modal_groups;
 pub mod output;
@@ -70,6 +72,7 @@ mod python_bindings {
     }
     use std::sync::{mpsc, Mutex};
 
+    use crate::axis_settings::AxisSetting;
     use crate::errors::{ErrorLocation, ParsingError};
     use crate::interpreter::{
         canonical_axis_index_map, nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows,
@@ -232,11 +235,13 @@ mod python_bindings {
         dict.set_item("tool", state.tool.clone())?;
         dict.set_item("transformation", state.transformation.clone())?;
         dict.set_item("fgroup", state.fgroup.clone())?;
-        let fgref = PyDict::new(py);
-        for (axis, radius) in &state.fgref {
-            fgref.set_item(axis, radius)?;
+        for setting in AxisSetting::ALL {
+            let values = PyDict::new(py);
+            for (axis, value) in &state.axis_settings[setting] {
+                values.set_item(axis, value)?;
+            }
+            dict.set_item(setting.spec().state_key, values)?;
         }
-        dict.set_item("fgref", fgref)?;
         Ok(dict)
     }
 
@@ -300,6 +305,10 @@ mod python_bindings {
         let mut state = StartState::default();
         for (key, value) in start.iter() {
             let key: String = key.extract()?;
+            if let Some(setting) = AxisSetting::from_state_key(&key) {
+                state.axis_settings[setting] = number_items(&value, &key)?;
+                continue;
+            }
             match key.as_str() {
                 "axes" => state.axes = number_items(&value, &key)?,
                 "translation" => state.translation = number_items(&value, &key)?,
@@ -335,7 +344,6 @@ mod python_bindings {
                         .extract::<Option<String>>()
                         .map_err(|_| input_error("start['fgroup'] must be a str or None".to_string()))?
                 }
-                "fgref" => state.fgref = number_items(&value, &key)?,
                 "rotation" => {
                     let rows = value
                         .extract::<Vec<Vec<f64>>>()
@@ -351,7 +359,8 @@ mod python_bindings {
                 }
                 other => {
                     return Err(input_error(format!(
-                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
+                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, {})",
+                        crate::axis_settings::state_keys()
                     )))
                 }
             }
@@ -546,6 +555,7 @@ mod python_bindings {
     /// build while another is consumed).
     #[allow(clippy::too_many_arguments)]
     fn batch_stream(
+        py: Python<'_>,
         input: SourceText,
         batch_size: usize,
         inputs: StartInputs,
@@ -622,11 +632,10 @@ mod python_bindings {
             reject_undeclared_assignments: !allow_undeclared_assignments,
             omit_comment_rows: !comment_rows,
         };
-        if let Some(name) = extensions.duplicate_subprogram() {
-            return Err(PyErr::new::<PyValueError, _>(format!(
-                "subprograms has more than one entry for {name} (names are not case-sensitive)"
-            )));
-        }
+        // Checked here, on the calling thread, so a bad name raises before the run starts.
+        extensions
+            .check()
+            .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))?;
         // Variable-change events are a small sparse side-table sent once at the
         // end; an unbounded channel so the worker never blocks emitting them
         // (they are only read after the batch stream is drained).
@@ -965,7 +974,7 @@ mod python_bindings {
         }
 
         /// The final interpreter state
-        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref}`), available once
+        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc, jerklim, velolim}`), available once
         /// the iterator is exhausted.
         #[getter]
         fn state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -1210,7 +1219,7 @@ mod python_bindings {
         }
 
         /// The final interpreter state
-        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref}`), available once
+        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc, jerklim, velolim}`), available once
         /// the iterator is exhausted.
         #[getter]
         fn state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -1314,6 +1323,7 @@ mod python_bindings {
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
         let axis_index_map = checked_axis_index_map(py, &axis_identifiers, &extra_axes, axis_index_map)?;
         let (batch_receiver, events_receiver, run) = batch_stream(
+            py,
             input,
             batch_size,
             inputs,
@@ -1370,6 +1380,7 @@ mod python_bindings {
             }
             "batches" => {
                 let (batches, _events, run) = batch_stream(
+                    py,
                     input,
                     1,
                     inputs,
@@ -1410,6 +1421,12 @@ mod python_bindings {
         m.add_class::<NcRowIterator>()?;
         m.add_class::<NcBatchIterator>()?;
         m.add("NcError", m.py().get_type::<NcError>())?;
+        // The Python layer orders and lists the per-axis settings from the table, not by hand.
+        m.add("AXIS_SETTING_COMMANDS", crate::axis_settings::commands())?;
+        m.add(
+            "AXIS_SETTING_STATE_KEYS",
+            AxisSetting::ALL.map(|setting| setting.spec().state_key).to_vec(),
+        )?;
         Ok(())
     }
 }
