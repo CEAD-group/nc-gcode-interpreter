@@ -28,7 +28,7 @@ use crate::interpret_rules::{
 };
 use crate::keyword_list::KeywordList;
 use crate::modal_groups::{classify_g_command, normalize_g_command};
-use crate::state::{ColKind, State};
+use crate::state::{ColKind, PassCounter, State};
 use crate::types::{NCParser, Pair, Rule, Value};
 use pest::Parser;
 use rayon::prelude::*;
@@ -585,7 +585,7 @@ fn run_lines(
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
     let mut index = 0;
-    let mut jumps_taken = 0;
+    let mut backward_jumps = PassCounter::default();
     while index < execs.len() {
         let flow = match &execs[index] {
             LineExec::Blank => BlockFlow::Continue,
@@ -600,16 +600,10 @@ fn run_lines(
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(targets, index, &request) {
                 Some(destination) => {
-                    // Only backward jumps can form cycles; bound them like
-                    // the loop statements (same >= threshold). Forward jumps
+                    // Only backward jumps can form cycles; forward jumps
                     // strictly advance and are fine in any number.
                     if destination <= index {
-                        jumps_taken += 1;
-                        if jumps_taken >= state.iteration_limit {
-                            return Err(ParsingError::LoopLimit {
-                                limit: state.iteration_limit.to_string(),
-                            });
-                        }
+                        backward_jumps.count(state, request.line_no())?;
                     }
                     index = destination;
                 }
@@ -726,10 +720,7 @@ fn execute_decoded(
                                 0.0
                             }
                             None => {
-                                let preview = state
-                                    .get_line(line.line_no)
-                                    .unwrap_or("(could not retrieve line)")
-                                    .to_string();
+                                let preview = state.line_preview(line.line_no);
                                 return Err(ParsingError::UndefinedVariable {
                                     line_no: line.line_no,
                                     preview,
@@ -2015,12 +2006,7 @@ M30
                 program.push_str("G1 X1 Y2\n");
             }
         }
-        let mut state = crate::state::State::new(
-            vec!["X".to_string(), "Y".to_string(), "F".to_string()],
-            200_000,
-            None,
-            false,
-        );
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X", "Y", "F"], 200_000));
         state.set_input(&program);
         let mut output = crate::output::OutputRows::collect();
         super::interpret_lines(&program, &mut output, &mut state).expect("no error");
@@ -2041,12 +2027,7 @@ M30
                 program.push_str("G1 X1 Y2\n");
             }
         }
-        let mut state = crate::state::State::new(
-            vec!["X".to_string(), "Y".to_string(), "F".to_string()],
-            200_000,
-            None,
-            false,
-        );
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X", "Y", "F"], 200_000));
         state.set_input(&program);
         let mut output = crate::output::OutputRows::collect();
         super::interpret_lines(&program, &mut output, &mut state).expect("no error");
@@ -2099,7 +2080,7 @@ M30
 
     #[test]
     fn streaming_eligibility_and_nested_error_locations() {
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         for program in [
             "X1\nLABEL: X=SIN(30)",
             "X1\nDEF REAL VALUE=2\nTRANS X=VALUE",
@@ -2127,7 +2108,7 @@ M30
     #[test]
     fn streaming_validates_syntax_before_emitting_even_after_m30() {
         let program = "X=SIN(MISSING)\nM30\n  X=";
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         state.set_input(program);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let mut output = crate::output::OutputRows::stream(tx);
@@ -2177,7 +2158,7 @@ M30
     #[test]
     fn a_decode_thread_panic_keeps_its_message() {
         let program = "X1\nX2\n";
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         state.set_input(program);
         let mut output = crate::output::OutputRows::collect();
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2195,7 +2176,7 @@ M30
 
     #[test]
     fn preflight_chunks_agree_with_a_single_chunk() {
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         let body: String = (0..300).map(|i| format!("N{i} X{i} ; café\r\n")).collect();
         let cases = [
             (format!("{body}X=SIN(30)\r\n{body}"), Ok(true)),
@@ -2537,6 +2518,111 @@ M30
                 comment_texts(&run_comment_rows(program, stage1, false)),
                 with_standalone
             );
+        }
+    }
+
+    /// Removes its environment variable on drop, so a failing test leaves none set.
+    struct EnvVar(&'static str);
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            std::env::set_var(name, value);
+            EnvVar(name)
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    /// Run on one path with a small iteration limit, on a worker thread, so a
+    /// loop that is not counted fails the test instead of hanging it.
+    fn run_limited(program: &str, stage1: bool, vm: bool, limit: usize) -> Result<Table, ParsingError> {
+        let _stage1 = EnvVar::set("NC_STAGE1", if stage1 { "1" } else { "0" });
+        let _vm = EnvVar::set("NC_VM", if vm { "1" } else { "0" });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let source = program.to_string();
+        std::thread::spawn(move || {
+            let result = nc_to_table(&source, None, None, None, limit, false, None, false, None);
+            let _ = sender.send(result.map(|(table, _)| table));
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("no result within 20 s, the iteration limit did not stop:\n{program}"))
+    }
+
+    /// Every loop form stops at the iteration limit with the same error, at
+    /// the line of the loop statement or of the backward jump, on every path.
+    #[test]
+    fn loop_limit_agrees_on_every_path() {
+        // (program, line of the error, or None for a program that must run)
+        let cases: [(&str, Option<usize>); 16] = [
+            ("FOR R1=1 TO 2\nR1=1\nENDFOR\nG1 X1 F1\n", Some(1)),
+            ("G1 F1\nFOR R1=1 TO 2\nX=R1\nR1=1\nENDFOR\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 5\nR1=R1-2\nENDFOR\n", Some(2)),
+            ("FOR R2=1 TO 3\nFOR R1=1 TO 2\nR1=1\nENDFOR\nENDFOR\n", Some(2)),
+            ("FOR R2=1 TO 3\nFOR R1=1 TO 2\nR2=1\nENDFOR\nENDFOR\n", Some(1)),
+            ("IF 1==1\nFOR R1=1 TO 2\nR1=1\nENDFOR\nENDIF\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 50\nX=R1\nENDFOR\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 49\nX=R1\nENDFOR\n", None),
+            ("G1 F1\nFOR R2=1 TO 40\nFOR R1=1 TO 40\nX=R1\nENDFOR\nENDFOR\n", None),
+            ("R1=1\nWHILE R1<2\nR1=1\nENDWHILE\n", Some(2)),
+            ("R1=1\nWHILE R1<=49\nR1=R1+1\nENDWHILE\n", None),
+            ("G1 F1\nLOOP\nX1\nENDLOOP\n", Some(2)),
+            ("R1=1\nREPEAT\nR1=1\nUNTIL R1>1\n", Some(2)),
+            ("G1 F1\nAGAIN: X1\nGOTOB AGAIN\n", Some(3)),
+            ("G1 F1\nAGAIN: X1\nIF 1==1\nGOTOB AGAIN\nENDIF\n", Some(4)),
+            // Backward jumps are counted per pass over a loop body: 40 passes of 2 jumps each.
+            (
+                "R1=0\nWHILE R1<40\nR2=0\nBACK: R2=R2+1\nIF R2<3 GOTOB BACK\nR1=R1+1\nENDWHILE\n",
+                None,
+            ),
+        ];
+        let _guard = env_lock();
+        for (program, error_line) in cases {
+            let mut reference: Option<Table> = None;
+            for min_bytes in ["0", "18446744073709551615"] {
+                let _min_bytes = EnvVar::set("NC_STREAM_MIN_BYTES", min_bytes);
+                for (stage1, vm) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let path = format!("stage1={stage1} vm={vm} min_bytes={min_bytes}, program:\n{program}");
+                    match (run_limited(program, stage1, vm, 50), error_line) {
+                        (
+                            Err(ParsingError::LoopLimit {
+                                limit,
+                                line_no,
+                                preview,
+                            }),
+                            Some(expected),
+                        ) => {
+                            assert_eq!(limit, "50", "{path}");
+                            assert_eq!(line_no, expected, "{path}");
+                            assert_eq!(Some(preview.as_str()), program.lines().nth(expected - 1), "{path}");
+                        }
+                        (Ok(table), None) => match &reference {
+                            Some(first) => assert_eq!(sorted_columns(first), sorted_columns(&table), "{path}"),
+                            None => reference = Some(table),
+                        },
+                        (Ok(_), Some(_)) => panic!("ran to the end, expected a loop limit: {path}"),
+                        (Err(error), _) => panic!("unexpected error {error}: {path}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_iteration_limit_below_one_is_refused() {
+        let _guard = env_lock();
+        for (stage1, vm) in [(false, false), (true, false), (false, true)] {
+            match run_limited("G1 X1 F1\n", stage1, vm, 0) {
+                Err(ParsingError::InvalidInput { field, message }) => {
+                    assert_eq!(field, "iteration_limit");
+                    assert_eq!(message, "must be at least 1, got 0");
+                }
+                other => panic!("expected invalid_input, got {:?}", other.map(|_| ())),
+            }
         }
     }
 }

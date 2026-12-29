@@ -207,11 +207,28 @@ impl std::fmt::Debug for ExtState {
     }
 }
 
+/// Extensions whose names are checked. A run takes its extensions only in
+/// this form, so no entry point can skip the check.
+pub struct CheckedExtensions(Extensions);
+
+impl std::ops::Deref for CheckedExtensions {
+    type Target = Extensions;
+
+    fn deref(&self) -> &Extensions {
+        &self.0
+    }
+}
+
 impl Extensions {
-    /// Check the inputs that name subprograms and served variables. Every
-    /// entry point that takes extensions calls this before the run starts,
-    /// and before the provider is called.
-    pub fn check(&self) -> Result<(), ParsingError> {
+    /// Check the inputs that name subprograms and served variables. A caller
+    /// that starts a worker thread does this first, so a bad name is refused
+    /// before the run starts and before the provider is called.
+    pub fn checked(self) -> Result<CheckedExtensions, ParsingError> {
+        self.check()?;
+        Ok(CheckedExtensions(self))
+    }
+
+    fn check(&self) -> Result<(), ParsingError> {
         let invalid = |field: &str, message: String| ParsingError::InvalidInput {
             field: field.to_string(),
             message,
@@ -263,7 +280,8 @@ impl Extensions {
 }
 
 impl ExtState {
-    pub fn new(extensions: Extensions) -> Self {
+    pub fn new(extensions: CheckedExtensions) -> Self {
+        let extensions = extensions.0;
         let subprograms = extensions
             .subprograms
             .into_iter()

@@ -146,6 +146,11 @@ released to PyPI.
   not declared (`R1=M30B` then `M30B=-2`, or `M30B=M30B+1`). Declared
   variables (`DEF REAL X1A`), names supplied through `variables` or `start`,
   PROC parameters, R parameters, axes and NC addresses are unchanged.
+- `iteration_limit=0` is refused (#179) with `NcError` of kind
+  `invalid_input` on `nc_to_dataframe`, `nc_to_batches` and `nc_to_rows`,
+  raised by the call itself, before the run starts, and with an error from
+  the command line (`--iteration_limit 0`). It stopped every loop before or
+  after its first pass, depending on the execution path.
 
 ### Fixed
 
@@ -203,6 +208,17 @@ released to PyPI.
 - The CLI's `--axis-index-map` refuses a malformed pair (`X:abc`, `X`,
   `:1`, or an axis given twice) with a usage error. Before, such a pair was
   dropped without a message.
+- A `FOR` loop counts its passes against `iteration_limit` (#179), by the
+  rule that `WHILE`, `LOOP` and `REPEAT` already follow: a loop entry that
+  reaches `iteration_limit` passes raises `NcError` of kind `loop_limit`. A
+  body that sets its counter back (`FOR R1=1 TO 2` / `R1=1` / `ENDFOR`) no
+  longer runs without end. A `FOR` loop with `iteration_limit` passes or more
+  ran before and now raises as well; raise the limit for such a program.
+- A `loop_limit` error names its line (#179): `NcError.line` and `line_text`
+  hold the line of the `FOR`, `WHILE`, `LOOP` or `REPEAT` statement, or of the
+  backward jump. They were `None` before. The message names them and the
+  parameter to raise: `Loop limit of 10000 reached on line 1: FOR R1=1 TO
+  10000 (raise iteration_limit to allow more passes)`.
 
 ## [v0.4.5] - 2026-12-08
 

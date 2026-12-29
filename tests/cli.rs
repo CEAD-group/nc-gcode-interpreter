@@ -233,3 +233,22 @@ fn malformed_axis_index_map_is_a_usage_error() {
         assert!(stderr.contains(expected), "{map}: {stderr}");
     }
 }
+
+#[test]
+fn an_iteration_limit_below_one_is_refused() {
+    let dir = std::env::temp_dir().join(format!("nc_cli_limit_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let input = dir.join("program.mpf");
+    std::fs::write(&input, PROGRAM).expect("write input");
+    let output = Command::new(env!("CARGO_BIN_EXE_nc-gcode-interpreter"))
+        .arg(&input)
+        .args(["--iteration_limit", "0"])
+        .output()
+        .expect("binary should run");
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "Invalid iteration_limit: must be at least 1, got 0"
+    );
+}
