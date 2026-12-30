@@ -472,6 +472,41 @@ impl State {
         self.implicit_zeros.insert(key.to_string());
     }
 
+    /// Store `value` in the numeric variable `key` and return what it holds:
+    /// an INT rounds the value, and one outside its range is a run error on
+    /// `line_no` (manual 4.1.1.12, alarm 14096).
+    #[inline]
+    pub fn store_number(&mut self, key: String, value: f64, line_no: usize) -> Result<f64, RunError> {
+        let value = self.typed_number(&key, value, line_no)?;
+        self.symbol_table.insert(key, value);
+        Ok(value)
+    }
+
+    /// The value the numeric variable `key` holds when it is assigned `value`.
+    #[inline]
+    pub fn typed_number(&self, key: &str, value: f64, line_no: usize) -> Result<f64, RunError> {
+        // Only a DEF or a PROC parameter gives a name a type.
+        if self.var_types.is_empty() {
+            return Ok(value);
+        }
+        match self.var_types.get(crate::subprogram::base_name(key)) {
+            Some(VarType::Int) => crate::arith::to_int(value).ok_or_else(|| self.int_range_error(key, value, line_no)),
+            _ => Ok(value),
+        }
+    }
+
+    #[cold]
+    fn int_range_error(&self, key: &str, value: f64, line_no: usize) -> RunError {
+        ParsingError::ValueOutOfRange {
+            line_no,
+            preview: self.line_preview(line_no),
+            name: key.to_string(),
+            value,
+            expected: crate::arith::INT_RANGE.to_string(),
+        }
+        .at_run(Cause::Value)
+    }
+
     /// Record that the main program declares `base`, which ends an implicit
     /// initialisation of that name. A program level below it tracks its own
     /// declarations as locals, and the caller's names keep their standing.

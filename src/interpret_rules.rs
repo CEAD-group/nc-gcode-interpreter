@@ -1,3 +1,4 @@
+use crate::arith::{self, Op};
 use crate::axis_settings::AxisSetting;
 use crate::block_check::{
     lone_primary, Accepted, CallTarget, Checked, CheckedBlock, ClassifiedCall, FunctionKind, GeometryFamily, Written,
@@ -359,25 +360,25 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
     // Sinumerik trigonometric functions work in degrees, not radians
     // (NC programming manual, "Operators and arithmetic functions").
     // Names are case-insensitive like the rest of the NC language.
-    match func_upper.as_str() {
-        "SIN" => Ok(args[0].to_radians().sin()),
-        "COS" => Ok(args[0].to_radians().cos()),
-        "TAN" => Ok(args[0].to_radians().tan()),
-        "ASIN" => Ok(args[0].asin().to_degrees()),
-        "ACOS" => Ok(args[0].acos().to_degrees()),
+    let value = match func_upper.as_str() {
+        "SIN" => args[0].to_radians().sin(),
+        "COS" => args[0].to_radians().cos(),
+        "TAN" => args[0].to_radians().tan(),
+        "ASIN" => args[0].asin().to_degrees(),
+        "ACOS" => args[0].acos().to_degrees(),
         // ATAN2(a, b): angle of the vector sum of two perpendicular vectors,
         // in degrees (-180..180]. The angular reference is the SECOND value,
         // so e.g. ATAN2(30.5, 80.1) = 20.8455 (manual 4.1.3.1).
-        "ATAN2" => Ok(args[0].atan2(args[1]).to_degrees()),
-        "SQRT" => Ok(args[0].sqrt()),
-        "ABS" => Ok(args[0].abs()),
-        "POT" => Ok(args[0].powi(2)),
-        "TRUNC" => Ok(args[0].trunc()),
-        "ROUND" => Ok(args[0].round()),
+        "ATAN2" => args[0].atan2(args[1]).to_degrees(),
+        "SQRT" => args[0].sqrt(),
+        "ABS" => args[0].abs(),
+        "POT" => args[0].powi(2),
+        "TRUNC" => args[0].trunc(),
+        "ROUND" => args[0].round(),
         // Round up to the next higher integer (manual 4.1.3.5).
-        "ROUNDUP" => Ok(args[0].ceil()),
-        "MINVAL" => Ok(args[0].min(args[1])),
-        "MAXVAL" => Ok(args[0].max(args[1])),
+        "ROUNDUP" => args[0].ceil(),
+        "MINVAL" => args[0].min(args[1]),
+        "MAXVAL" => args[0].max(args[1]),
         "BOUND" => {
             // BOUND(<minimum>, <maximum>, <check value>): the check value
             // bounded to [minimum, maximum] (manual 4.1.1.13).
@@ -392,12 +393,21 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
                 }
                 .at_run(Cause::Value));
             }
-            Ok(value.clamp(min, max))
+            value.clamp(min, max)
         }
-        "LN" => Ok(args[0].ln()),
-        "EXP" => Ok(args[0].exp()),
-        _ => Err(unlisted_function(&func_upper, line_no, preview).at_run(Cause::Internal)),
+        "LN" => args[0].ln(),
+        "EXP" => args[0].exp(),
+        _ => return Err(unlisted_function(&func_upper, line_no, preview).at_run(Cause::Internal)),
+    };
+    // SQRT(-1), LN(0), ACOS(2), EXP(1000): no REAL holds the result.
+    if !value.is_finite() {
+        return Err(arithmetic_error_at(
+            line_no,
+            preview,
+            arith::function_fault(&func_upper, &args),
+        ));
     }
+    Ok(value)
 }
 
 /// The error for a function call the table of the block check does not
@@ -661,17 +671,14 @@ fn evaluate_b_and(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
 fn evaluate_additive(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_multiplicative(pairs, pos, state)?;
     while let Some(pair) = pairs.get(*pos) {
-        match pair.as_rule() {
-            Rule::op_add => {
-                *pos += 1;
-                lhs += evaluate_multiplicative(pairs, pos, state)?;
-            }
-            Rule::op_sub => {
-                *pos += 1;
-                lhs -= evaluate_multiplicative(pairs, pos, state)?;
-            }
+        let op = match pair.as_rule() {
+            Rule::op_add => Op::Add,
+            Rule::op_sub => Op::Sub,
             _ => break,
-        }
+        };
+        *pos += 1;
+        let rhs = evaluate_multiplicative(pairs, pos, state)?;
+        lhs = arith::apply(op, lhs, rhs).map_err(|fault| arithmetic_error(pair, fault, state))?;
     }
     Ok(lhs)
 }
@@ -679,42 +686,31 @@ fn evaluate_additive(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -
 fn evaluate_multiplicative(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
     let mut lhs = evaluate_unary(pairs, pos, state)?;
     while let Some(pair) = pairs.get(*pos) {
-        match pair.as_rule() {
-            Rule::op_mul => {
-                *pos += 1;
-                lhs *= evaluate_unary(pairs, pos, state)?;
-            }
-            Rule::op_div => {
-                *pos += 1;
-                lhs /= evaluate_unary(pairs, pos, state)?;
-            }
-            Rule::op_int_div => {
-                let (line_no, preview) = get_error_context(pair, state);
-                *pos += 1;
-                let rhs = evaluate_unary(pairs, pos, state)?;
-                if rhs == 0.0 {
-                    return Err(ParsingError::ParsingContext {
-                        line_no,
-                        column: None,
-                        preview,
-                        context: "integer division".to_string(),
-                        message: "Integer division (DIV) by zero".to_string(),
-                    }
-                    .at_run(Cause::Value));
-                }
-                // DIV divides the REAL operands and truncates the result
-                // (manual 4.1.3.1: 7 DIV 4.1 = 1); operands are NOT
-                // truncated first.
-                lhs = (lhs / rhs).trunc();
-            }
-            Rule::op_mod => {
-                *pos += 1;
-                lhs %= evaluate_unary(pairs, pos, state)?;
-            }
+        let op = match pair.as_rule() {
+            Rule::op_mul => Op::Mul,
+            Rule::op_div => Op::Div,
+            Rule::op_int_div => Op::IntDiv,
+            Rule::op_mod => Op::Mod,
             _ => break,
-        }
+        };
+        *pos += 1;
+        let rhs = evaluate_unary(pairs, pos, state)?;
+        lhs = arith::apply(op, lhs, rhs).map_err(|fault| arithmetic_error(pair, fault, state))?;
     }
     Ok(lhs)
+}
+
+/// The run error of an arithmetic fault, on the line of `at` (alarm 14051).
+#[cold]
+fn arithmetic_error(at: &Pair<Rule>, fault: impl std::fmt::Display, state: &State) -> RunError {
+    let (line_no, preview) = get_error_context(at, state);
+    arithmetic_error_at(line_no, preview, fault)
+}
+
+/// The run error of an arithmetic fault on a known line (alarm 14051).
+#[cold]
+pub(crate) fn arithmetic_error_at(line_no: usize, preview: String, fault: impl std::fmt::Display) -> RunError {
+    ParsingError::with_context(line_no, preview, "arithmetic".to_string(), fault.to_string()).at_run(Cause::Value)
 }
 
 fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
@@ -976,6 +972,7 @@ fn external_result<T>(
 /// One parameter of a PROC header.
 struct ProcParam<'i> {
     by_reference: bool,
+    declared: crate::state::VarType,
     is_string: bool,
     is_array: bool,
     name: String,
@@ -991,6 +988,7 @@ fn proc_params<'i>(header: Option<Pair<'i, Rule>>) -> Vec<ProcParam<'i>> {
         .map(|param| {
             let mut spec = ProcParam {
                 by_reference: false,
+                declared: crate::state::VarType::Real,
                 is_string: false,
                 is_array: false,
                 name: String::new(),
@@ -999,7 +997,10 @@ fn proc_params<'i>(header: Option<Pair<'i, Rule>>) -> Vec<ProcParam<'i>> {
             for part in param.into_inner() {
                 match part.as_rule() {
                     Rule::var_kw => spec.by_reference = true,
-                    Rule::data_type => spec.is_string = part.as_str().to_uppercase().starts_with("STRING"),
+                    Rule::data_type => {
+                        spec.declared = crate::state::VarType::from_data_type(part.as_str());
+                        spec.is_string = matches!(spec.declared, crate::state::VarType::Str(_));
+                    }
                     Rule::identifier => spec.name = part.as_str().to_uppercase(),
                     Rule::proc_array => spec.is_array = true,
                     _ => spec.default = Some(part),
@@ -1248,9 +1249,11 @@ fn run_subprogram_pass(
     state.enter_call(name, replaces_m_function);
     for (param, value) in params.iter().zip(bound) {
         state.declare_local(&param.name);
+        state.var_types.insert(param.name.clone(), param.declared);
         match value {
+            // A parameter transfer converts like an assignment (manual 4.1.1.12).
             BoundValue::Number(v) | BoundValue::NumberRef(_, v) => {
-                state.symbol_table.insert(param.name.clone(), *v);
+                state.store_number(param.name.clone(), *v, call_line)?;
             }
             BoundValue::Text(t) | BoundValue::TextRef(_, t) => {
                 state.string_table.insert(param.name.clone(), t.clone());
@@ -1343,8 +1346,8 @@ fn run_subprogram_pass(
         )));
     }
     for (key, value) in numbers_back {
+        let value = state.store_number(key.clone(), value, call_line)?;
         output.record_variable_change(&key, value);
-        state.symbol_table.insert(key, value);
     }
     state.string_table.extend(strings_back);
     Ok(())
@@ -1940,8 +1943,8 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
         .at_run(Cause::Type));
     } else {
         state.note_assignment(&key, written, element_line_no, element_column)?;
-        state.symbol_table.insert(key.clone(), local_value);
-        AssignmentTarget::Variable
+        let stored = state.store_number(key.clone(), local_value, element_line_no)?;
+        return Ok(Assigned::new(AssignmentTarget::Variable, key, Some(stored)));
     };
 
     Ok(Assigned::new(target, key, Some(local_value)))
@@ -2541,6 +2544,7 @@ fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) ->
 /// keys a gap in the value array left untouched.
 fn interpret_assignment_multi(element: Pair<Rule>, state: &mut State) -> Result<Vec<(String, Option<f64>)>, RunError> {
     // assignment_multi =  { variable_array ~ "=" ~ (value_array | value_repeating) }
+    let line_no = element.line_col().0;
     let mut inner_pairs = element.into_inner();
     let variable_pair = inner_pairs
         .next()
@@ -2558,17 +2562,16 @@ fn interpret_assignment_multi(element: Pair<Rule>, state: &mut State) -> Result<
         }
         .at_run(Cause::Internal));
     }
-    Ok(keys
-        .into_iter()
+    keys.into_iter()
         .enumerate()
         .map(|(i, key)| {
-            let value = values.get(i).copied().flatten();
-            if let Some(value) = value {
-                state.symbol_table.insert(key.clone(), value);
-            }
-            (key, value)
+            let value = match values.get(i).copied().flatten() {
+                Some(value) => Some(state.store_number(key.clone(), value, line_no)?),
+                None => None,
+            };
+            Ok((key, value))
         })
-        .collect())
+        .collect()
 }
 /// The element keys a definition `NAME[n, m]` declares: indices 0..n-1.
 fn declared_array_keys(declaration: Pair<Rule>, state: &mut State) -> Result<Vec<String>, RunError> {
@@ -2673,8 +2676,8 @@ fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut S
             } else {
                 let joined: Vec<String> = position.iter().map(|i| i.to_string()).collect();
                 let key = format!("{name}[{}]", joined.join(","));
+                let value = state.store_number(key.clone(), value, line_no)?;
                 output.record_variable_change(&key, value);
-                state.symbol_table.insert(key, value);
             }
         }
         // Advance, last index fastest.
@@ -2922,12 +2925,6 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
     let mut is_string = false;
     let mut declared = crate::state::VarType::Real;
     for pair in pairs {
-        // Kept so `variables` and `start` can check a value against the type.
-        if let Some(base) = declared_base(&pair, state) {
-            let base = crate::subprogram::base_name(&base).to_uppercase();
-            state.note_declaration(&base);
-            state.var_types.insert(base, declared);
-        }
         if !state.ext.frames.is_empty() {
             if let Some(base) = declared_base(&pair, state) {
                 if state.ext.is_external(&base.to_uppercase()) {
@@ -2935,6 +2932,12 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                 }
                 state.declare_local(&base);
             }
+        }
+        // The type of the new name: an assignment converts to it, and `variables` and `start` check against it.
+        if let Some(base) = declared_base(&pair, state) {
+            let base = crate::subprogram::base_name(&base).to_uppercase();
+            state.note_declaration(&base);
+            state.var_types.insert(base, declared);
         }
         match pair.as_rule() {
             Rule::assignment => {

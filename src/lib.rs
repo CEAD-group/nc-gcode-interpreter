@@ -3,6 +3,7 @@
 extern crate pest_derive;
 mod types;
 
+mod arith;
 mod axis_settings;
 mod block_check;
 pub mod block_ids;

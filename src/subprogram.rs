@@ -172,6 +172,9 @@ pub(crate) struct Frame {
     /// This level's locals while a callee runs; restored when it returns.
     pub hidden_numbers: Vec<(String, f64)>,
     pub hidden_strings: Vec<(String, String)>,
+    /// The declared types of the names above, set aside with them.
+    pub shadowed_types: Vec<(String, crate::state::VarType)>,
+    pub hidden_types: Vec<(String, crate::state::VarType)>,
 }
 
 /// The base name of a symbol key: `POS[2,1]` is an element of `POS`.
@@ -514,6 +517,7 @@ impl crate::state::State {
         frame
             .shadowed_strings
             .extend(take_matching(&mut self.string_table, &one));
+        frame.shadowed_types.extend(self.var_types.remove_entry(base));
     }
 
     /// Open a program level for a call: the caller's locals become invisible.
@@ -521,6 +525,7 @@ impl crate::state::State {
         if let Some(caller) = self.ext.frames.last_mut() {
             caller.hidden_numbers = take_matching(&mut self.symbol_table, &caller.locals);
             caller.hidden_strings = take_matching(&mut self.string_table, &caller.locals);
+            caller.hidden_types = take_matching(&mut self.var_types, &caller.locals);
         }
         self.ext.frames.push(Frame {
             name: name.to_string(),
@@ -539,7 +544,10 @@ impl crate::state::State {
         take_matching(&mut self.string_table, &frame.locals);
         self.symbol_table.extend(frame.shadowed_numbers);
         self.string_table.extend(frame.shadowed_strings);
+        take_matching(&mut self.var_types, &frame.locals);
+        self.var_types.extend(frame.shadowed_types);
         if let Some(caller) = self.ext.frames.last_mut() {
+            self.var_types.extend(std::mem::take(&mut caller.hidden_types));
             self.symbol_table.extend(std::mem::take(&mut caller.hidden_numbers));
             self.string_table.extend(std::mem::take(&mut caller.hidden_strings));
         }
@@ -606,6 +614,40 @@ mod tests {
             texts(&table, "non_returning_function_call")[1].as_deref(),
             Some("GOTO_X(5, 2)")
         );
+    }
+
+    #[test]
+    fn an_int_parameter_converts_like_an_assignment() {
+        let sub = "PROC STEP(INT COUNT, VAR INT DONE)\nG1 F100 X=COUNT\nDONE=COUNT+0.4\n";
+        let (table, state) = run("DEF INT TOTAL\nSTEP(2.5, TOTAL)\nG1 F100 Y=TOTAL\n", &[("STEP", sub)]).unwrap();
+        assert_eq!(floats(&table, "X")[1], Some(3.0));
+        assert_eq!(floats(&table, "Y").last(), Some(&Some(3.0)));
+        assert_eq!(state.symbol_table["TOTAL"], 3.0);
+
+        let error = run("R1=0\nSTEP(3EX9, R1)\n", &[("STEP", sub)]).unwrap_err();
+        assert!(error.contains("on line 2"), "{error}");
+        assert!(error.contains("COUNT is 3000000000; an INT variable holds"), "{error}");
+        let error = run("R1=0\nSTEP(1/R1, R1)\n", &[("STEP", sub)]).unwrap_err();
+        assert!(error.contains("on line 2"), "{error}");
+        assert!(error.contains("Division (/) by zero"), "{error}");
+        // A fault in the body is an error of the call, with the line of the body.
+        let sub = "PROC STEP(INT COUNT, VAR REAL OUT)\nOUT=COUNT/0\n";
+        let error = run("R1=0\nSTEP(1, R1)\n", &[("STEP", sub)]).unwrap_err();
+        assert!(error.contains("STEP"), "{error}");
+        assert!(error.contains("Division (/) by zero"), "{error}");
+    }
+
+    #[test]
+    fn a_declared_type_is_local_to_its_program_level() {
+        // The INT of the callee does not round the REAL of the caller, and the reverse.
+        let sub = "PROC TYPED(REAL VAL)\nDEF INT SIZE=1.6\nDEF REAL WIDTH=1.6\nG1 F100 X=SIZE Y=WIDTH Z=VAL\n";
+        let program = "DEF REAL SIZE=0.5\nDEF INT WIDTH=7, VAL=9\nTYPED(2.5)\nSIZE=SIZE+2.25\nWIDTH=WIDTH+0.6\nG1 F100 X=SIZE Y=WIDTH\n";
+        let (table, state) = run(program, &[("TYPED", sub)]).unwrap();
+        assert_eq!(floats(&table, "X"), [None, Some(2.0), Some(2.75)]);
+        assert_eq!(floats(&table, "Y")[1..], [Some(1.6), Some(8.0)]);
+        assert_eq!(floats(&table, "Z")[1], Some(2.5));
+        assert_eq!(state.var_types["SIZE"], crate::state::VarType::Real);
+        assert_eq!(state.var_types["WIDTH"], crate::state::VarType::Int);
     }
 
     #[test]
