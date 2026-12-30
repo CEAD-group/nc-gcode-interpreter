@@ -6,6 +6,14 @@ released to PyPI.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/compare_refs.py` compares the run path of git refs by
+  instructions retired (#181). Each ref is built in its own worktree and
+  virtual environment, eight generated programs run in alternating order,
+  and the table gives the minimum of the runs and the change against the
+  first ref. A program whose row count differs between refs is flagged.
+
 ### Fixed
 
 - A program, subprogram or definition file that starts with a UTF-8 byte
