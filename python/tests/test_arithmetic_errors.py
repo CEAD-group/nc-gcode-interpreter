@@ -283,3 +283,48 @@ def test_a_message_shows_a_huge_value_in_exponent_form():
     with pytest.raises(NcError) as excinfo:
         nc_to_dataframe("R1=1EX200\nR2=POT(R1)\n")
     assert "POT(1e200) gives no finite number" in str(excinfo.value)
+
+
+VAR_SUBPROGRAMS = {
+    "SI": "PROC SI(VAR INT PP)\nPP=PP+1\nM17\n",
+    "SR": "PROC SR(VAR REAL PP)\nPP=PP+0.5\nM17\n",
+}
+
+
+@pytest.mark.parametrize(("call", "expected"), [("SI", 3.0), ("SR", 2.5)])
+def test_a_var_argument_of_unknown_type_is_not_refused(call, expected):
+    # The type of a variable is not part of a resumed state, of `variables` or of a system variable.
+    _, state = nc_to_dataframe(
+        "DEF INT NN=2\nG1 F1 X=NN\n", subprograms=VAR_SUBPROGRAMS
+    )
+    _, resumed = nc_to_dataframe(
+        f"{call}(NN)\n", start=state, subprograms=VAR_SUBPROGRAMS
+    )
+    assert resumed["symbol_table"]["NN"] == expected
+    _, supplied = nc_to_dataframe(
+        f"{call}(CNT)\n",
+        variables={"CNT": 2},
+        allow_undefined_variables=True,
+        subprograms=VAR_SUBPROGRAMS,
+    )
+    assert supplied["symbol_table"]["CNT"] == expected
+    _, marker = nc_to_dataframe(
+        f"$AC_MARKER[1]=2\n{call}($AC_MARKER[1])\n", subprograms=VAR_SUBPROGRAMS
+    )
+    assert marker["symbol_table"]["$AC_MARKER[1]"] == expected
+
+
+@pytest.mark.parametrize(
+    ("program", "passed", "parameter"),
+    [
+        ("R1=1\nSI(R1)\n", "REAL", "INT"),
+        ("DEF INT NN=1\nSR(NN)\n", "INT", "REAL"),
+        ("DEF REAL QQ=1\nSI(QQ)\n", "REAL", "INT"),
+    ],
+)
+def test_a_var_argument_of_a_known_other_type_is_refused(program, passed, parameter):
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(program, subprograms=VAR_SUBPROGRAMS)
+    assert excinfo.value.line == 2
+    expected = f"is of type {passed}, and the parameter of type {parameter}"
+    assert expected in str(excinfo.value)

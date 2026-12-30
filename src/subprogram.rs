@@ -669,6 +669,46 @@ mod tests {
     }
 
     #[test]
+    fn a_var_argument_of_unknown_type_is_not_refused() {
+        let int = "PROC SI(VAR INT PP)\nPP=PP+1\nM17\n";
+        let real = "PROC SR(VAR REAL PP)\nPP=PP+0.5\nM17\n";
+        let idle = "PROC IDLE(VAR INT PP, VAR INT LIST[2])\nG1 F1 X=PP Y=LIST[0]\nM17\n";
+        let subs = [("SI", int), ("SR", real), ("IDLE", idle)];
+        // A system variable and an undeclared name are known by their value only.
+        for name in ["$AC_MARKER[1]", "CNT"] {
+            for (call, expected) in [("SI", 3.0), ("SR", 2.5)] {
+                let program = format!("{name}=2\n{call}({name})\n");
+                let (_, state) = run(&program, &subs).unwrap();
+                assert_eq!(state.symbol_table[name], expected, "{program}");
+            }
+        }
+        // The callee converts its copy; a value it does not write stays as the caller has it.
+        let (table, state) = run("CNT=2.5\nARR[0]=1.5\nARR[1]=2\nIDLE(CNT, ARR)\n", &subs).unwrap();
+        assert_eq!(floats(&table, "X").iter().flatten().last(), Some(&3.0));
+        assert_eq!(floats(&table, "Y").iter().flatten().last(), Some(&2.0));
+        assert_eq!(state.symbol_table["CNT"], 2.5);
+        assert_eq!(state.symbol_table["ARR[0]"], 1.5);
+        // A known type is compared: an R parameter is REAL, a DEF says its type.
+        for (program, text) in [
+            ("R1=1\nSI(R1)\n", "'R1' passed for VAR parameter PP is of type REAL"),
+            (
+                "DEF INT NN=1\nSR(NN)\n",
+                "'NN' passed for VAR parameter PP is of type INT",
+            ),
+            (
+                "DEF REAL QQ=1\nSI(QQ)\n",
+                "'QQ' passed for VAR parameter PP is of type REAL",
+            ),
+        ] {
+            let error = run(program, &subs).unwrap_err();
+            assert!(error.contains(text), "{program}: {error}");
+        }
+        for program in ["R1=1\nSR(R1)\n", "DEF INT NN=1\nSI(NN)\n", "DEF REAL QQ=1\nSR(QQ)\n"] {
+            run(program, &subs).unwrap_or_else(|error| panic!("{program}: {error}"));
+        }
+    }
+
+    #[test]
     fn a_declared_type_is_local_to_its_program_level() {
         // The INT of the callee does not round the REAL of the caller, and the reverse.
         let sub = "PROC TYPED(REAL VAL)\nDEF INT SIZE=1.6\nDEF REAL WIDTH=1.6\nG1 F100 X=SIZE Y=WIDTH Z=VAL\n";

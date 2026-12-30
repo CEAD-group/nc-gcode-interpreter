@@ -493,13 +493,14 @@ impl State {
         Ok(value)
     }
 
-    /// The type of the variable `key`: its declaration, or REAL for a name
-    /// without one (an R parameter, an input, a name an assignment made).
-    pub fn declared_type(&self, key: &str) -> VarType {
+    /// The type of the variable `key` when the run knows it: its declaration,
+    /// or REAL for an R parameter (manual 4.1.1.2). A name known only by its
+    /// value (an input, a system variable, an undeclared assignment) has none.
+    pub fn declared_type(&self, key: &str) -> Option<VarType> {
         self.var_types
             .get(crate::subprogram::base_name(key))
             .copied()
-            .unwrap_or(VarType::Real)
+            .or_else(|| crate::start::is_r_parameter(key).then_some(VarType::Real))
     }
 
     /// The value the numeric variable `key` holds when it is assigned `value`.
@@ -510,7 +511,8 @@ impl State {
             return Ok(value);
         }
         match self.declared_type(key) {
-            VarType::Int => crate::arith::to_int(value).ok_or_else(|| self.int_range_error(key, value, line_no)),
+            Some(VarType::Int) => crate::arith::to_int(value).ok_or_else(|| self.int_range_error(key, value, line_no)),
+            // A name of another or of no known type keeps the value.
             _ => Ok(value),
         }
     }

@@ -292,8 +292,11 @@ released to PyPI.
     `ISNUMBER("1EX400")` is FALSE.
   - A `VAR` parameter takes a variable of precisely its own type (alarm
     12330): `VAR INT` with a REAL variable or an R parameter, or `VAR REAL`
-    with an INT variable, is an error of the call. A name without a
-    declaration is REAL.
+    with an INT variable, is an error of the call. The types are compared
+    when the run knows the type of the argument: a `DEF`, a `PROC`
+    parameter, or an R parameter, which is REAL. A variable known only by
+    its value (from `start` or `variables`, a system variable, an
+    undeclared name) is accepted.
   - The declared type of a variable belongs to its program level, like its
     value: a `DEF INT` in a subprogram does not type a variable of the same
     name in the caller.

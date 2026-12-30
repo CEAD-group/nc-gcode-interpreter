@@ -1259,7 +1259,7 @@ fn run_subprogram_pass(
             }
             BoundValue::ArrayRef(_, elements) => {
                 for (suffix, v) in elements {
-                    state.symbol_table.insert(format!("{}{suffix}", param.name), *v);
+                    state.store_number(format!("{}{suffix}", param.name), *v, call_line)?;
                 }
             }
         }
@@ -1291,7 +1291,9 @@ fn run_subprogram_pass(
             // write to the caller's variable inside the subprogram survives.
             BoundValue::NumberRef(key, before) => {
                 if let Some(v) = state.symbol_table.get(&param.name) {
-                    if v.to_bits() != before.to_bits() {
+                    // The parameter started with the converted value, so that is no change.
+                    let entered = state.typed_number(&param.name, *before, call_line).unwrap_or(*before);
+                    if v.to_bits() != entered.to_bits() {
                         // The caller's variable is visible here only when it is global and
                         // the parameter does not shadow it by having the same name.
                         let direct = *key != param.name
@@ -1318,7 +1320,12 @@ fn run_subprogram_pass(
                 for (k, v) in &state.symbol_table {
                     if k.starts_with(&prefix) {
                         let suffix = &k[param.name.len()..];
-                        let unchanged = before.iter().any(|(s, b)| s == suffix && b.to_bits() == v.to_bits());
+                        let unchanged = before.iter().any(|(s, b)| {
+                            s == suffix
+                                && state
+                                    .typed_number(k, *b, call_line)
+                                    .is_ok_and(|b| b.to_bits() == v.to_bits())
+                        });
                         if !unchanged {
                             numbers_back.push((format!("{key}{suffix}"), *v));
                         }
@@ -1404,16 +1411,16 @@ fn bind_reference(
 
     let key: String = argument.as_str().split_whitespace().collect::<String>().to_uppercase();
     // A VAR parameter and its argument are of precisely the same type (alarm 12330).
-    let passed = state.declared_type(&key);
-    if std::mem::discriminant(&passed) != std::mem::discriminant(&param.declared)
-        && (state.symbol_table.contains_key(&key) || state.var_types.contains_key(&key))
-    {
-        return Err(call_error(format!(
-            "'{key}' passed for VAR parameter {} is of type {}, and the parameter of type {}; a VAR parameter takes a variable of its own type (alarm 12330)",
-            param.name,
-            passed.name(),
-            param.declared.name()
-        )));
+    // An argument whose type the run does not know is not refused.
+    if let Some(passed) = state.declared_type(&key) {
+        if std::mem::discriminant(&passed) != std::mem::discriminant(&param.declared) {
+            return Err(call_error(format!(
+                "'{key}' passed for VAR parameter {} is of type {}, and the parameter of type {}; a VAR parameter takes a variable of its own type (alarm 12330)",
+                param.name,
+                passed.name(),
+                param.declared.name()
+            )));
+        }
     }
     let value = if param.is_array {
         let prefix = format!("{key}[");
