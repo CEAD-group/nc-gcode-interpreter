@@ -7,7 +7,7 @@ M6) and no relation to any real machine's files.
 
 import polars as pl
 import pytest
-from nc_gcode_interpreter import NcError, nc_to_batches, nc_to_dataframe
+from nc_gcode_interpreter import NcError, nc_source_map, nc_to_batches, nc_to_dataframe
 
 GUARD = """PROC AT_POSE(VAR BOOL RESULT, VAR REAL POSE[2], REAL TOLERANCE)
 RESULT = FALSE
@@ -395,9 +395,107 @@ def test_pcall_calls_the_named_subprogram(capfd):
 @pytest.mark.parametrize("line", ["FOO BAR", "FOO(1) BAR(2)", "G1 X1 FOO TRAFOOF", "FOO P2 BAR"])
 def test_two_calls_in_one_block_are_an_error(line):
     with pytest.raises(NcError, match="in the same block"):
-        nc_to_dataframe(f"G1 X0\n{line}\n")
+        nc_to_dataframe(f"G1 F100 X0\n{line}\n")
     with pytest.raises(NcError, match="in the same block"):
-        nc_to_dataframe(f"G1 X0\n{line}\n", subprograms={"FOO": "G1 X2\n"})
+        nc_to_dataframe(f"G1 F100 X0\n{line}\n", subprograms={"FOO": "G1 X2\n"})
+
+
+M_REPLACEMENTS = {
+    "subprograms": {
+        "FOO": "G1 F100 X2\n",
+        "TC": "G0 Z50\nM07\nM07 FOO\n",
+        "COOL": "G0 Z60\n",
+    },
+    "m_function_subprograms": {6: "TC", 7: "COOL"},
+}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "M06 FOO",
+        "FOO M06",
+        "G1 X1 M06 FOO",
+        "M06 FOO P2",
+        "M06 M06",
+        "M06 M07",
+        "M06 M30",
+        "M30 M06",
+        "M06 M17",
+        "M06 M2",
+    ],
+)
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_replaced_m_function_shares_its_block_with_no_call_return_or_end(line, stage1, monkeypatch):
+    # Basic Functions 3.17.2.1, alarm 14016.
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    with pytest.raises(NcError, match="alarm 14016") as raised:
+        nc_to_dataframe(f"G1 F100 X0\n{line}\n", **M_REPLACEMENTS)
+    assert raised.value.line == 2
+    diagnostics = nc_source_map(f"G1 F100 X0\n{line}\n", **M_REPLACEMENTS).blocks["diagnostic"].to_list()
+    assert diagnostics[0] is None
+    assert "alarm 14016" in diagnostics[1]
+    # Without the replacements the M functions are ordinary words.
+    nc_to_dataframe(f"G1 F100 X0\n{line}\n", subprograms=M_REPLACEMENTS["subprograms"])
+
+
+@pytest.mark.parametrize("line", ['M06 MSG("a")', 'MSG("a") M06', "M06 STOPRE", "M06 SETAL(1)", "M06 CYCLE9(1)"])
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_replaced_m_function_runs_beside_a_call_that_only_reaches_the_output(line, stage1, monkeypatch):
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    df, _ = nc_to_dataframe(f"{line}\n", **M_REPLACEMENTS)
+    assert df["subprogram"].to_list() == [None, "TC", "TC", "TC", "TC/FOO"]
+    assert df["non_returning_function_call"][0] == line.replace("M06", "").strip()
+    assert nc_source_map(f"{line}\n", **M_REPLACEMENTS).blocks["diagnostic"].drop_nulls().len() == 0
+
+
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_no_m_function_is_replaced_within_a_replacement_subprogram(stage1, monkeypatch):
+    # TC programs M07 and `M07 FOO`: COOL does not run there, and the call is valid.
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    df, _ = nc_to_dataframe("M06\nM07\n", **M_REPLACEMENTS)
+    assert df["subprogram"].to_list() == [None, "TC", "TC", "TC", "TC/FOO", None, "COOL"]
+
+
+@pytest.mark.parametrize("vm", ["0", "1"])
+@pytest.mark.parametrize("stage1", ["0", "1"])
+def test_a_replacement_subprogram_called_by_its_name_is_an_ordinary_subprogram(stage1, vm, monkeypatch):
+    # Only a level that a replacement opened suspends replacement, not a call of the same file.
+    monkeypatch.setenv("NC_STAGE1", stage1)
+    monkeypatch.setenv("NC_VM", vm)
+    replacements = {
+        "subprograms": {"TC": "G0 Z50\n", "COOL": "G0 Z60\nM06\n"},
+        "m_function_subprograms": {6: "TC", 7: "COOL"},
+    }
+    df, _ = nc_to_dataframe("COOL\n", **replacements)
+    assert df["subprogram"].to_list() == [None, "COOL", "COOL", "COOL/TC"]
+    df, _ = nc_to_dataframe("M07\n", **replacements)
+    assert df["subprogram"].to_list() == [None, "COOL", "COOL"]
+
+
+@pytest.mark.parametrize("body", ["Z30\nM06 FOO\n", "Z30\nM06 M17\n", "Z30\nM08\n"])
+def test_the_map_has_the_errors_of_a_replacement_subprogram_called_by_its_name(body):
+    replacements = {
+        "subprograms": {"TC": "G0 Z50\n", "COOL": body, "FOO": "Z1\n"},
+        "m_function_subprograms": {6: "TC", 7: "COOL", 8: "MISSING"},
+    }
+    with pytest.raises(NcError) as raised:
+        nc_to_dataframe("COOL\n", **replacements)
+    blocks = nc_source_map("COOL\n", **replacements).blocks
+    flagged = blocks.filter(pl.col("diagnostic").is_not_null())
+    assert flagged["source"].to_list() == ["COOL"]
+    assert flagged["line"].to_list() == [2]
+    assert flagged["diagnostic"][0] in str(raised.value)
+
+
+def test_a_replacement_subprogram_named_only_by_itself_replaces_no_m_function():
+    # Its PROC line names it, and only a replacement reaches it, so `M07 FOO` there is valid.
+    replacements = {
+        "subprograms": {"TC": "PROC TC\nG0 Z50\nM07 FOO\nM17\n", "COOL": "G0 Z60\n", "FOO": "Z1\n"},
+        "m_function_subprograms": {6: "TC", 7: "COOL"},
+    }
+    nc_to_dataframe("M06\n", **replacements)
+    assert nc_source_map("M06\n", **replacements).blocks["diagnostic"].drop_nulls().len() == 0
 
 
 def test_keyword_g_commands_next_to_a_call_stay_g_commands():

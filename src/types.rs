@@ -31,10 +31,21 @@ impl<'i, R: pest::RuleType> Pair<'i, R> {
         (line + self.line_offset, column)
     }
 
-    pub fn into_inner(self) -> impl Iterator<Item = Self> + Clone {
+    pub fn into_inner(self) -> impl DoubleEndedIterator<Item = Self> + Clone {
         let offset = self.line_offset;
         self.inner
             .into_inner()
+            .map(move |inner| Self::at_line_offset(inner, offset))
+    }
+}
+
+impl<'i, R: pest::RuleType> Pair<'i, R> {
+    /// Every pair below this one, in source order.
+    pub fn descendants(self) -> impl Iterator<Item = Self> {
+        let offset = self.line_offset;
+        self.inner
+            .into_inner()
+            .flatten()
             .map(move |inner| Self::at_line_offset(inner, offset))
     }
 }

@@ -29,6 +29,11 @@ class NcError(ValueError):
     #: ``assignments``, ``indexed_assignments`` and ``reads``.
     undeclared_names: list[dict[str, Any]] | None
 
+#: The per-axis setting commands (``FGREF``, ``ACC``, ...) in output column
+#: order, and the ``start`` / ``state`` key of each, from the Rust table.
+AXIS_SETTING_COMMANDS: list[str]
+AXIS_SETTING_STATE_KEYS: list[str]
+
 def nc_to_rows(
     input: str,
     definitions: list[str] | None = None,
@@ -75,13 +80,14 @@ def nc_to_batches(
     include_undeclared_names: bool = False,
     allow_undeclared_assignments: bool = True,
     comment_rows: bool = True,
+    include_block_ids: bool = False,
 ) -> Any:
     """Interpret an NC program into an iterator of columnar polars DataFrames.
 
     The returned iterator exposes ``state`` (dict with ``axes``,
     ``symbol_table``, ``translation``, ``fine_translation``, ``rotation``, ``axis_scale``, ``string_table``,
-    ``g_groups``, ``feed``, ``tool``, ``transformation``, ``fgroup`` and
-    ``fgref``) once
+    ``g_groups``, ``feed``, ``tool``, ``transformation``, ``fgroup``,
+    ``fgref``, ``acc``, ``jerklim`` and ``velolim``) once
     exhausted, and
     - when ``include_variables`` is set - ``variable_events`` (an Arrow batch of
     ``row_idx`` / ``name_id`` / ``value``) and ``variable_names`` (list[str]),
@@ -91,4 +97,38 @@ def nc_to_batches(
     batch with one row per name assigned without a declaration).
     """
 
+def _test_stream_failure(stream: str, program: str, end: str) -> Iterator[Any]:
+    """Test entry point: a real row or batch iterator whose run fails to end with a result."""
+
 __all__ = ["nc_to_batches", "nc_to_rows"]
+
+SOURCE_MAP_BLOCK_KINDS: list[str]
+"""The block kinds of the source map; a kind column holds indices into this list."""
+SOURCE_MAP_WORD_KINDS: list[str]
+"""The word kinds of the source map; a kind column holds indices into this list."""
+
+class SourceMapBatches:
+    """The batches of a source map, each a list of ``(blocks, words)`` Arrow chunks."""
+
+    def __iter__(self) -> SourceMapBatches: ...
+    def __next__(self) -> list[tuple[Any, Any]]: ...
+
+class SourceMapSource:
+    """The scanned sources of a source map; tables are built when asked for."""
+
+    def source_names(self) -> list[str]: ...
+    def block_counts(self) -> list[int]: ...
+    def source_lengths(self) -> list[int]: ...
+    def tables(self) -> list[tuple[Any, Any]]: ...
+    def batches(self, batch_size: int) -> SourceMapBatches: ...
+
+def nc_source_map(
+    input: str,
+    subprograms: dict[str, str] | None = None,
+    lines: tuple[int, int] | None = None,
+    input_is_path: bool = False,
+    required_subprograms: list[str] | None = None,
+    m_function_subprograms: dict[int, str] | None = None,
+    external_variables: Any = None,
+) -> SourceMapSource:
+    """Scan a program and its subprograms for the source map."""

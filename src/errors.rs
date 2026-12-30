@@ -83,8 +83,12 @@ Details: {message}
     InvalidCondition,
     #[error("Unexpected operator: {operator}")]
     UnexpectedOperator { operator: String },
-    #[error("Loop limit of {limit} reached")]
-    LoopLimit { limit: String },
+    #[error("Loop limit of {limit} reached on line {line_no}: {preview} (raise iteration_limit to allow more passes)")]
+    LoopLimit {
+        limit: String,
+        line_no: usize,
+        preview: String,
+    },
     #[error("row stream closed by the consumer")]
     StreamClosed,
     #[error(
@@ -111,15 +115,35 @@ To fix this, ensure that each block contains at most one M command.
         line_no: usize,
         preview: String,
     },
+    #[error(
+        r#"
+Value out of range on line {line_no}
+----------------------------------------
+Line: {preview}
+
+Details: {name} is {value}; {expected}.
+"#
+    )]
+    ValueOutOfRange {
+        line_no: usize,
+        preview: String,
+        /// The programmed word, e.g. `JERKLIM[X]`.
+        name: String,
+        value: f64,
+        /// The rule the value breaks, e.g. "the percentage must be a whole number from 1 to 200".
+        expected: String,
+    },
     #[error("Cannot define a variable named '{name}', as it conflicts with an axis name")]
     AxisUsedAsVariable {
         name: String,
         line_no: usize,
         preview: String,
     },
-    #[error("Cannot define a variable named '{name}', as it is a reserved block address (spline PW/SD/PL)")]
+    #[error("Cannot define a variable named '{name}', as it {reason}")]
     ReservedNameUsedAsVariable {
         name: String,
+        /// Completes "as it ...", e.g. "is a reserved block address (spline PW/SD/PL)".
+        reason: String,
         line_no: usize,
         preview: String,
     },
@@ -274,7 +298,7 @@ Details: {message}
     /// line is the line within that file.
     #[error("In definitions[{index}]:{error}")]
     InDefinitionFile { index: usize, error: Box<ParsingError> },
-    /// A `variables` or `start` entry that cannot be applied.
+    /// A `variables` or `start` entry that cannot be applied, or an option out of range.
     #[error("Invalid {field}: {message}")]
     InvalidInput { field: String, message: String },
 }
@@ -349,17 +373,18 @@ impl ParsingError {
             | Self::UnmatchedStructure { line_no, preview, .. }
             | Self::UnknownGCommand { line_no, preview, .. }
             | Self::InvalidFunctionArity { line_no, preview, .. }
+            | Self::LoopLimit { line_no, preview, .. }
             | Self::FeedNotProgrammed { line_no, preview, .. }
             // Semantic/validation errors: the offending block is known at raise
             // time, so they anchor to a line (no column) like the others above.
             | Self::UnexpectedAxis { line_no, preview, .. }
+            | Self::ValueOutOfRange { line_no, preview, .. }
             | Self::AxisUsedAsVariable { line_no, preview, .. }
             | Self::ReservedNameUsedAsVariable { line_no, preview, .. } => some(*line_no, None, None, Some(preview)),
             Self::ParseError { .. }
             | Self::InvalidElementCount { .. }
             | Self::InvalidCondition
             | Self::UnexpectedOperator { .. }
-            | Self::LoopLimit { .. }
             | Self::StreamClosed
             | Self::InvalidInput { .. } => None,
             Self::InDefinitionFile { error, .. } => error.location(),
@@ -413,6 +438,7 @@ impl ParsingError {
             Self::StreamClosed => "stream_closed",
             Self::TooManyMCommands { .. } => "too_many_m_commands",
             Self::UnexpectedAxis { .. } => "unexpected_axis",
+            Self::ValueOutOfRange { .. } => "value_out_of_range",
             Self::AxisUsedAsVariable { .. } => "axis_used_as_variable",
             Self::ReservedNameUsedAsVariable { .. } => "reserved_name_used_as_variable",
             Self::MissingAxisMapping { .. } => "missing_axis_mapping",
@@ -430,6 +456,105 @@ impl ParsingError {
     }
 }
 
+impl ParsingError {
+    /// The message on one line, without the header that names the line and
+    /// shows its text: what the located templates print after `Details:`.
+    pub fn details(&self) -> String {
+        let text = self.to_string();
+        let body = text
+            .split_once("\nDetails: ")
+            .map_or(text.as_str(), |(_, details)| details);
+        let lines: Vec<&str> = body.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        lines.join(" ")
+    }
+}
+
+/// Why an error of a run is not a diagnostic of the source map (#163): what
+/// the run knows that the text of the block and the names given to the run
+/// (subprograms, required subprograms, M function replacements, external
+/// variables) do not say. Every error the interpreter raises outside the
+/// parser, the structure scan and the block check names one of these where
+/// it is made. A rule that none of them describes belongs in the block check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// A value the run computed: an undefined variable, a division by zero,
+    /// an index, a count or a factor out of range, a string that is no number.
+    Value,
+    /// Whether an operand is a number or a string. Literals, the declared
+    /// types and the provider's answers decide it together, in the evaluator.
+    Type,
+    /// The machine of the run: its axes, the axis index map, the work offsets.
+    Machine,
+    /// What the external provider answers, and what a program may do with a
+    /// variable it serves. Raised where the variable is accessed.
+    Provider,
+    /// The text of a called subprogram (its PROC header, a line that does
+    /// not parse) and how deep the calls are nested.
+    Callee,
+    /// Where the run is: a jump destination, a loop that does not end.
+    Flow,
+    /// The modal state when the block runs: the feed, the active frame.
+    Modal,
+    /// The program stops itself: SETAL under `stop_on_setal`.
+    Alarm,
+    /// The names declared when the block runs: a target that starts with a
+    /// DIN word is a variable only when something declares it (#140).
+    Declared,
+    /// The names the whole run assigned without declaring them, reported at its end.
+    Undeclared,
+    /// An input of the run that no block names: a definition file, `variables`,
+    /// `start`, the subprogram names, the flatten tolerance.
+    Input,
+    /// The consumer closed the row stream.
+    Stream,
+    /// A state the grammar or the block check rules out. Reaching it is a bug
+    /// of the interpreter, and no program may produce it.
+    Internal,
+}
+
+/// Where an error of a run comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The text of one line and the names given to the run decide it: a
+    /// parse error, the structure scan or the block check. The source map
+    /// reports the same error as the diagnostic of that line.
+    Text,
+    /// The run found it.
+    Run(Cause),
+}
+
+/// An error of the interpreter with its origin. The public functions return
+/// the [`ParsingError`]; the origin is for the differential test.
+#[derive(Debug)]
+pub struct RunError {
+    pub error: ParsingError,
+    pub origin: Origin,
+}
+
+impl ParsingError {
+    /// This error as one of the parser, the structure scan or the block check.
+    pub(crate) fn in_text(self) -> RunError {
+        RunError {
+            error: self,
+            origin: Origin::Text,
+        }
+    }
+
+    /// This error as one the run found, for the reason `cause`.
+    pub(crate) fn at_run(self, cause: Cause) -> RunError {
+        RunError {
+            error: self,
+            origin: Origin::Run(cause),
+        }
+    }
+}
+
+impl From<RunError> for ParsingError {
+    fn from(error: RunError) -> ParsingError {
+        error.error
+    }
+}
+
 impl From<ParsingError> for std::io::Error {
     fn from(err: ParsingError) -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::Other, err.to_string())
@@ -439,6 +564,24 @@ impl From<ParsingError> for std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_leave_out_the_line_header() {
+        let located = ParsingError::UnsupportedStatement {
+            line_no: 3,
+            preview: "N10G55".to_string(),
+            statement: "The word 'N10G55'".to_string(),
+            hint: "Separate the words.".to_string(),
+        };
+        assert_eq!(
+            located.details(),
+            "The word 'N10G55' is not supported by this interpreter. Separate the words."
+        );
+        let context = ParsingError::with_context(2, "FOO BAR", "subprogram call", "one call per block");
+        assert_eq!(context.details(), "one call per block");
+        let plain = ParsingError::StreamClosed;
+        assert_eq!(plain.details(), plain.to_string());
+    }
 
     #[test]
     fn location_extracts_line_column_context_and_text() {
@@ -548,7 +691,14 @@ mod tests {
                 ParsingError::UnexpectedOperator { operator: s() },
                 "unexpected_operator",
             ),
-            (ParsingError::LoopLimit { limit: s() }, "loop_limit"),
+            (
+                ParsingError::LoopLimit {
+                    limit: s(),
+                    line_no: 1,
+                    preview: s(),
+                },
+                "loop_limit",
+            ),
             (ParsingError::StreamClosed, "stream_closed"),
             (
                 ParsingError::TooManyMCommands {
@@ -557,6 +707,16 @@ mod tests {
                     message: s(),
                 },
                 "too_many_m_commands",
+            ),
+            (
+                ParsingError::ValueOutOfRange {
+                    line_no: 1,
+                    preview: s(),
+                    name: s(),
+                    value: 0.0,
+                    expected: s(),
+                },
+                "value_out_of_range",
             ),
             (
                 ParsingError::UnexpectedAxis {
@@ -578,6 +738,7 @@ mod tests {
             (
                 ParsingError::ReservedNameUsedAsVariable {
                     name: s(),
+                    reason: s(),
                     line_no: 1,
                     preview: s(),
                 },

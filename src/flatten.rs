@@ -558,6 +558,7 @@ impl Flattener {
             copy_origin(&row, &mut cells);
             emitted.push(Row {
                 line_no: row.line_no,
+                block_id: row.block_id,
                 cells,
                 variable_changes: Vec::new(),
                 frame_events: Vec::new(),
@@ -738,6 +739,7 @@ impl Flattener {
                         copy_origin(&row, &mut cells);
                         emitted.push(Row {
                             line_no: row.line_no,
+                            block_id: row.block_id,
                             cells,
                             variable_changes: Vec::new(),
                             frame_events: Vec::new(),
@@ -762,6 +764,7 @@ impl Flattener {
                             copy_origin(&row, &mut cells);
                             emitted.push(Row {
                                 line_no: row.line_no,
+                                block_id: row.block_id,
                                 cells,
                                 variable_changes: Vec::new(),
                                 frame_events: Vec::new(),
@@ -1374,6 +1377,7 @@ mod tests {
         }
         Row {
             line_no,
+            block_id: None,
             cells: map,
             variable_changes: Vec::new(),
             frame_events: Vec::new(),

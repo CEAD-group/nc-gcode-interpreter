@@ -3,19 +3,28 @@
 extern crate pest_derive;
 mod types;
 
+mod axis_settings;
+mod block_check;
+pub mod block_ids;
 mod errors;
 pub mod flatten;
 mod frame;
 mod interpret_rules;
 pub mod interpreter;
+mod keyword_list;
 mod line_driver;
 mod modal_groups;
 pub mod output;
+pub mod source_map;
 pub mod start;
 mod state;
 mod structure_scan;
 pub mod subprogram;
 pub mod undeclared;
+mod words;
+// Only the Python bindings interpret on a worker thread.
+#[cfg(any(test, feature = "python"))]
+mod worker;
 
 // Unstable research helpers, excluded from normal library/Python builds.
 #[cfg(feature = "bench-experiments")]
@@ -23,7 +32,7 @@ pub use line_driver::experiments;
 
 #[cfg(feature = "python")]
 mod python_bindings {
-    use pyo3::exceptions::PyValueError;
+    use pyo3::exceptions::{PyRuntimeError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::pybacked::PyBackedStr;
     use pyo3::types::PyCapsule;
@@ -67,13 +76,15 @@ mod python_bindings {
     }
     use std::sync::{mpsc, Mutex};
 
-    use crate::errors::ErrorLocation;
-    use crate::interpreter::{nc_to_batch_stream_with, nc_to_row_stream_with_comment_rows, SourceText};
+    use crate::axis_settings::AxisSetting;
+    use crate::errors::{ErrorLocation, ParsingError};
+    use crate::interpreter::{run_batch_stream, run_row_stream, RunOptions, SourceText};
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
     use crate::start::{StartInputs, StartState, VariableValue};
     use crate::state::FinalState;
     use crate::subprogram::{Extensions, ExternalError, ExternalIndex, ExternalVariables, FrameArgument, FrameTerm};
     use crate::types::Value;
+    use crate::worker::{Worker, WorkerFailure};
 
     pyo3::create_exception!(
         _internal,
@@ -153,6 +164,57 @@ mod python_bindings {
         }
     }
 
+    /// The interpreter thread of a streaming run.
+    type InterpreterWorker = Worker<FinalState, ErrInfo>;
+
+    /// A streaming run as the closure its worker thread executes.
+    type Run = Box<dyn FnOnce() -> Result<FinalState, ParsingError> + Send>;
+
+    /// Start `run` on the interpreter thread. This is the one worker body of
+    /// the row and batch streams.
+    fn spawn_interpreter(run: Run) -> PyResult<InterpreterWorker> {
+        Worker::spawn("nc-interpreter", move || match run() {
+            Ok(state) => Some(Ok(state)),
+            // The consumer hung up: nobody is left to read a result.
+            Err(ParsingError::StreamClosed) => None,
+            Err(error) => Some(Err(ErrInfo::from_error(&error))),
+        })
+        .map_err(|e| PyErr::new::<PyValueError, _>(format!("failed to spawn interpreter thread: {}", e)))
+    }
+
+    /// Wait for the interpreter thread once its output is exhausted. A run
+    /// ends with a final state or an exception, never with neither (#170).
+    fn finish_interpreter(py: Python<'_>, worker: InterpreterWorker) -> PyResult<FinalState> {
+        py.detach(move || worker.finish()).map_err(|failure| match failure {
+            WorkerFailure::Error(info) => info.into_pyerr(py),
+            WorkerFailure::Panicked(message) => {
+                PyRuntimeError::new_err(format!("the interpreter thread panicked: {message}"))
+            }
+            WorkerFailure::NoResult => PyRuntimeError::new_err("the interpreter thread ended without a result"),
+        })
+    }
+
+    /// Resolve the run options on the calling thread, so a bad axis name,
+    /// `axis_index_map` key or `iteration_limit` raises before the run starts
+    /// (#170, #179). The worker builds its state from the returned value.
+    fn run_options(
+        py: Python<'_>,
+        axis_identifiers: Option<Vec<String>>,
+        extra_axes: Option<Vec<String>>,
+        iteration_limit: usize,
+        axis_index_map: Option<HashMap<String, usize>>,
+        allow_undefined_variables: bool,
+    ) -> PyResult<RunOptions> {
+        RunOptions::resolve(
+            axis_identifiers,
+            extra_axes,
+            iteration_limit,
+            axis_index_map,
+            allow_undefined_variables,
+        )
+        .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))
+    }
+
     /// Render a [`FinalState`] as the Python `.state` dict:
     /// `{axes, symbol_table, translation, rotation, string_table}`. The three numeric
     /// sub-tables become `dict[str, float]`; `string_table` (DEF STRING
@@ -177,11 +239,13 @@ mod python_bindings {
         dict.set_item("tool", state.tool.clone())?;
         dict.set_item("transformation", state.transformation.clone())?;
         dict.set_item("fgroup", state.fgroup.clone())?;
-        let fgref = PyDict::new(py);
-        for (axis, radius) in &state.fgref {
-            fgref.set_item(axis, radius)?;
+        for setting in AxisSetting::ALL {
+            let values = PyDict::new(py);
+            for (axis, value) in &state.axis_settings[setting] {
+                values.set_item(axis, value)?;
+            }
+            dict.set_item(setting.spec().state_key, values)?;
         }
-        dict.set_item("fgref", fgref)?;
         Ok(dict)
     }
 
@@ -245,6 +309,10 @@ mod python_bindings {
         let mut state = StartState::default();
         for (key, value) in start.iter() {
             let key: String = key.extract()?;
+            if let Some(setting) = AxisSetting::from_state_key(&key) {
+                state.axis_settings[setting] = number_items(&value, &key)?;
+                continue;
+            }
             match key.as_str() {
                 "axes" => state.axes = number_items(&value, &key)?,
                 "translation" => state.translation = number_items(&value, &key)?,
@@ -280,7 +348,6 @@ mod python_bindings {
                         .extract::<Option<String>>()
                         .map_err(|_| input_error("start['fgroup'] must be a str or None".to_string()))?
                 }
-                "fgref" => state.fgref = number_items(&value, &key)?,
                 "rotation" => {
                     let rows = value
                         .extract::<Vec<Vec<f64>>>()
@@ -296,7 +363,8 @@ mod python_bindings {
                 }
                 other => {
                     return Err(input_error(format!(
-                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, fgref)"
+                        "start has an unknown key '{other}' (expected axes, translation, fine_translation, rotation, symbol_table, string_table, g_groups, feed, tool, transformation, fgroup, {})",
+                        crate::axis_settings::state_keys()
                     )))
                 }
             }
@@ -452,69 +520,43 @@ mod python_bindings {
         }
     }
 
-    /// Spawn the interpreter on a worker thread, pushing finished rows into a
-    /// bounded channel. Shared by the row and batch streaming iterators.
+    /// The row stream of `nc_to_rows`: the receiving end of a bounded channel
+    /// of finished rows, and the run that fills it.
     #[allow(clippy::too_many_arguments)]
-    fn spawn_stream(
+    fn row_stream(
         input: SourceText,
         inputs: StartInputs,
-        axis_identifiers: Option<Vec<String>>,
-        extra_axes: Option<Vec<String>>,
-        iteration_limit: usize,
-        axis_index_map: Option<HashMap<String, usize>>,
-        allow_undefined_variables: bool,
+        options: RunOptions,
         flatten_tolerance: Option<f64>,
         comment_rows: bool,
-    ) -> PyResult<(
-        mpsc::Receiver<Row>,
-        mpsc::Receiver<Result<FinalState, ErrInfo>>,
-        std::thread::JoinHandle<()>,
-    )> {
+    ) -> (mpsc::Receiver<Row>, Run) {
         let (row_sender, row_receiver) = mpsc::sync_channel::<Row>(1024);
-        let (result_sender, result_receiver) = mpsc::sync_channel::<Result<FinalState, ErrInfo>>(1);
-
-        let handle = std::thread::Builder::new()
-            .name("nc-interpreter".to_string())
-            .spawn(move || {
-                let outcome = nc_to_row_stream_with_comment_rows(
-                    input,
-                    Some(&inputs),
-                    axis_identifiers,
-                    extra_axes,
-                    iteration_limit,
-                    axis_index_map,
-                    allow_undefined_variables,
-                    flatten_tolerance,
-                    comment_rows,
-                    row_sender,
-                );
-                let message = match outcome {
-                    Ok(state) => Ok(state.final_state()),
-                    // The consumer hung up: nothing to report to nobody.
-                    Err(crate::errors::ParsingError::StreamClosed) => return,
-                    Err(error) => Err(ErrInfo::from_error(&error)),
-                };
-                let _ = result_sender.send(message);
-            })
-            .map_err(|e| PyErr::new::<PyValueError, _>(format!("failed to spawn interpreter thread: {}", e)))?;
-        Ok((row_receiver, result_receiver, handle))
+        let run: Run = Box::new(move || {
+            run_row_stream(
+                input,
+                Some(&inputs),
+                options,
+                flatten_tolerance,
+                comment_rows,
+                row_sender,
+            )
+            .map(|state| state.final_state())
+        });
+        (row_receiver, run)
     }
 
-    /// Spawn the interpreter on a worker thread building whole columnar batches.
-    /// Completed [`Table`] batches are pushed into a small bounded channel (a cap
-    /// of a few batches keeps memory bounded while letting one batch build while
-    /// another is consumed). Used by `nc_to_batches`.
+    /// The batch stream of `nc_to_batches`: the run builds whole columnar
+    /// batches and pushes each completed [`Table`] into a small bounded channel
+    /// (a cap of a few batches keeps memory bounded while letting one batch
+    /// build while another is consumed).
     #[allow(clippy::too_many_arguments)]
-    fn spawn_batch_stream(
+    fn batch_stream(
+        py: Python<'_>,
         input: SourceText,
         batch_size: usize,
         inputs: StartInputs,
-        axis_identifiers: Option<Vec<String>>,
-        extra_axes: Option<Vec<String>>,
-        iteration_limit: usize,
+        options: RunOptions,
         disable_forward_fill: bool,
-        axis_index_map: Option<HashMap<String, usize>>,
-        allow_undefined_variables: bool,
         flatten_tolerance: Option<f64>,
         emit_line_no: bool,
         include_variables: bool,
@@ -530,12 +572,8 @@ mod python_bindings {
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
         comment_rows: bool,
-    ) -> PyResult<(
-        mpsc::Receiver<WorkerMessage>,
-        mpsc::Receiver<Result<FinalState, ErrInfo>>,
-        mpsc::Receiver<VariableEvents>,
-        std::thread::JoinHandle<()>,
-    )> {
+        include_block_ids: bool,
+    ) -> PyResult<(mpsc::Receiver<WorkerMessage>, mpsc::Receiver<VariableEvents>, Run)> {
         // A cap of 3 lets the worker build one batch ahead while the consumer
         // converts the previous one to a polars DataFrame, without unbounded
         // buffering.
@@ -586,48 +624,34 @@ mod python_bindings {
             include_undeclared_names,
             reject_undeclared_assignments: !allow_undeclared_assignments,
             omit_comment_rows: !comment_rows,
+            include_block_ids,
         };
-        if let Some(name) = extensions.duplicate_subprogram() {
-            return Err(PyErr::new::<PyValueError, _>(format!(
-                "subprograms has more than one entry for {name} (names are not case-sensitive)"
-            )));
-        }
-        let (result_sender, result_receiver) = mpsc::sync_channel::<Result<FinalState, ErrInfo>>(1);
+        // Checked here, on the calling thread, so a bad name raises before the run starts.
+        let extensions = extensions
+            .checked()
+            .map_err(|error| ErrInfo::from_error(&error).into_pyerr(py))?;
         // Variable-change events are a small sparse side-table sent once at the
         // end; an unbounded channel so the worker never blocks emitting them
         // (they are only read after the batch stream is drained).
         let (events_sender, events_receiver) = mpsc::channel::<VariableEvents>();
 
-        let handle = std::thread::Builder::new()
-            .name("nc-interpreter".to_string())
-            .spawn(move || {
-                let outcome = nc_to_batch_stream_with(
-                    input,
-                    Some(&inputs),
-                    axis_identifiers,
-                    extra_axes,
-                    iteration_limit,
-                    disable_forward_fill,
-                    axis_index_map,
-                    allow_undefined_variables,
-                    flatten_tolerance,
-                    batch_size,
-                    emit_line_no,
-                    Box::new(move |table| batch_sender.send(WorkerMessage::Batch(table)).map_err(|_| ())),
-                    include_variables,
-                    events_sender,
-                    extensions,
-                );
-                let message = match outcome {
-                    Ok(state) => Ok(state.final_state()),
-                    // The consumer hung up: nothing to report to nobody.
-                    Err(crate::errors::ParsingError::StreamClosed) => return,
-                    Err(error) => Err(ErrInfo::from_error(&error)),
-                };
-                let _ = result_sender.send(message);
-            })
-            .map_err(|e| PyErr::new::<PyValueError, _>(format!("failed to spawn interpreter thread: {}", e)))?;
-        Ok((batch_receiver, result_receiver, events_receiver, handle))
+        let run: Run = Box::new(move || {
+            run_batch_stream(
+                input,
+                Some(&inputs),
+                options,
+                disable_forward_fill,
+                flatten_tolerance,
+                batch_size,
+                emit_line_no,
+                Box::new(move |table| batch_sender.send(WorkerMessage::Batch(table)).map_err(|_| ())),
+                include_variables,
+                events_sender,
+                extensions,
+            )
+            .map(|state| state.final_state())
+        });
+        Ok((batch_receiver, events_receiver, run))
     }
 
     /// What the interpreter thread sends the batch iterator: a finished batch,
@@ -780,8 +804,8 @@ mod python_bindings {
     #[pyclass]
     struct NcRowIterator {
         rows: Option<Mutex<mpsc::Receiver<crate::output::Row>>>,
-        result: Option<Mutex<mpsc::Receiver<Result<FinalState, ErrInfo>>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
+        /// The interpreter thread, until the run has ended.
+        worker: Option<InterpreterWorker>,
         /// Running forward-fill values, keyed by interned column name.
         fill: HashMap<&'static str, Value>,
         forward_fill: bool,
@@ -827,26 +851,70 @@ mod python_bindings {
             Ok(object)
         }
 
+        fn new(rows: mpsc::Receiver<Row>, run: Run, forward_fill: bool, include_variables: bool) -> PyResult<Self> {
+            Ok(NcRowIterator {
+                rows: Some(Mutex::new(rows)),
+                worker: Some(spawn_interpreter(run)?),
+                fill: HashMap::new(),
+                forward_fill,
+                include_variables,
+                state: None,
+            })
+        }
+
         fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-            if let Some(result) = self.result.take() {
-                let receiver = result.into_inner().expect("result receiver mutex poisoned");
-                match py.detach(move || receiver.recv()) {
-                    Ok(Ok(state)) => self.state = Some(state),
-                    Ok(Err(info)) => {
-                        self.join();
-                        return Err(info.into_pyerr(py));
-                    }
-                    Err(_) => {}
-                }
+            if let Some(worker) = self.worker.take() {
+                self.state = Some(finish_interpreter(py, worker)?);
             }
-            self.join();
             Ok(())
         }
 
-        fn join(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+        /// The tuple `next()` yields for `row`, or `None` for a row the
+        /// stream leaves out.
+        fn row_item(&mut self, py: Python<'_>, row: Row) -> PyResult<Option<Py<PyAny>>> {
+            // Blocks that only assigned variables have no output
+            // cells; the batch table drops them, so the default
+            // stream does too.
+            if row.cells.is_empty() && !self.include_variables {
+                return Ok(None);
             }
+            let dict = PyDict::new(py);
+            // A variable-only row stays an empty dict: it is a
+            // state event, not an output row, so it is not
+            // forward-filled into a fake duplicate of the
+            // previous position.
+            if !row.cells.is_empty() {
+                if self.forward_fill {
+                    for (&key, value) in row.cells.iter() {
+                        if is_forward_filled_column(key) {
+                            self.fill.insert(key, value.clone());
+                        }
+                    }
+                }
+                // Forward-filled columns first, then the row's own
+                // values (its fillable ones are already in `fill`).
+                for (&key, value) in &self.fill {
+                    dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
+                }
+                for (&key, value) in row.cells.iter() {
+                    if !self.forward_fill || !is_forward_filled_column(key) {
+                        dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
+                    }
+                }
+            }
+            let item = if self.include_variables {
+                // Last write wins when a block assigns the same
+                // variable twice; replaying these dicts row by row
+                // reconstructs the symbol table at any point.
+                let variables = PyDict::new(py);
+                for (key, value) in &row.variable_changes {
+                    variables.set_item(key, *value)?;
+                }
+                (row.line_no, dict, variables).into_pyobject(py)?.into_any().unbind()
+            } else {
+                (row.line_no, dict).into_pyobject(py)?.into_any().unbind()
+            };
+            Ok(Some(item))
         }
     }
 
@@ -873,51 +941,18 @@ mod python_bindings {
                     self.rows = Some(Mutex::new(receiver));
                 }
                 match received {
-                    Ok(row) => {
-                        // Blocks that only assigned variables have no output
-                        // cells; the batch table drops them, so the default
-                        // stream does too.
-                        if row.cells.is_empty() && !self.include_variables {
-                            continue;
+                    Ok(row) => match self.row_item(py, row) {
+                        Ok(Some(item)) => return Ok(Some(item)),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            // Hang up on the worker, so a later `next()` stops and does not skip this row.
+                            self.rows = None;
+                            if let Some(worker) = self.worker.take() {
+                                py.detach(move || worker.abandon());
+                            }
+                            return Err(error);
                         }
-                        let dict = PyDict::new(py);
-                        // A variable-only row stays an empty dict: it is a
-                        // state event, not an output row, so it is not
-                        // forward-filled into a fake duplicate of the
-                        // previous position.
-                        if !row.cells.is_empty() {
-                            if self.forward_fill {
-                                for (&key, value) in row.cells.iter() {
-                                    if is_forward_filled_column(key) {
-                                        self.fill.insert(key, value.clone());
-                                    }
-                                }
-                            }
-                            // Forward-filled columns first, then the row's own
-                            // values (its fillable ones are already in `fill`).
-                            for (&key, value) in &self.fill {
-                                dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
-                            }
-                            for (&key, value) in row.cells.iter() {
-                                if !self.forward_fill || !is_forward_filled_column(key) {
-                                    dict.set_item(key, Self::cell_to_py(py, key, value)?)?;
-                                }
-                            }
-                        }
-                        let item = if self.include_variables {
-                            // Last write wins when a block assigns the same
-                            // variable twice; replaying these dicts row by row
-                            // reconstructs the symbol table at any point.
-                            let variables = PyDict::new(py);
-                            for (key, value) in &row.variable_changes {
-                                variables.set_item(key, *value)?;
-                            }
-                            (row.line_no, dict, variables).into_pyobject(py)?.into_any().unbind()
-                        } else {
-                            (row.line_no, dict).into_pyobject(py)?.into_any().unbind()
-                        };
-                        return Ok(Some(item));
-                    }
+                    },
                     // Channel closed: interpretation finished (or failed).
                     Err(_) => {
                         self.rows = None;
@@ -929,7 +964,7 @@ mod python_bindings {
         }
 
         /// The final interpreter state
-        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref}`), available once
+        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc, jerklim, velolim}`), available once
         /// the iterator is exhausted.
         #[getter]
         fn state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -960,6 +995,7 @@ mod python_bindings {
         input_is_path: bool,
         flatten_tolerance: Option<f64>,
         comment_rows: bool,
+        py: Python<'_>,
     ) -> PyResult<NcRowIterator> {
         // When `input_is_path` is set, `input` is a filesystem path: read the
         // program here, before the worker spawns, so a missing file surfaces
@@ -967,27 +1003,16 @@ mod python_bindings {
         // Python str's UTF-8 buffer for the run instead of copying it.
         let input = source_text(input, input_is_path)?;
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
-        let (row_receiver, result_receiver, handle) = spawn_stream(
-            input,
-            inputs,
+        let options = run_options(
+            py,
             axis_identifiers,
             extra_axes,
             iteration_limit,
             axis_index_map,
             allow_undefined_variables,
-            flatten_tolerance,
-            comment_rows,
         )?;
-
-        Ok(NcRowIterator {
-            rows: Some(Mutex::new(row_receiver)),
-            result: Some(Mutex::new(result_receiver)),
-            handle: Some(handle),
-            fill: HashMap::new(),
-            forward_fill,
-            include_variables,
-            state: None,
-        })
+        let (rows, run) = row_stream(input, inputs, options, flatten_tolerance, comment_rows);
+        NcRowIterator::new(rows, run, forward_fill, include_variables)
     }
 
     /// Iterator over columnar batches: `next()` returns an Arrow record batch
@@ -1002,11 +1027,11 @@ mod python_bindings {
         batches: Option<Mutex<mpsc::Receiver<WorkerMessage>>>,
         /// The Python provider answering external-variable accesses.
         external: Option<Py<PyAny>>,
-        result: Option<Mutex<mpsc::Receiver<Result<FinalState, ErrInfo>>>>,
+        /// The interpreter thread, until the run has ended.
+        worker: Option<InterpreterWorker>,
         /// Set at construction only when `include_variables`; drained at finish
         /// into `variable_events`.
         events: Option<Mutex<mpsc::Receiver<VariableEvents>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
         state: Option<FinalState>,
         /// The sparse variable-change side-table, available once exhausted.
         /// `None` unless `include_variables` was set.
@@ -1021,9 +1046,10 @@ mod python_bindings {
                 .ok_or_else(|| PyErr::new::<PyValueError, _>("external variable access without a provider"))
         }
 
-        /// Answer the interpreter thread. A provider exception ends the run:
-        /// the worker is released with a failure and the exception propagates
-        /// to the caller of `next()` unchanged.
+        /// Answer the interpreter thread. A failed answer (a provider exception,
+        /// or a value that does not convert) ends the run: the worker is
+        /// released with a failure and the exception propagates to the caller
+        /// of `next()` unchanged.
         fn reply<T>(
             &mut self,
             py: Python<'_>,
@@ -1037,47 +1063,53 @@ mod python_bindings {
                 }
                 Err(error) => {
                     let _ = reply.send(Err(error.to_string()));
-                    // Drop the channel: the worker's error is superseded by this one.
-                    self.batches = None;
-                    self.result = None;
-                    self.events = None;
-                    let _ = py;
-                    self.join();
-                    Err(error)
+                    Err(self.end_run(py, error))
                 }
             }
+        }
+
+        /// End the run because `error` is raised from `next()`: hang up on
+        /// the worker and wait for it, so this error is the one the caller
+        /// sees and a later `next()` just stops.
+        fn end_run(&mut self, py: Python<'_>, error: PyErr) -> PyErr {
+            self.batches = None;
+            self.events = None;
+            if let Some(worker) = self.worker.take() {
+                py.detach(move || worker.abandon());
+            }
+            error
+        }
+
+        fn new(
+            batches: mpsc::Receiver<WorkerMessage>,
+            external: Option<Py<PyAny>>,
+            events: Option<mpsc::Receiver<VariableEvents>>,
+            run: Run,
+        ) -> PyResult<Self> {
+            Ok(NcBatchIterator {
+                batches: Some(Mutex::new(batches)),
+                external,
+                worker: Some(spawn_interpreter(run)?),
+                events: events.map(Mutex::new),
+                state: None,
+                variable_events: None,
+            })
         }
 
         fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-            if let Some(result) = self.result.take() {
-                let receiver = result.into_inner().expect("result receiver mutex poisoned");
-                match py.detach(move || receiver.recv()) {
-                    Ok(Ok(state)) => self.state = Some(state),
-                    Ok(Err(info)) => {
-                        self.join();
-                        return Err(info.into_pyerr(py));
-                    }
-                    Err(_) => {}
-                }
-            }
-            // The worker sends the events (once) before dropping the batch
-            // sender, so by the time the batch stream has closed they are
-            // already queued on the unbounded channel; a hung-up / disabled run
-            // yields `Err` and leaves `variable_events` as `None`.
+            let Some(worker) = self.worker.take() else {
+                return Ok(());
+            };
+            self.state = Some(finish_interpreter(py, worker)?);
+            // The worker sent the events (once) before it ended, so they are
+            // already queued on the unbounded channel.
             if let Some(events) = self.events.take() {
                 let receiver = events.into_inner().expect("events receiver mutex poisoned");
-                if let Ok(ev) = py.detach(move || receiver.recv()) {
+                if let Ok(ev) = receiver.try_recv() {
                     self.variable_events = Some(ev);
                 }
             }
-            self.join();
             Ok(())
-        }
-
-        fn join(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
         }
     }
 
@@ -1122,20 +1154,21 @@ mod python_bindings {
                 // every batch that precedes it was returned from `next()`.
                 match message {
                     WorkerMessage::Batch(table) => {
-                        let batch = table_to_arrow_batch(table)?;
-                        return Ok(Some(Py::new(py, batch)?.into_any()));
+                        return table_to_arrow_batch(table)
+                            .and_then(|batch| Ok(Some(Py::new(py, batch)?.into_any())))
+                            .map_err(|error| self.end_run(py, error));
                     }
                     WorkerMessage::Read { name, indices, reply } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("read", (name, indices_to_py(py, &indices)?))
+                            .provider(py)
+                            .and_then(|provider| provider.call_method1("read", (name, indices_to_py(py, &indices)?)))
                             .and_then(|value| value.extract::<f64>());
                         self.reply(py, reply, answer)?;
                     }
                     WorkerMessage::ReadText { name, indices, reply } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("read", (name, indices_to_py(py, &indices)?))
+                            .provider(py)
+                            .and_then(|provider| provider.call_method1("read", (name, indices_to_py(py, &indices)?)))
                             .and_then(|value| value.extract::<String>());
                         self.reply(py, reply, answer)?;
                     }
@@ -1146,8 +1179,11 @@ mod python_bindings {
                         reply,
                     } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("write", (name, indices_to_py(py, &indices)?, frame_to_py(py, &frame)?))
+                            .provider(py)
+                            .and_then(|provider| {
+                                let arguments = (name, indices_to_py(py, &indices)?, frame_to_py(py, &frame)?);
+                                provider.call_method1("write", arguments)
+                            })
                             .map(|_| ());
                         self.reply(py, reply, answer)?;
                     }
@@ -1158,8 +1194,10 @@ mod python_bindings {
                         reply,
                     } => {
                         let answer = self
-                            .provider(py)?
-                            .call_method1("write", (name, indices_to_py(py, &indices)?, value))
+                            .provider(py)
+                            .and_then(|provider| {
+                                provider.call_method1("write", (name, indices_to_py(py, &indices)?, value))
+                            })
                             .map(|_| ());
                         self.reply(py, reply, answer)?;
                     }
@@ -1168,7 +1206,7 @@ mod python_bindings {
         }
 
         /// The final interpreter state
-        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref}`), available once
+        /// (`{axes, symbol_table, translation, rotation, string_table, g_groups, feed, tool, transformation, fgroup, fgref, acc, jerklim, velolim}`), available once
         /// the iterator is exhausted.
         #[getter]
         fn state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -1221,13 +1259,313 @@ mod python_bindings {
         }
     }
 
+    /// A source text of the map: the Python str itself, shared without a copy,
+    /// or the text of the file Rust read.
+    enum MapText {
+        Python(PyBackedStr),
+        File(String),
+    }
+
+    impl AsRef<str> for MapText {
+        fn as_ref(&self) -> &str {
+            match self {
+                MapText::Python(text) => text,
+                MapText::File(text) => text,
+            }
+        }
+    }
+
+    type Mapper = crate::source_map::SourceMapper<MapText>;
+
+    /// Blocks per chunk of a streamed batch: small, so the chunks mapped
+    /// ahead in parallel hold little memory.
+    const STREAM_CHUNK_BLOCKS: usize = 8192;
+
+    /// The validity of a column, `None` when no entry is null.
+    fn nulls(valid: crate::source_map::Bitmap) -> Option<arrow_buffer::NullBuffer> {
+        use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+        (valid.nulls > 0).then(|| NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(valid.bytes), 0, valid.len)))
+    }
+
+    fn arrow_error(error: arrow_schema::ArrowError) -> PyErr {
+        PyErr::new::<PyValueError, _>(format!("Arrow array build failed: {error}"))
+    }
+
+    fn u32_column(values: Vec<u32>, valid: Option<crate::source_map::Bitmap>) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::UInt32Array::new(values.into(), valid.and_then(nulls)))
+    }
+
+    fn u64_column(values: Vec<u64>, valid: Option<arrow_buffer::NullBuffer>) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::UInt64Array::new(values.into(), valid))
+    }
+
+    fn u8_column(values: Vec<u8>) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::UInt8Array::new(values.into(), None))
+    }
+
+    fn text_column(
+        texts: crate::source_map::Texts,
+        valid: Option<crate::source_map::Bitmap>,
+    ) -> PyResult<arrow_array::LargeStringArray> {
+        use arrow_buffer::{Buffer, OffsetBuffer};
+        let offsets = OffsetBuffer::new(texts.offsets.into());
+        arrow_array::LargeStringArray::try_new(offsets, Buffer::from_vec(texts.bytes), valid.and_then(nulls))
+            .map_err(arrow_error)
+    }
+
+    fn dictionary_column(
+        keys: Vec<u32>,
+        valid: Option<crate::source_map::Bitmap>,
+        values: arrow_array::ArrayRef,
+    ) -> PyResult<arrow_array::ArrayRef> {
+        let keys = arrow_array::UInt32Array::new(keys.into(), valid.and_then(nulls));
+        let column = arrow_array::DictionaryArray::try_new(keys, values).map_err(arrow_error)?;
+        Ok(Arc::new(column))
+    }
+
+    /// The two start and end columns of a nullable range.
+    fn range_columns(ranges: crate::source_map::Ranges) -> (arrow_array::ArrayRef, arrow_array::ArrayRef) {
+        let valid = nulls(ranges.valid);
+        (u64_column(ranges.start, valid.clone()), u64_column(ranges.end, valid))
+    }
+
+    /// One table as an [`ArrowBatch`]: each `(name, array)` a nullable column.
+    fn arrow_table(columns: Vec<(&str, arrow_array::ArrayRef)>) -> PyResult<ArrowBatch> {
+        use arrow_array::{Array, RecordBatch, StructArray};
+        use arrow_schema::{Field, Schema};
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+            .collect();
+        let arrays = columns.into_iter().map(|(_, array)| array).collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(arrow_error)?;
+        Ok(ArrowBatch {
+            data: StructArray::from(batch).into_data(),
+        })
+    }
+
+    /// A chunk as its `(blocks, words)` Arrow tables. The chunk's buffers
+    /// become the Arrow buffers; nothing is copied.
+    fn chunk_tables(
+        chunk: crate::source_map::Chunk,
+        sources: &arrow_array::ArrayRef,
+    ) -> PyResult<(ArrowBatch, ArrowBatch)> {
+        use arrow_array::ArrayRef;
+        let (b, w) = (chunk.blocks, chunk.words);
+        let blocks = arrow_table(vec![
+            ("block_id", u32_column(b.block_id, None)),
+            ("source", dictionary_column(b.source, None, sources.clone())?),
+            ("line", u32_column(b.line, None)),
+            ("start", u64_column(b.start, None)),
+            ("end", u64_column(b.end, None)),
+            ("next", u64_column(b.next, None)),
+            ("kind", u8_column(b.kind)),
+            (
+                "diagnostic",
+                Arc::new(text_column(b.diagnostic.texts, Some(b.diagnostic.valid))?) as ArrayRef,
+            ),
+        ])?;
+        let address_values: ArrayRef = Arc::new(text_column(w.address.values, None)?);
+        let group_values: ArrayRef = Arc::new(text_column(w.group.values, None)?);
+        let (name_start, name_end) = range_columns(w.name);
+        let (index_start, index_end) = range_columns(w.index);
+        let (value_start, value_end) = range_columns(w.value);
+        let words = arrow_table(vec![
+            ("block_id", u32_column(w.block_id, None)),
+            ("word", u32_column(w.word, None)),
+            ("parent", u32_column(w.parent, Some(w.parent_valid))),
+            ("kind", u8_column(w.kind)),
+            (
+                "address",
+                dictionary_column(w.address.keys, Some(w.address.valid), address_values)?,
+            ),
+            (
+                "group",
+                dictionary_column(w.group.keys, Some(w.group.valid), group_values)?,
+            ),
+            ("start", u64_column(w.start, None)),
+            ("end", u64_column(w.end, None)),
+            ("name_start", name_start),
+            ("name_end", name_end),
+            ("index_start", index_start),
+            ("index_end", index_end),
+            ("value_start", value_start),
+            ("value_end", value_end),
+        ])?;
+        Ok((blocks, words))
+    }
+
+    /// The sources of a map (#163), scanned and ready to be mapped. The
+    /// tables are built when asked for, so a caller that streams the map
+    /// never holds all of it.
+    #[pyclass(frozen)]
+    struct SourceMapSource {
+        mapper: Arc<Mapper>,
+        /// The dictionary values of the `source` column.
+        sources: arrow_array::ArrayRef,
+    }
+
+    #[pymethods]
+    impl SourceMapSource {
+        /// The source names in id order: `""`, then the subprogram names as passed.
+        fn source_names(&self) -> Vec<String> {
+            self.mapper.source_names().to_vec()
+        }
+
+        /// The byte length of each source, in id order.
+        fn source_lengths(&self) -> Vec<usize> {
+            self.mapper.source_lengths()
+        }
+
+        /// The number of mapped blocks of each source, in id order.
+        fn block_counts(&self) -> Vec<usize> {
+            self.mapper.block_counts()
+        }
+
+        /// The whole map as a list of `(blocks, words)` chunks in block order,
+        /// never empty.
+        fn tables(&self, py: Python<'_>) -> PyResult<Vec<(ArrowBatch, ArrowBatch)>> {
+            let mapper = self.mapper.clone();
+            let mut chunks = py.detach(move || mapper.map_all(crate::source_map::MAP_CHUNK_BLOCKS));
+            if chunks.is_empty() {
+                chunks.push(crate::source_map::Chunk::default());
+            }
+            chunks
+                .into_iter()
+                .map(|chunk| chunk_tables(chunk, &self.sources))
+                .collect()
+        }
+
+        /// An iterator of batches of `batch_size` blocks, each a list of
+        /// `(blocks, words)` chunks.
+        fn batches(&self, batch_size: usize) -> SourceMapBatches {
+            SourceMapBatches {
+                mapper: self.mapper.clone(),
+                sources: self.sources.clone(),
+                plan: crate::source_map::PlanCursor::new(batch_size, STREAM_CHUNK_BLOCKS),
+                mapped: std::collections::VecDeque::new(),
+            }
+        }
+    }
+
+    /// The batches of a source map, mapped as they are asked for. One caller
+    /// at a time: `__next__` borrows the iterator mutably, so a second thread
+    /// that calls it meanwhile gets a RuntimeError, like the other iterators.
+    #[pyclass]
+    struct SourceMapBatches {
+        mapper: Arc<Mapper>,
+        sources: arrow_array::ArrayRef,
+        /// Where the chunks not mapped yet start.
+        plan: crate::source_map::PlanCursor,
+        /// Chunks mapped ahead, each with whether it ends its batch.
+        mapped: std::collections::VecDeque<(crate::source_map::Chunk, bool)>,
+    }
+
+    #[pymethods]
+    impl SourceMapBatches {
+        fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+            slf
+        }
+
+        fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Vec<(ArrowBatch, ArrowBatch)>>> {
+            use rayon::prelude::*;
+            let mut batch = Vec::new();
+            loop {
+                if self.mapped.is_empty() {
+                    // One chunk per thread at a time bounds what is mapped ahead.
+                    let ahead = rayon::current_num_threads().max(1);
+                    let mapper = self.mapper.clone();
+                    let specs: Vec<_> = (0..ahead).map_while(|_| self.plan.next_spec(&mapper)).collect();
+                    if specs.is_empty() {
+                        break;
+                    }
+                    // No lock is held here: the mutable borrow keeps other callers out.
+                    let chunks: Vec<_> = py.detach(move || {
+                        specs
+                            .par_iter()
+                            .map(|spec| (mapper.map_chunk(spec), spec.ends_batch))
+                            .collect()
+                    });
+                    self.mapped.extend(chunks);
+                }
+                let (chunk, ends_batch) = self.mapped.pop_front().expect("chunks were just mapped");
+                batch.push(chunk_tables(chunk, &self.sources)?);
+                if ends_batch {
+                    break;
+                }
+            }
+            Ok((!batch.is_empty()).then_some(batch))
+        }
+    }
+
+    /// The variable names a provider declares that it serves, for the run and the map.
+    fn provider_names(provider: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+        provider.getattr("names")?.extract()
+    }
+
+    /// Scan a program and its subprograms for the source map (#163). See
+    /// `nc_source_map` in the Python package.
+    #[pyfunction]
+    #[pyo3(signature = (input, subprograms = None, lines = None, input_is_path = false, required_subprograms = None, m_function_subprograms = None, external_variables = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn nc_source_map(
+        input: PyBackedStr,
+        subprograms: Option<HashMap<String, PyBackedStr>>,
+        lines: Option<(usize, usize)>,
+        input_is_path: bool,
+        required_subprograms: Option<Vec<String>>,
+        m_function_subprograms: Option<HashMap<u32, String>>,
+        external_variables: Option<Py<PyAny>>,
+        py: Python<'_>,
+    ) -> PyResult<SourceMapSource> {
+        let external_variables = match external_variables.as_ref().map(|served| served.bind(py)) {
+            None => Vec::new(),
+            Some(provider) if provider.hasattr("names")? => provider_names(provider)?,
+            Some(name) if name.is_instance_of::<pyo3::types::PyString>() => {
+                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "external_variables must be a list of names, not a single string",
+                ));
+            }
+            Some(names) => match names.try_iter() {
+                Ok(names) => names.map(|name| name?.extract::<String>()).collect::<PyResult<_>>()?,
+                // Neither names nor a provider: the error the run gives for it.
+                Err(_) => provider_names(names)?,
+            },
+        };
+        let main = if input_is_path {
+            let text = std::fs::read_to_string(&*input)
+                .map_err(|e| PyErr::new::<PyValueError, _>(format!("Error reading input file '{}': {}", input, e)))?;
+            MapText::File(text)
+        } else {
+            MapText::Python(input)
+        };
+        let subprograms: Vec<(String, MapText)> = subprograms
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, text)| (name, MapText::Python(text)))
+            .collect();
+        let names = crate::source_map::RunNames {
+            required_subprograms: required_subprograms.unwrap_or_default(),
+            m_function_subprograms: m_function_subprograms.unwrap_or_default(),
+            external_variables,
+        };
+        let mapper = py
+            .detach(move || Mapper::new(main, subprograms, lines)?.with_names(names))
+            .map_err(|error| PyErr::new::<PyValueError, _>(error.to_string()))?;
+        let names = crate::source_map::Texts::from_iter(mapper.source_names().iter().map(String::as_str));
+        Ok(SourceMapSource {
+            sources: Arc::new(text_column(names, None)?),
+            mapper: Arc::new(mapper),
+        })
+    }
+
     /// Interpret an NC program lazily into columnar batches: returns an iterator
     /// of Arrow record batches (transferred zero-copy via `pyo3-arrow`), each
     /// covering up to `batch_size` output rows and built column-wise on a worker
     /// thread. Wrapping each with `pl.DataFrame` and concatenating reconstructs
     /// `nc_to_dataframe`.
     #[pyfunction]
-    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true, comment_rows = true))]
+    #[pyo3(signature = (input, batch_size = 500_000, definitions = None, variables = None, start = None, axis_identifiers = None, extra_axes = None, iteration_limit = 10000, disable_forward_fill = false, axis_index_map = None, allow_undefined_variables = false, input_is_path = false, flatten_tolerance = None, include_line_numbers = false, include_variables = false, subprograms = None, external_variables = None, m_function_subprograms = None, required_subprograms = None, stop_on_setal = false, defer_rows = false, include_frame = false, work_offsets = None, include_frame_events = false, include_undeclared_names = false, allow_undeclared_assignments = true, comment_rows = true, include_block_ids = false))]
     #[allow(clippy::too_many_arguments)]
     fn nc_to_batches(
         input: PyBackedStr,
@@ -1257,12 +1595,13 @@ mod python_bindings {
         include_undeclared_names: bool,
         allow_undeclared_assignments: bool,
         comment_rows: bool,
+        include_block_ids: bool,
         py: Python<'_>,
     ) -> PyResult<NcBatchIterator> {
         // The provider declares the variable names it serves.
         let external_names = external_variables
             .as_ref()
-            .map(|provider| provider.bind(py).getattr("names")?.extract::<Vec<String>>())
+            .map(|provider| provider_names(provider.bind(py)))
             .transpose()?;
         if batch_size == 0 {
             return Err(PyErr::new::<PyValueError, _>("batch_size must be greater than 0"));
@@ -1270,16 +1609,21 @@ mod python_bindings {
         // Read the program here when given a path (see nc_to_rows).
         let input = source_text(input, input_is_path)?;
         let inputs = start_inputs(definitions, variables.as_ref(), start.as_ref())?;
-        let (batch_receiver, result_receiver, events_receiver, handle) = spawn_batch_stream(
-            input,
-            batch_size,
-            inputs,
+        let options = run_options(
+            py,
             axis_identifiers,
             extra_axes,
             iteration_limit,
-            disable_forward_fill,
             axis_index_map,
             allow_undefined_variables,
+        )?;
+        let (batch_receiver, events_receiver, run) = batch_stream(
+            py,
+            input,
+            batch_size,
+            inputs,
+            options,
+            disable_forward_fill,
             flatten_tolerance,
             include_line_numbers,
             include_variables,
@@ -1295,23 +1639,67 @@ mod python_bindings {
             include_undeclared_names,
             allow_undeclared_assignments,
             comment_rows,
+            include_block_ids,
         )?;
 
-        Ok(NcBatchIterator {
-            batches: Some(Mutex::new(batch_receiver)),
-            external: external_variables,
-            result: Some(Mutex::new(result_receiver)),
-            // Only hold the events receiver when recording; otherwise leave it
-            // `None` so `.variable_events` stays `None`.
-            events: if include_variables {
-                Some(Mutex::new(events_receiver))
-            } else {
-                None
-            },
-            handle: Some(handle),
-            state: None,
-            variable_events: None,
-        })
+        // Only hold the events receiver when recording; otherwise leave it
+        // `None` so `.variable_events` stays `None`.
+        let events = include_variables.then_some(events_receiver);
+        NcBatchIterator::new(batch_receiver, external_variables, events, run)
+    }
+
+    /// Test entry point, private to the package's own tests: a real row or
+    /// batch iterator whose run interprets `program` and then fails to end
+    /// with a result. `end` is "panic_str", "panic_string", "panic_other" or
+    /// "no_result". It needs an explicit call, so no setting of the process
+    /// can make a normal run fail.
+    #[pyfunction]
+    fn _test_stream_failure(py: Python<'_>, stream: &str, program: String, end: &str) -> PyResult<Py<PyAny>> {
+        let fail: fn(bool) -> Result<FinalState, ParsingError> = match end {
+            "panic_str" => |_| panic!("test panic with a str payload"),
+            "panic_string" => |completed| panic!("test panic after the rows, run completed: {completed}"),
+            "panic_other" => |_| std::panic::panic_any(42_u8),
+            "no_result" => |_| Err(ParsingError::StreamClosed),
+            _ => return Err(PyValueError::new_err(format!("unknown end {end:?}"))),
+        };
+        let failing = |run: Run| -> Run { Box::new(move || fail(run().is_ok())) };
+        let input = SourceText::from(program);
+        let inputs = start_inputs(None, None, None)?;
+        let options = run_options(py, None, None, 10_000, None, false)?;
+        match stream {
+            "rows" => {
+                let (rows, run) = row_stream(input, inputs, options, None, true);
+                Ok(Py::new(py, NcRowIterator::new(rows, failing(run), true, false)?)?.into_any())
+            }
+            "batches" => {
+                let (batches, _events, run) = batch_stream(
+                    py,
+                    input,
+                    1,
+                    inputs,
+                    options,
+                    false,
+                    None,
+                    false,
+                    false,
+                    HashMap::new(),
+                    None,
+                    HashMap::new(),
+                    Vec::new(),
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                )?;
+                Ok(Py::new(py, NcBatchIterator::new(batches, None, None, failing(run))?)?.into_any())
+            }
+            _ => Err(PyValueError::new_err(format!("unknown stream {stream:?}"))),
+        }
     }
 
     /// Define the Python module
@@ -1319,9 +1707,29 @@ mod python_bindings {
     pub fn nc_gcode_interpreter(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(nc_to_rows, m)?)?;
         m.add_function(wrap_pyfunction!(nc_to_batches, m)?)?;
+        m.add_function(wrap_pyfunction!(_test_stream_failure, m)?)?;
         m.add_class::<NcRowIterator>()?;
         m.add_class::<NcBatchIterator>()?;
+        m.add_function(wrap_pyfunction!(nc_source_map, m)?)?;
+        m.add_class::<SourceMapSource>()?;
+        m.add_class::<SourceMapBatches>()?;
+        let block_kinds: Vec<&str> = crate::source_map::BlockKind::ALL
+            .iter()
+            .map(|kind| kind.name())
+            .collect();
+        m.add("SOURCE_MAP_BLOCK_KINDS", block_kinds)?;
+        let word_kinds: Vec<&str> = crate::source_map::WordKind::ALL
+            .iter()
+            .map(|kind| kind.name())
+            .collect();
+        m.add("SOURCE_MAP_WORD_KINDS", word_kinds)?;
         m.add("NcError", m.py().get_type::<NcError>())?;
+        // The Python layer orders and lists the per-axis settings from the table, not by hand.
+        m.add("AXIS_SETTING_COMMANDS", crate::axis_settings::commands())?;
+        m.add(
+            "AXIS_SETTING_STATE_KEYS",
+            AxisSetting::ALL.map(|setting| setting.spec().state_key).to_vec(),
+        )?;
         Ok(())
     }
 }

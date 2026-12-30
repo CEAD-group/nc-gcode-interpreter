@@ -18,13 +18,13 @@
 //! beside the recursive path and can be diffed against it on the golden corpus.
 
 use super::{
-    evaluate_condition, evaluate_expression, get_error_context, interpret_assignment, interpret_block_number,
-    interpret_case, interpret_definition, interpret_frame_op, interpret_goto, interpret_if_goto, interpret_statement,
-    reject_second_call, resolve_jump, scan_jump_targets, BlockFlow,
+    check_block, evaluate_condition, evaluate_expression, get_error_context, initialize_for_counter,
+    interpret_block_number, interpret_case, interpret_definition, interpret_frame_op, interpret_goto,
+    interpret_if_goto, interpret_statement, resolve_jump, scan_jump_targets, BlockFlow,
 };
-use crate::errors::ParsingError;
+use crate::errors::{Cause, ParsingError, RunError};
 use crate::output::OutputRows as Output;
-use crate::state::State;
+use crate::state::{PassCounter, State};
 use crate::types::Pair;
 use crate::types::{Rule, Value};
 use std::collections::HashMap;
@@ -48,9 +48,14 @@ struct Frame<'i> {
     targets: HashMap<String, Vec<usize>>,
     /// The instruction pointer within this scope.
     index: usize,
-    /// Backward-jump cycle counter (bounded by `iteration_limit`), per scope —
-    /// mirrors `run_blocks`' local `jumps_taken`.
-    jumps_taken: usize,
+    /// Backward jumps of the current pass over this scope, as in `run_blocks`.
+    backward_jumps: PassCounter,
+    /// Body passes of this loop entry; unused by a straight scope.
+    passes: PassCounter,
+    /// Line of the statement that opened the scope, where a loop limit is reported.
+    line_no: usize,
+    /// A synchronized action on the closer line, refused when the scope ends there.
+    closer_action: Option<Pair<'i, Rule>>,
     kind: FrameKind<'i>,
 }
 
@@ -61,14 +66,12 @@ enum FrameKind<'i> {
     Straight,
     While {
         cond: Pair<'i, Rule>,
-        count: usize,
     },
-    Loop {
-        count: usize,
-    },
+    Loop,
     Repeat {
         cond: Pair<'i, Rule>,
-        count: usize,
+        /// The `until_line`, until the first pass has reached and checked it.
+        closer: Option<Pair<'i, Rule>>,
     },
     For {
         var: String,
@@ -109,7 +112,7 @@ impl<'i> Vm<'i> {
     /// Start a VM at the top of `blocks` (registers the root scope's jump
     /// targets with `state`, like `interpret_blocks`).
     pub(crate) fn new(blocks: Pair<'i, Rule>, state: &mut State) -> Self {
-        let root = new_frame(collect_blocks(blocks), FrameKind::Straight, state);
+        let root = new_frame(collect_blocks(blocks), FrameKind::Straight, 0, state);
         Vm { stack: vec![root] }
     }
 
@@ -121,7 +124,7 @@ impl<'i> Vm<'i> {
         output: &mut Output,
         state: &mut State,
         stop_at_rows: Option<usize>,
-    ) -> Result<Outcome, ParsingError> {
+    ) -> Result<Outcome, RunError> {
         while let Some(top) = self.stack.last() {
             if top.index >= top.blocks.len() {
                 // End of this scope: loop back, or pop to the enclosing scope.
@@ -157,7 +160,7 @@ impl<'i> Vm<'i> {
 /// Drop-in replacement for `interpret_blocks` at the top level: interpret the
 /// program to completion with the explicit-stack VM. An unresolvable jump
 /// becomes a `JumpTargetNotFound` error (as in the recursive path).
-pub(crate) fn run(blocks: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
+pub(crate) fn run(blocks: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut vm = Vm::new(blocks, state);
     match vm.step_until(output, state, None)? {
         Outcome::Done(flow) => Ok(flow),
@@ -173,7 +176,7 @@ fn collect_blocks(blocks: Pair<Rule>) -> Vec<Pair<Rule>> {
 
 /// Build a frame and register its jump targets with `State` (mirrors
 /// `interpret_blocks`' `seen_jump_targets.extend` + `jump_scopes.push`).
-fn new_frame<'i>(blocks: Vec<Pair<'i, Rule>>, kind: FrameKind<'i>, state: &mut State) -> Frame<'i> {
+fn new_frame<'i>(blocks: Vec<Pair<'i, Rule>>, kind: FrameKind<'i>, line_no: usize, state: &mut State) -> Frame<'i> {
     let targets = scan_jump_targets(&blocks);
     state.seen_jump_targets.extend(targets.keys().cloned());
     state.jump_scopes.push(targets.keys().cloned().collect());
@@ -181,7 +184,10 @@ fn new_frame<'i>(blocks: Vec<Pair<'i, Rule>>, kind: FrameKind<'i>, state: &mut S
         blocks,
         targets,
         index: 0,
-        jumps_taken: 0,
+        backward_jumps: PassCounter::default(),
+        passes: PassCounter::default(),
+        line_no,
+        closer_action: None,
         kind,
     }
 }
@@ -202,11 +208,16 @@ fn pop_frame(stack: &mut Vec<Frame>, state: &mut State) {
 /// the control block that spawned it — the recursive walker does this when
 /// `interpret_block(control_block)` returns `Continue` and `run_blocks` does
 /// `index += 1`. Without the advance the parent re-executes the control forever.
-fn pop_and_advance(stack: &mut Vec<Frame>, state: &mut State) {
-    pop_frame(stack, state);
+fn pop_and_advance(stack: &mut Vec<Frame>, state: &mut State) -> Result<(), RunError> {
+    let ended = stack.pop();
+    state.jump_scopes.pop();
+    if let Some(action) = ended.and_then(|frame| frame.closer_action) {
+        return Err(super::closer_action_error(&action, state));
+    }
     if let Some(parent) = stack.last_mut() {
         parent.index += 1;
     }
+    Ok(())
 }
 
 fn pop_all(stack: &mut Vec<Frame>, state: &mut State) {
@@ -218,74 +229,41 @@ fn pop_all(stack: &mut Vec<Frame>, state: &mut State) {
 /// Handle reaching the end of the top scope's block list: for a loop, re-test
 /// and either restart the body (reset `index`) or pop; for a straight scope,
 /// pop. Mirrors the `while`/`loop` tails of the recursive statement fns.
-fn scope_end(stack: &mut Vec<Frame>, output: &mut Output, state: &mut State) -> Result<(), ParsingError> {
-    // We need the loop kind/state; take it out to avoid borrow conflicts.
+fn scope_end(stack: &mut Vec<Frame>, output: &mut Output, state: &mut State) -> Result<(), RunError> {
     let top = stack.last_mut().expect("scope_end called with a frame");
-    match &mut top.kind {
-        FrameKind::Straight => {
-            pop_and_advance(stack, state);
+    if matches!(top.kind, FrameKind::Straight) {
+        return pop_and_advance(stack, state);
+    }
+    if let FrameKind::Repeat { closer, .. } = &mut top.kind {
+        if let Some(closer) = closer.take() {
+            super::check_closer(&closer, state)?;
         }
-        FrameKind::While { cond, count } => {
-            let cond = cond.clone();
-            // `while eval() && count < limit { count += 1; body }` then
-            // `if count >= limit { Err }`. Re-test to decide restart vs exit.
-            if evaluate_condition(cond, state)? && *count < state.iteration_limit {
-                let top = stack.last_mut().unwrap();
-                if let FrameKind::While { count, .. } = &mut top.kind {
-                    *count += 1;
-                }
-                top.index = 0;
-            } else {
-                let hit_limit = *count >= state.iteration_limit;
-                pop_and_advance(stack, state);
-                if hit_limit {
-                    return Err(ParsingError::LoopLimit {
-                        limit: state.iteration_limit.to_string(),
-                    });
-                }
-            }
-        }
-        FrameKind::Loop { count } => {
-            // `loop { body; count += 1; if count >= limit { Err } }`.
-            *count += 1;
-            if *count >= state.iteration_limit {
-                let limit = state.iteration_limit.to_string();
-                pop_and_advance(stack, state);
-                return Err(ParsingError::LoopLimit { limit });
-            }
-            top.index = 0;
-        }
-        FrameKind::Repeat { cond, count } => {
-            // `loop { body; count += 1; if count >= limit { Err }; if eval() { break } }`.
-            *count += 1;
-            if *count >= state.iteration_limit {
-                let limit = state.iteration_limit.to_string();
-                pop_and_advance(stack, state);
-                return Err(ParsingError::LoopLimit { limit });
-            }
-            let cond = cond.clone();
-            if evaluate_condition(cond, state)? {
-                pop_and_advance(stack, state);
-            } else {
-                stack.last_mut().unwrap().index = 0;
-            }
-        }
+    }
+    // The pass has reached the closer line.
+    if let Some(action) = top.closer_action.take() {
+        return Err(super::closer_action_error(&action, state));
+    }
+    // Every loop kind counts the pass it just finished, as the walker does.
+    top.passes.count(state, top.line_no)?;
+    let again = match &top.kind {
+        FrameKind::Straight => unreachable!("handled above"),
+        FrameKind::Loop => true,
+        FrameKind::While { cond } => evaluate_condition(cond.clone(), state)?,
+        FrameKind::Repeat { cond, .. } => !evaluate_condition(cond.clone(), state)?,
         FrameKind::For { var, end } => {
-            // `while symbol[var] <= end { body; symbol[var] += 1; record }`.
-            let var = var.clone();
-            let end = *end;
-            let new_value = {
-                let v = state.symbol_table.get_mut(&var).expect("FOR counter exists");
-                *v += 1.0;
-                *v
-            };
-            output.record_variable_change(&var, new_value);
-            if new_value <= end {
-                stack.last_mut().unwrap().index = 0;
-            } else {
-                pop_and_advance(stack, state);
-            }
+            let counter = state.symbol_table.get_mut(var).expect("FOR counter exists");
+            *counter += 1.0;
+            let new_value = *counter;
+            output.record_variable_change(var, new_value);
+            new_value <= *end
         }
+    };
+    if again {
+        top.index = 0;
+        // The walker runs each pass as a new scope, with its own jump count.
+        top.backward_jumps = PassCounter::default();
+    } else {
+        pop_and_advance(stack, state)?;
     }
     Ok(())
 }
@@ -294,7 +272,7 @@ fn scope_end(stack: &mut Vec<Frame>, output: &mut Output, state: &mut State) -> 
 /// process each item. A structured control (`WHILE/FOR/LOOP/REPEAT/IF`) yields
 /// `Step::Enter` instead of recursing; leaf jumps (`GOTO*`, `IF..GOTO`, `CASE`)
 /// go through the reused leaf fns and yield their `BlockFlow`.
-fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State) -> Result<Step<'i>, ParsingError> {
+fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State) -> Result<Step<'i>, RunError> {
     if block.as_rule() != Rule::block {
         return Err(ParsingError::UnexpectedRule {
             rule: block.as_rule(),
@@ -302,10 +280,12 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
             line_no: block.line_col().0,
             preview: state.get_line(block.line_col().0).unwrap_or("").to_string(),
             message: format!("Expected a block, found {:?}", block.as_rule()),
-        });
+        }
+        .at_run(Cause::Internal));
     }
     let line_no = block.line_col().0;
-    reject_second_call(&block, state)?;
+    output.close_row()?;
+    let mut checked = check_block(&block, &mut None, state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
     let omit_comment = state.ext.omit_comment_rows && super::is_comment_line(&block);
@@ -321,23 +301,27 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
         match item.as_rule() {
             Rule::statement => {
                 had_statements = true;
-                if let BlockFlow::EndProgram = interpret_statement(item, output, state)? {
+                if let BlockFlow::EndProgram = interpret_statement(item, &mut checked, output, state)? {
                     flow = BlockFlow::EndProgram;
                 }
             }
             Rule::block_number => interpret_block_number(item, output),
             Rule::label_def => {}
             Rule::definition => interpret_definition(item, output, state)?,
-            Rule::frame_op => interpret_frame_op(item, state)?,
+            Rule::frame_op => interpret_frame_op(item, checked.witness(), state)?,
             Rule::comment if omit_comment => {}
             Rule::comment => {
                 let last = output.last_mut().expect("row started");
                 last.insert("comment", Value::Str(item.as_str().to_string()));
             }
             Rule::control => match exec_control(item, output, state)? {
-                ControlOutcome::Enter(frame) => return Ok(Step::Enter(frame)),
+                ControlOutcome::Enter(mut frame) => {
+                    frame.closer_action = checked.take_closer_action();
+                    return Ok(Step::Enter(frame));
+                }
                 ControlOutcome::Flow(f) => flow = f,
             },
+            Rule::synchronized_action => super::closer_action(&item, &mut checked, &flow, state)?,
             other => {
                 let (line_no, preview) = get_error_context(&item, state);
                 return Err(ParsingError::UnexpectedRule {
@@ -346,7 +330,8 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
                     line_no,
                     preview,
                     message: format!("Unexpected rule in block: {other:?}"),
-                });
+                }
+                .at_run(Cause::Internal));
             }
         }
     }
@@ -358,6 +343,9 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     // A frame block is no statement, and its comment or block number can still give a row.
     output.note_frame_change(state);
     state.end_offset_block(suppressed)?;
+    if had_statements {
+        super::run_m_function_subprograms(line_no, checked.witness(), output, state)?;
+    }
     Ok(match flow {
         BlockFlow::Continue => Step::Continue,
         BlockFlow::EndProgram => Step::EndProgram,
@@ -379,7 +367,7 @@ fn exec_control<'i>(
     control: Pair<'i, Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<ControlOutcome<'i>, ParsingError> {
+) -> Result<ControlOutcome<'i>, RunError> {
     for stmt in control.into_inner() {
         let leaf = match stmt.as_rule() {
             Rule::while_statement => return enter_while(stmt, output, state),
@@ -407,7 +395,8 @@ fn exec_control<'i>(
                     line_no,
                     preview,
                     message: format!("Unexpected control rule: {other:?}"),
-                });
+                }
+                .at_run(Cause::Internal));
             }
         };
         // First non-Continue leaf jump wins (matches interpret_control).
@@ -423,12 +412,13 @@ fn enter_while<'i>(
     stmt: Pair<'i, Rule>,
     _output: &mut Output,
     state: &mut State,
-) -> Result<ControlOutcome<'i>, ParsingError> {
-    let mut pairs = stmt.into_inner();
+) -> Result<ControlOutcome<'i>, RunError> {
+    let line_no = stmt.line_col().0;
+    let mut pairs = super::structure_parts(stmt).into_iter();
     let cond = pairs.next().expect("while: condition");
     let body = pairs.next().expect("while: body blocks");
-    if evaluate_condition(cond.clone(), state)? && 0 < state.iteration_limit {
-        let frame = new_frame(collect_blocks(body), FrameKind::While { cond, count: 1 }, state);
+    if evaluate_condition(cond.clone(), state)? {
+        let frame = new_frame(collect_blocks(body), FrameKind::While { cond }, line_no, state);
         Ok(ControlOutcome::Enter(Box::new(frame)))
     } else {
         Ok(ControlOutcome::Flow(BlockFlow::Continue))
@@ -437,39 +427,30 @@ fn enter_while<'i>(
 
 /// `LOOP ... ENDLOOP`: unconditional; always enter the body (guarded by the
 /// iteration limit at each back-edge).
-fn enter_loop<'i>(stmt: Pair<'i, Rule>, state: &mut State) -> Result<ControlOutcome<'i>, ParsingError> {
-    let body = stmt.into_inner().next().expect("loop: body blocks");
-    let frame = new_frame(collect_blocks(body), FrameKind::Loop { count: 0 }, state);
+fn enter_loop<'i>(stmt: Pair<'i, Rule>, state: &mut State) -> Result<ControlOutcome<'i>, RunError> {
+    let line_no = stmt.line_col().0;
+    let body = super::structure_parts(stmt)
+        .into_iter()
+        .next()
+        .expect("loop: body blocks");
+    let frame = new_frame(collect_blocks(body), FrameKind::Loop, line_no, state);
     Ok(ControlOutcome::Enter(Box::new(frame)))
 }
 
 /// `FOR var = a TO b ... ENDFOR`: init the counter, evaluate the bound, enter
 /// the body iff `counter <= bound`.
-fn enter_for<'i>(
-    stmt: Pair<'i, Rule>,
-    output: &mut Output,
-    state: &mut State,
-) -> Result<ControlOutcome<'i>, ParsingError> {
-    let mut pairs = stmt.into_inner();
+fn enter_for<'i>(stmt: Pair<'i, Rule>, output: &mut Output, state: &mut State) -> Result<ControlOutcome<'i>, RunError> {
+    let line_no = stmt.line_col().0;
+    let mut pairs = super::structure_parts(stmt).into_iter();
     let assignment = pairs.next().expect("for: assignment");
-    let (assign_line_no, assign_preview) = get_error_context(&assignment, state);
-    let (var, initial) = interpret_assignment(assignment, state)?;
-    let Some(initial) = initial else {
-        return Err(ParsingError::with_context(
-            assign_line_no,
-            assign_preview,
-            "FOR statement".to_string(),
-            format!("FOR counter '{var}' cannot be initialized with a string"),
-        ));
-    };
-    output.record_variable_change(&var, initial);
+    let var = initialize_for_counter(assignment, output, state)?;
     let to_expr = pairs.next().expect("for: TO expression");
     let end = evaluate_expression(to_expr, state)?;
     let body = pairs.next().expect("for: body blocks");
 
     let current = *state.symbol_table.get(&var).expect("FOR counter set");
     if current <= end {
-        let frame = new_frame(collect_blocks(body), FrameKind::For { var, end }, state);
+        let frame = new_frame(collect_blocks(body), FrameKind::For { var, end }, line_no, state);
         Ok(ControlOutcome::Enter(Box::new(frame)))
     } else {
         Ok(ControlOutcome::Flow(BlockFlow::Continue))
@@ -481,8 +462,10 @@ fn enter_repeat<'i>(
     stmt: Pair<'i, Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<ControlOutcome<'i>, ParsingError> {
-    let mut pairs = stmt.into_inner();
+) -> Result<ControlOutcome<'i>, RunError> {
+    let line_no = stmt.line_col().0;
+    let closer = super::until_line(&stmt);
+    let mut pairs = super::structure_parts(stmt).into_iter();
     let first = pairs.next().expect("repeat: first pair");
     let (body, cond) = if first.as_rule() == Rule::comment {
         let last = output.last_mut().expect("row started");
@@ -494,17 +477,14 @@ fn enter_repeat<'i>(
         let cond = pairs.next().expect("repeat: condition");
         (first, cond)
     };
-    let frame = new_frame(collect_blocks(body), FrameKind::Repeat { cond, count: 0 }, state);
+    let frame = new_frame(collect_blocks(body), FrameKind::Repeat { cond, closer }, line_no, state);
     Ok(ControlOutcome::Enter(Box::new(frame)))
 }
 
 /// `IF cond ... [ELSE ...] ENDIF`: enter the taken branch as a straight scope.
-fn enter_if<'i>(
-    stmt: Pair<'i, Rule>,
-    output: &mut Output,
-    state: &mut State,
-) -> Result<ControlOutcome<'i>, ParsingError> {
-    let mut pairs = stmt.into_inner();
+fn enter_if<'i>(stmt: Pair<'i, Rule>, output: &mut Output, state: &mut State) -> Result<ControlOutcome<'i>, RunError> {
+    let line_no = stmt.line_col().0;
+    let mut pairs = super::structure_parts(stmt).into_iter();
     let condition = pairs.next().expect("if: condition");
     // Optional comment between the condition and the true block.
     let mut next = pairs.next().expect("if: true block or comment");
@@ -523,7 +503,7 @@ fn enter_if<'i>(
     };
     match taken {
         Some(blocks) => {
-            let frame = new_frame(collect_blocks(blocks), FrameKind::Straight, state);
+            let frame = new_frame(collect_blocks(blocks), FrameKind::Straight, line_no, state);
             Ok(ControlOutcome::Enter(Box::new(frame)))
         }
         None => Ok(ControlOutcome::Flow(BlockFlow::Continue)),
@@ -538,17 +518,12 @@ fn resolve_across_stack(
     stack: &mut Vec<Frame>,
     request: super::JumpRequest,
     state: &mut State,
-) -> Result<(), ParsingError> {
+) -> Result<(), RunError> {
     loop {
         let top = stack.last_mut().expect("stack non-empty during jump");
         if let Some(dest) = resolve_jump(&top.targets, top.index, &request) {
             if dest <= top.index {
-                top.jumps_taken += 1;
-                if top.jumps_taken >= state.iteration_limit {
-                    return Err(ParsingError::LoopLimit {
-                        limit: state.iteration_limit.to_string(),
-                    });
-                }
+                top.backward_jumps.count(state, request.line_no())?;
             }
             top.index = dest;
             return Ok(());
@@ -572,12 +547,7 @@ mod resume_tests {
     use crate::types::NCParser;
     use pest::Parser;
 
-    fn axes() -> Vec<String> {
-        ["N", "X", "Y", "Z", "A", "B", "C", "D", "E", "F", "S"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    }
+    const AXES: [&str; 11] = ["N", "X", "Y", "Z", "A", "B", "C", "D", "E", "F", "S"];
 
     fn parse_blocks(input: &str) -> Pair<'_, Rule> {
         let file = NCParser::parse(Rule::file, input).expect("parse").next().expect("file");
@@ -585,7 +555,7 @@ mod resume_tests {
     }
 
     fn fresh_state(input: &str) -> State {
-        let mut s = State::new(axes(), 100_000, None, false);
+        let mut s = State::new(crate::interpreter::RunOptions::for_test(&AXES, 100_000));
         s.set_input(input);
         s
     }

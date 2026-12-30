@@ -7,7 +7,8 @@
 //! wrapper turns it into a polars DataFrame, and the CLI writes CSV directly
 //! with the `csv` crate.
 
-use crate::errors::ParsingError;
+use crate::axis_settings::AxisSetting;
+use crate::errors::{Cause, ParsingError, RunError};
 use crate::frame::FrameKind;
 use crate::modal_groups::{MODAL_G_GROUPS, NON_MODAL_G_GROUPS};
 use crate::state::BLOCK_ADDRESSES;
@@ -146,6 +147,9 @@ impl CellMap {
 #[derive(Debug, Default, Clone)]
 pub struct Row {
     pub line_no: usize,
+    /// The source-map id of the row's line (#163), when the run numbers its
+    /// blocks: the line of the innermost subprogram for a row inside a call.
+    pub block_id: Option<u32>,
     /// Column keys are interned `&'static str` (see `intern_column`): the hot
     /// per-block output path allocates no heap String per cell key.
     pub cells: CellMap,
@@ -156,6 +160,17 @@ pub struct Row {
     pub variable_changes: Vec<(String, f64)>,
     /// Frame changes first seen at this block (`include_frame_events`).
     pub frame_events: Vec<FrameEvent>,
+}
+
+/// The call the rows are produced in.
+#[derive(Debug, Clone)]
+pub(crate) struct CallContext {
+    /// The main-program line of the outermost call.
+    pub call_line: usize,
+    /// The call path, `OUTER/INNER`.
+    pub path: String,
+    /// The `block_id` of line 1 of the innermost subprogram, in a numbered run.
+    pub first_block: Option<u32>,
 }
 
 /// One change of the programmable frame, as it rides on a row to the sink.
@@ -177,6 +192,7 @@ impl Row {
     #[inline]
     pub fn reset_for_reuse(&mut self) {
         self.line_no = 0;
+        self.block_id = None;
         self.cells.clear();
         self.variable_changes.clear();
         self.frame_events.clear();
@@ -346,7 +362,7 @@ impl BatchStreamSink {
     /// rows have accumulated. Variable-only rows carry no output cells and are
     /// dropped from the batch table, but their variable changes are still
     /// recorded into the sparse event log when `record_variables` is on.
-    fn accept(&mut self, mut row: Row) -> Result<Option<Row>, ParsingError> {
+    fn accept(&mut self, mut row: Row) -> Result<Option<Row>, RunError> {
         if self.record_variables {
             for (name, value) in &row.variable_changes {
                 let id = match self.name_ids.get(name) {
@@ -397,7 +413,7 @@ impl BatchStreamSink {
     /// Build and send the buffered rows as one [`Table`], threading the
     /// forward-fill carry into the next batch. A no-op when the buffer is empty
     /// (no trailing empty batch). Returns `StreamClosed` if the consumer hung up.
-    pub(crate) fn emit(&mut self) -> Result<(), ParsingError> {
+    pub(crate) fn emit(&mut self) -> Result<(), RunError> {
         if self.buffer.is_empty() {
             return Ok(());
         }
@@ -416,13 +432,13 @@ impl BatchStreamSink {
         // the buffer so the outer vector is not reallocated each batch either.
         self.buffer = rows;
         match self.send.as_mut() {
-            Some(send) => send(table).map_err(|_| ParsingError::StreamClosed),
-            None => Err(ParsingError::StreamClosed),
+            Some(send) => send(table).map_err(|_| ParsingError::StreamClosed.at_run(Cause::Stream)),
+            None => Err(ParsingError::StreamClosed.at_run(Cause::Stream)),
         }
     }
 
     /// Send the trailing batch and the variable events, then release the channel.
-    fn close(&mut self) -> Result<(), ParsingError> {
+    fn close(&mut self) -> Result<(), RunError> {
         self.emit()?;
         self.send_events();
         self.send = None;
@@ -453,7 +469,9 @@ pub struct OutputRows {
     warned_g91: bool,
     /// Set while a subprogram runs: the main-program line of the outermost
     /// call and the call path (`OUTER/INNER`), stamped on every row.
-    call_context: Option<(usize, String)>,
+    call_context: Option<CallContext>,
+    /// Stamp each row with its `block_id` (#163).
+    number_blocks: bool,
     /// The call path and subprogram line to stamp on the row being filled.
     current_subprogram: Option<(String, usize)>,
     /// Cells from `start` (modal G groups, F) for the first row with output.
@@ -487,10 +505,30 @@ struct ModalTracker {
     tool: Option<String>,
     transformation: Option<String>,
     fgroup: Option<String>,
-    /// FGREF column and radius.
-    fgref: Vec<(&'static str, f64)>,
+    /// Per-axis setting column (`FGREF[A]`, `JERKLIM[X]`) and value.
+    axis_settings: Vec<(&'static str, f64)>,
+    /// Whether a setting still to be warned about is programmed while the G code it acts under is not active or not known.
+    inactive_setting: bool,
+    /// Columns already warned about for an active G code they do not act under, so each warns once per run.
+    inactive_warned: Vec<&'static str>,
+    /// G group columns already warned about for an unknown reset value, so each warns once per run.
+    unknown_group_warned: Vec<&'static str>,
     /// Off when F is not a configured axis: the feed is then not modelled.
     check_feed: bool,
+    /// The columns of the channel axes: a value in one of them is a motion.
+    motion_axes: Vec<&'static str>,
+}
+
+/// A per-axis setting that does not act, or may not act, in the current block.
+struct InactiveSetting<'a> {
+    column: &'static str,
+    value: f64,
+    command: &'static str,
+    /// G group column the setting depends on, and the code it acts under.
+    group: &'static str,
+    required: &'static str,
+    /// The active code of that group; `None` while the group is unset.
+    active: Option<&'a str>,
 }
 
 /// A path motion block with no feed: why, for the error message.
@@ -534,16 +572,15 @@ fn uses_path_feed(motion: &str) -> bool {
     !matches!(motion, "G0" | "G33" | "G331" | "G332" | "G34" | "G35" | "G335" | "G336")
 }
 
-/// Value cells that are not a traversing axis.
-fn is_non_motion_value(key: &str) -> bool {
-    matches!(
-        key,
-        "N" | "F" | "FZ" | "FB" | "S" | "D" | FLATTENED_COLUMN | DWELL_COLUMN | SUBPROGRAM_LINE_COLUMN
-    ) || BLOCK_ADDRESSES.contains(&key)
-        || key.starts_with(FGREF_PREFIX)
-}
-
 impl ModalTracker {
+    /// Whether a block moves: it holds a value for a channel axis. No other
+    /// numeric cell (a repeat count, a block address, a setting) counts.
+    fn moves(&self, cells: &CellMap) -> bool {
+        cells
+            .iter()
+            .any(|(key, value)| matches!(value, Value::Float(_)) && self.motion_axes.contains(key))
+    }
+
     /// Set a modal group; returns true when the code changed. Runs per row,
     /// so an unchanged group costs one lookup and one compare.
     fn set_group(&mut self, group: &'static str, code: &str) -> bool {
@@ -565,6 +602,9 @@ impl ModalTracker {
         } else if key_eq(group, "gg15_feed_type") {
             self.feed_class = feed_class(code).or(self.feed_class);
         }
+        if !self.axis_settings.is_empty() {
+            self.note_inactive_settings();
+        }
         true
     }
 
@@ -575,11 +615,77 @@ impl ModalTracker {
             .map(|(_, code)| code.as_str())
     }
 
-    fn set_fgref(&mut self, column: &'static str, radius: f64) {
-        match self.fgref.iter_mut().find(|(name, _)| key_eq(name, column)) {
-            Some((_, current)) => *current = radius,
-            None => self.fgref.push((column, radius)),
+    fn set_axis_setting(&mut self, column: &'static str, value: f64) {
+        match self.axis_settings.iter_mut().find(|(name, _)| key_eq(name, column)) {
+            Some((_, current)) => *current = value,
+            None => self.axis_settings.push((column, value)),
         }
+        self.note_inactive_settings();
+    }
+
+    /// The settings still to be warned about: a value other than the default
+    /// while the G code the setting acts under is not the active one. The
+    /// active code is `None` while the group is unset: its reset value is
+    /// machine data (MD20150), which the interpreter does not know.
+    fn inactive_settings(&self) -> impl Iterator<Item = InactiveSetting<'_>> + '_ {
+        self.axis_settings.iter().filter_map(|(column, value)| {
+            let spec = AxisSetting::of_column(column)?.0.spec();
+            let (group, required) = spec.acts_under?;
+            let active = self.group(group);
+            let warned = match active {
+                Some(_) => self.inactive_warned.contains(column),
+                None => self.unknown_group_warned.contains(&group),
+            };
+            (spec.default != Some(*value) && active != Some(required) && !warned).then_some(InactiveSetting {
+                column,
+                value: *value,
+                command: spec.command,
+                group,
+                required,
+                active,
+            })
+        })
+    }
+
+    /// Runs only when a setting or a G group changes, so `track` tests one flag per row.
+    fn note_inactive_settings(&mut self) {
+        let inactive = self.inactive_settings().next().is_some();
+        self.inactive_setting = inactive;
+    }
+
+    /// Warn about each setting a motion block runs without: once per column
+    /// under a known G code, once per G group while its reset value decides.
+    fn warn_inactive_settings(&mut self, line_no: usize) {
+        let mut columns: Vec<&'static str> = Vec::new();
+        let mut groups: Vec<&'static str> = Vec::new();
+        for setting in self.inactive_settings() {
+            let InactiveSetting {
+                column,
+                value,
+                command,
+                group,
+                required,
+                active,
+            } = setting;
+            match active {
+                Some(active) => {
+                    crate::state::emit_warning(format_args!(
+                        "Warning [line {line_no}]: {column}={value} has no effect while {active} is active, because {command} acts only under {required}; the value stays in its column"
+                    ));
+                    columns.push(column);
+                }
+                None if !groups.contains(&group) => {
+                    crate::state::emit_warning(format_args!(
+                        "Warning [line {line_no}]: {column}={value} acts only under {required}, and the program has not programmed a G code of {group} yet, so its effect depends on the reset value of that G group; state the reset value in start[\"g_groups\"][\"{group}\"]"
+                    ));
+                    groups.push(group);
+                }
+                None => {}
+            }
+        }
+        self.inactive_warned.extend(columns);
+        self.unknown_group_warned.extend(groups);
+        self.inactive_setting = false;
     }
 
     fn set_text(slot: &mut Option<String>, text: &str) {
@@ -590,7 +696,7 @@ impl ModalTracker {
 
     /// Track one flushed row and check its feed: a block that traverses a
     /// path needs a feed programmed for the active feed type (alarm 10860).
-    fn track(&mut self, cells: &CellMap) -> Result<(), TrackError> {
+    fn track(&mut self, cells: &CellMap, line_no: usize) -> Result<(), TrackError> {
         if cells.is_empty() {
             return Ok(());
         }
@@ -628,7 +734,7 @@ impl ModalTracker {
                 Value::Float(value) if key_eq(key, "F") => feed = Some(*value),
                 Value::Float(_) if key_eq(key, "FZ") => tooth_feed = true,
                 Value::Float(_) if key_eq(key, "FB") => block_feed = true,
-                Value::Float(radius) if key.starts_with(FGREF_PREFIX) => self.set_fgref(key, *radius),
+                Value::Float(value) if AxisSetting::of_column(key).is_some() => self.set_axis_setting(key, *value),
                 _ => {}
             }
         }
@@ -651,13 +757,11 @@ impl ModalTracker {
             self.feed_deleted_by = None;
         }
         // Axis cells are only looked at when they can matter.
-        let moves = |cells: &CellMap| {
-            cells
-                .iter()
-                .any(|(key, value)| matches!(value, Value::Float(_)) && !is_non_motion_value(key))
-        };
-        if dwell && moves(cells) {
+        if dwell && self.moves(cells) {
             return Err(TrackError::DwellNotAlone);
+        }
+        if self.inactive_setting && self.moves(cells) {
+            self.warn_inactive_settings(line_no);
         }
         // FZ is a feed per tooth, so it only stands in for F under a revolutional feed.
         let tooth = self.tooth_feed && self.feed_class.is_none_or(|class| class == FeedClass::PerRevolution);
@@ -669,7 +773,7 @@ impl ModalTracker {
             && !no_feed_motion
             && !dwell
             && !preset
-            && moves(cells);
+            && self.moves(cells);
         if missing {
             return Err(TrackError::MissingFeed(MissingFeed {
                 motion: if tapping {
@@ -695,6 +799,7 @@ impl OutputRows {
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
+            number_blocks: false,
             current_subprogram: None,
             seed: Vec::new(),
             modal: ModalTracker::default(),
@@ -714,6 +819,7 @@ impl OutputRows {
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
+            number_blocks: false,
             current_subprogram: None,
             seed: Vec::new(),
             modal: ModalTracker::default(),
@@ -801,6 +907,7 @@ impl OutputRows {
             flattened: Vec::new(),
             warned_g91: false,
             call_context: None,
+            number_blocks: false,
             current_subprogram: None,
             seed: Vec::new(),
             modal: ModalTracker::default(),
@@ -831,13 +938,24 @@ impl OutputRows {
         }
     }
 
+    /// Stamp every row with the `block_id` of its line (#163); the batch
+    /// sinks put it in the `block_id` column.
+    pub(crate) fn number_blocks(&mut self) {
+        self.number_blocks = true;
+        match &mut self.sink {
+            RowSink::Batch(sink) => sink.builder.emit_block_ids = true,
+            RowSink::SharedBatch(sink) => sink.lock().expect("batch sink mutex poisoned").builder.emit_block_ids = true,
+            RowSink::Collect(_) | RowSink::Stream(_) => {}
+        }
+    }
+
     /// Set or clear the subprogram stamp for the rows started from here on,
     /// returning the previous one.
-    pub(crate) fn set_call_context(&mut self, context: Option<(usize, String)>) -> Option<(usize, String)> {
+    pub(crate) fn set_call_context(&mut self, context: Option<CallContext>) -> Option<CallContext> {
         std::mem::replace(&mut self.call_context, context)
     }
 
-    pub(crate) fn call_context(&self) -> Option<&(usize, String)> {
+    pub(crate) fn call_context(&self) -> Option<&CallContext> {
         self.call_context.as_ref()
     }
 
@@ -885,7 +1003,7 @@ impl OutputRows {
         );
     }
 
-    pub fn finish_block_frame(&mut self, state: &mut crate::state::State, line_no: usize) -> Result<(), ParsingError> {
+    pub fn finish_block_frame(&mut self, state: &mut crate::state::State, line_no: usize) -> Result<(), RunError> {
         self.arc_frame = state.finish_block_frame(&mut self.current.cells, line_no, self.flattener.is_some())?;
         Ok(())
     }
@@ -929,6 +1047,7 @@ impl OutputRows {
                 flattened: Vec::new(),
                 warned_g91: self.warned_g91,
                 call_context: self.call_context.clone(),
+                number_blocks: self.number_blocks,
                 current_subprogram: self.current_subprogram.clone(),
                 seed: self.seed.clone(),
                 modal: self.modal.clone(),
@@ -956,11 +1075,13 @@ impl OutputRows {
     /// is installed, and returning an emptied row the sink no longer needs
     /// (batch path) so the caller can reuse its allocation as the next
     /// `current`. `None` when nothing is available to recycle.
-    fn deliver(&mut self, row: Row) -> Result<Option<Row>, ParsingError> {
+    fn deliver(&mut self, row: Row) -> Result<Option<Row>, RunError> {
         if let Some(mut flattener) = self.flattener.take() {
             let mut flattened = std::mem::take(&mut self.flattened);
             if let Some(frame) = self.arc_frame.take() {
-                flattener.push_framed_arc(row, &mut flattened, frame)?;
+                flattener
+                    .push_framed_arc(row, &mut flattened, frame)
+                    .map_err(|error| error.at_run(Cause::Modal))?;
             } else {
                 flattener.push(row, &mut flattened);
             }
@@ -992,7 +1113,7 @@ impl OutputRows {
 
     /// Route a finished row to the sink: collected, streamed row-at-a-time, or
     /// fed to the worker-side batch producer.
-    fn deliver_to_sink(&mut self, row: Row) -> Result<Option<Row>, ParsingError> {
+    fn deliver_to_sink(&mut self, row: Row) -> Result<Option<Row>, RunError> {
         match &mut self.sink {
             RowSink::Collect(rows) => {
                 rows.push(row);
@@ -1000,13 +1121,21 @@ impl OutputRows {
             }
             // The receiver hung up: the consumer stopped iterating. Abort
             // interpretation instead of running the rest of the program.
-            RowSink::Stream(sender) => sender.send(row).map(|_| None).map_err(|_| ParsingError::StreamClosed),
+            RowSink::Stream(sender) => sender
+                .send(row)
+                .map(|_| None)
+                .map_err(|_| ParsingError::StreamClosed.at_run(Cause::Stream)),
             RowSink::Batch(sink) => sink.accept(row),
             RowSink::SharedBatch(sink) => sink.lock().expect("batch sink mutex poisoned").accept(row),
         }
     }
 
-    fn flush(&mut self) -> Result<(), ParsingError> {
+    /// End the row of the previous block, so that its error precedes one of the next block.
+    pub(crate) fn close_row(&mut self) -> Result<(), RunError> {
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Result<(), RunError> {
         if self.current.cells.is_empty()
             && self.current.variable_changes.is_empty()
             && self.current.frame_events.is_empty()
@@ -1023,8 +1152,13 @@ impl OutputRows {
         }
         rekey_g4_dwell(&mut row);
         // Track before seeding: seeded values are start state, not words of this block.
-        if let Err(error) = self.modal.track(&row.cells) {
-            return Err(self.track_error(&row, error));
+        if let Err(error) = self.modal.track(&row.cells, row.line_no) {
+            let cause = match error {
+                TrackError::MissingFeed(_) => Cause::Modal,
+                // Which words are axis words is the machine's.
+                TrackError::DwellNotAlone => Cause::Machine,
+            };
+            return Err(self.track_error(&row, error).at_run(cause));
         }
         if !self.seed.is_empty() && !row.cells.is_empty() {
             for (key, value) in self.seed.drain(..) {
@@ -1055,17 +1189,31 @@ impl OutputRows {
     }
 
     /// Begin the row for the block at `line_no`, flushing the previous row.
-    pub fn start_row(&mut self, line_no: usize) -> Result<(), ParsingError> {
+    pub fn start_row(&mut self, line_no: usize) -> Result<(), RunError> {
         self.flush()?;
-        match &self.call_context {
-            Some((call_line, name)) => {
-                self.current.line_no = *call_line;
-                self.current_subprogram = Some((name.clone(), line_no));
+        let first_block = match &self.call_context {
+            Some(context) => {
+                self.current.line_no = context.call_line;
+                self.current_subprogram = Some((context.path.clone(), line_no));
+                context.first_block
             }
             None => {
                 self.current.line_no = line_no;
                 self.current_subprogram = None;
+                Some(0)
             }
+        };
+        if self.number_blocks {
+            // Never a null id: a source without a number is a defect of the run setup.
+            let id = first_block
+                .zip(line_no.checked_sub(1))
+                .and_then(|(first, index)| u32::try_from(index).ok()?.checked_add(first));
+            self.current.block_id = Some(id.ok_or_else(|| {
+                ParsingError::ParseError {
+                    message: format!("internal error: line {line_no} of the running source has no block id"),
+                }
+                .at_run(Cause::Internal)
+            })?);
         }
         Ok(())
     }
@@ -1094,7 +1242,9 @@ impl OutputRows {
                 Value::Str(text) if *key == "T" => self.modal.tool = Some(text.clone()),
                 Value::Str(text) if *key == TRANSFORMATION_COLUMN => self.modal.transformation = Some(text.clone()),
                 Value::Str(text) if *key == FGROUP_COLUMN => self.modal.fgroup = Some(text.clone()),
-                Value::Float(radius) if key.starts_with(FGREF_PREFIX) => self.modal.set_fgref(key, *radius),
+                Value::Float(value) if AxisSetting::of_column(key).is_some() => {
+                    self.modal.set_axis_setting(key, *value)
+                }
                 Value::Str(code) => {
                     self.modal.set_group(key, code);
                 }
@@ -1106,10 +1256,13 @@ impl OutputRows {
     }
 
     /// The program text, for the line shown in errors raised at flush time,
-    /// and whether to check the feed (only when F is a configured axis).
-    pub(crate) fn set_source(&mut self, source: crate::interpreter::SourceText, check_feed: bool) {
+    /// and what the modal checks take from the configured axes: the columns
+    /// of the channel axes, and whether F is an axis (only then is the feed
+    /// checked).
+    pub(crate) fn set_source(&mut self, source: crate::interpreter::SourceText, state: &crate::state::State) {
         self.source = Some(source);
-        self.modal.check_feed = check_feed;
+        self.modal.check_feed = state.is_axis("F");
+        self.modal.motion_axes = state.channel_axis_columns();
     }
 
     fn track_error(&self, row: &Row, error: TrackError) -> ParsingError {
@@ -1154,7 +1307,7 @@ impl OutputRows {
 
     /// As [`OutputRows::finish`], storing the modal state of the last row in
     /// `state` for the final state.
-    pub(crate) fn finish_into(mut self, state: &mut crate::state::State) -> Result<Vec<Row>, ParsingError> {
+    pub(crate) fn finish_into(mut self, state: &mut crate::state::State) -> Result<Vec<Row>, RunError> {
         self.flush()?;
         // A run that ends on a suppressing block, or without any block, still owes its last
         // frame. It follows the last row, so that row is flushed first.
@@ -1171,19 +1324,19 @@ impl OutputRows {
         state.tool = self.modal.tool.clone();
         state.transformation = self.modal.transformation.clone();
         state.fgroup = self.modal.fgroup.clone();
-        let mut fgref: Vec<(String, f64)> = self
-            .modal
-            .fgref
-            .iter()
-            .map(|(column, radius)| {
-                let axis = column
-                    .strip_prefix(FGREF_PREFIX)
-                    .and_then(|rest| rest.strip_suffix(']'));
-                (axis.unwrap_or(column).to_string(), *radius)
-            })
-            .collect();
-        fgref.sort_by(|a, b| a.0.cmp(&b.0));
-        state.fgref = fgref;
+        for setting in AxisSetting::ALL {
+            let mut values: Vec<(String, f64)> = self
+                .modal
+                .axis_settings
+                .iter()
+                .filter_map(|(column, value)| match AxisSetting::of_column(column) {
+                    Some((of, axis)) if of == setting => Some((axis.to_string(), *value)),
+                    _ => None,
+                })
+                .collect();
+            values.sort_by(|a, b| a.0.cmp(&b.0));
+            state.axis_settings[setting] = values;
+        }
         let (rows, frame_events) = self.finish_with_events()?;
         if state.ext.include_frame_events {
             state.frame_events = frame_events;
@@ -1194,12 +1347,12 @@ impl OutputRows {
     /// Flush the trailing row and return the collected rows (empty when
     /// streaming).
     #[allow(dead_code)] // tests and the experiments finish without a state
-    pub fn finish(self) -> Result<Vec<Row>, ParsingError> {
+    pub fn finish(self) -> Result<Vec<Row>, RunError> {
         self.finish_with_events().map(|(rows, _)| rows)
     }
 
     /// As [`finish`](Self::finish), with the frame events a batch sink recorded.
-    fn finish_with_events(mut self) -> Result<(Vec<Row>, Option<FrameEvents>), ParsingError> {
+    fn finish_with_events(mut self) -> Result<(Vec<Row>, Option<FrameEvents>), RunError> {
         self.flush()?;
         // A program ending inside a spline still owes its buffered curve.
         if let Some(mut flattener) = self.flattener.take() {
@@ -1500,19 +1653,12 @@ fn is_dict_column(name: &str) -> bool {
 /// the axes in it.
 pub const FGROUP_COLUMN: &str = "FGROUP";
 
-/// Prefix of the per-axis reference-radius columns `FGREF[<axis>]` (manual
-/// 3.7.1). A column exists only for an axis the program sets; null before the
-/// first assignment means the control default (360 mm / 2 pi for a rotary
-/// axis, 1 mm for a linear one).
-pub const FGREF_PREFIX: &str = "FGREF[";
-
-/// Output column name of the reference radius of `axis` (uppercase).
-pub fn fgref_column(axis: &str) -> String {
-    format!("{FGREF_PREFIX}{axis}]")
-}
-
-fn is_feed_group_column(name: &str) -> bool {
-    name == FGROUP_COLUMN || name.starts_with(FGREF_PREFIX)
+/// The feed group and the per-axis setting columns (`FGREF[<axis>]`,
+/// `ACC[<axis>]`, ...), which are placed together after the axis columns. A
+/// setting column exists only for an axis the program sets; null before the
+/// first assignment means the control default.
+fn is_axis_qualifier_column(name: &str) -> bool {
+    name == FGROUP_COLUMN || AxisSetting::of_column(name).is_some()
 }
 
 /// Whether a column is forward-filled in the sanitized table: value columns
@@ -1598,6 +1744,10 @@ pub const FRAME_COLUMNS: [&str; 12] = [
 /// the batch/dataframe `include_line_numbers` flag (default off).
 pub const LINE_NO_COLUMN: &str = "line_no";
 
+/// Column with the source-map id of each row's line (#163): the main-program
+/// line, or the line of the innermost subprogram for a row inside a call.
+pub const BLOCK_ID_COLUMN: &str = "block_id";
+
 /// Canonical output-column order over the set of columns present so far:
 /// N, modal then non-modal G-group columns, the fixed axis columns, any
 /// remaining value columns (e.g. user extra axes) in alphabetical order, the
@@ -1630,7 +1780,7 @@ fn canonical_order(present: &FxSet<&'static str>) -> Vec<&'static str> {
                 && !BLOCK_ADDRESSES.contains(name)
                 && *name != FLATTENED_COLUMN
                 && *name != DWELL_COLUMN
-                && !is_feed_group_column(name)
+                && !is_axis_qualifier_column(name)
                 && !matches!(
                     *name,
                     "T" | "M"
@@ -1645,15 +1795,17 @@ fn canonical_order(present: &FxSet<&'static str>) -> Vec<&'static str> {
         .collect();
     extra.sort_unstable();
     ordered.extend(extra);
-    // The feed group and its reference radii qualify the axis columns.
+    // The feed group, its reference radii and the dynamics percentages qualify the axis columns.
     push_if_present(intern_column(FGROUP_COLUMN), &mut ordered);
-    let mut radii: Vec<&'static str> = present
-        .iter()
-        .copied()
-        .filter(|name| name.starts_with(FGREF_PREFIX))
-        .collect();
-    radii.sort_unstable();
-    ordered.extend(radii);
+    for setting in AxisSetting::ALL {
+        let mut columns: Vec<&'static str> = present
+            .iter()
+            .copied()
+            .filter(|name| AxisSetting::of_column(name).is_some_and(|(of, _)| of == setting))
+            .collect();
+        columns.sort_unstable();
+        ordered.extend(columns);
+    }
     // Block addresses (spline PW/SD/PL) come after the axes.
     for &name in BLOCK_ADDRESSES {
         push_if_present(name, &mut ordered);
@@ -1685,6 +1837,8 @@ pub struct BatchBuilder {
     disable_forward_fill: bool,
     /// Prepend the `line_no` source-line column to every batch (opt-in).
     emit_line_no: bool,
+    /// Put the rows' `block_id` after `line_no` (opt-in).
+    pub(crate) emit_block_ids: bool,
     /// Columns seen in any batch so far, in canonical order. Grows monotonically
     /// so a column, once emitted, stays in every later batch (forward-filled or
     /// null), which is what lets the batches concatenate back to the whole
@@ -1703,6 +1857,7 @@ impl BatchBuilder {
         BatchBuilder {
             disable_forward_fill,
             emit_line_no: false,
+            emit_block_ids: false,
             columns: Vec::new(),
             fill: FxMap::default(),
             slots: FxMap::default(),
@@ -1714,6 +1869,12 @@ impl BatchBuilder {
     /// existing Rust callers.
     pub fn with_line_numbers(mut self, emit_line_no: bool) -> Self {
         self.emit_line_no = emit_line_no;
+        self
+    }
+
+    /// Opt into the `block_id` column (default off), filled from [`Row::block_id`].
+    pub fn with_block_ids(mut self, emit_block_ids: bool) -> Self {
+        self.emit_block_ids = emit_block_ids;
         self
     }
 
@@ -1733,7 +1894,7 @@ impl BatchBuilder {
         self.build(
             rows.iter()
                 .filter(|r| !r.cells.is_empty())
-                .map(|r| (r.line_no, BatchCells::Shared(&r.cells)))
+                .map(|r| (r.line_no, r.block_id, BatchCells::Shared(&r.cells)))
                 .collect(),
         )
     }
@@ -1744,12 +1905,12 @@ impl BatchBuilder {
         self.build(
             rows.iter_mut()
                 .filter(|r| !r.cells.is_empty())
-                .map(|r| (r.line_no, BatchCells::Owned(&mut r.cells)))
+                .map(|r| (r.line_no, r.block_id, BatchCells::Owned(&mut r.cells)))
                 .collect(),
         )
     }
 
-    fn build(&mut self, mut kept: Vec<(usize, BatchCells)>) -> Table {
+    fn build(&mut self, mut kept: Vec<(usize, Option<u32>, BatchCells)>) -> Table {
         let height = kept.len();
         // One typed builder per known column, each pre-filled with `height`
         // nulls. A column first seen in this batch gets a builder appended and
@@ -1761,7 +1922,7 @@ impl BatchBuilder {
         // builder. Interning does not guarantee one instance per name, so a
         // key instance not seen before is matched by content once.
         let slots = &mut self.slots;
-        for (row_index, (_, cells)) in kept.iter_mut().enumerate() {
+        for (row_index, (_, _, cells)) in kept.iter_mut().enumerate() {
             cells.for_each(|key, value| {
                 let instance = (key.as_ptr() as usize, key.len());
                 let position = match slots.get(&instance) {
@@ -1797,11 +1958,22 @@ impl BatchBuilder {
         // value per kept row, never null and never forward-filled. It is not a
         // cell key, so it stays out of `self.columns` / `canonical_order` and is
         // simply prepended. Default off keeps the output schema unchanged.
-        let extra = usize::from(self.emit_line_no);
+        let extra = usize::from(self.emit_line_no) + usize::from(self.emit_block_ids);
         let mut columns: Vec<(String, Column)> = Vec::with_capacity(self.columns.len() + extra);
         if self.emit_line_no {
-            let line_no_column = Column::Int(kept.iter().map(|&(line_no, _)| Some(line_no as i64)).collect());
+            let line_no_column = Column::Int(kept.iter().map(|&(line_no, _, _)| Some(line_no as i64)).collect());
             columns.push((LINE_NO_COLUMN.to_string(), line_no_column));
+        }
+        if self.emit_block_ids {
+            let block_ids = kept
+                .iter()
+                .map(|(_, block_id, _)| {
+                    Some(i64::from(
+                        block_id.expect("start_row numbers every row of a numbered run"),
+                    ))
+                })
+                .collect();
+            columns.push((BLOCK_ID_COLUMN.to_string(), Column::Int(block_ids)));
         }
         for (&name, builder) in self.columns.iter().zip(builders) {
             let mut column = builder.into_column();
@@ -1928,7 +2100,11 @@ impl Table {
     /// batch over all rows.
     pub fn from_rows(rows: &[Row], disable_forward_fill: bool) -> Table {
         // The whole-file / CLI path never emits line_no (opt-in, default off).
-        BatchBuilder::new(disable_forward_fill).build_batch(rows)
+        // The rows of a numbered run all carry their block id.
+        let numbered = rows.first().is_some_and(|row| row.block_id.is_some());
+        BatchBuilder::new(disable_forward_fill)
+            .with_block_ids(numbered)
+            .build_batch(rows)
     }
 
     pub fn height(&self) -> usize {
@@ -2010,6 +2186,7 @@ mod tests {
             .map(|i| {
                 let mut row = Row {
                     line_no: i + 1,
+                    block_id: None,
                     ..Row::default()
                 };
                 if i != 2 {
@@ -2054,6 +2231,7 @@ mod tests {
             .map(|i| {
                 let mut row = Row {
                     line_no: i + 1,
+                    block_id: None,
                     ..Row::default()
                 };
                 row.cells.insert(intern_column("X"), Value::Float(i as f64));
