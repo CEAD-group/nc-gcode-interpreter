@@ -743,6 +743,54 @@ mod tests {
         assert!(error.is_ok(), "an unmapped M6 stays a plain M code");
     }
 
+    /// A scope keeps the acceptance of the block check for the later passes
+    /// over a block. Checking the block on every pass must give the same
+    /// rows and the same error, at every call level.
+    #[test]
+    fn a_kept_acceptance_is_what_the_check_answers_on_every_pass() {
+        let cycle = "PROC TOOLCHANGE\nR80=0\nWHILE R80<2\nM6\nG1 F100 Z=R80\nR80=R80+1\nENDWHILE\n";
+        let fixed = [
+            "FOR R90=1 TO 3\nR1=R1+SIN(R90)*2 X=R1\nG1 F100 Y=R90\nSTR=\"a\"<<R90\nENDFOR\n",
+            "FOR R90=1 TO 3\nT1 M6\nFOO(R90)\nM6\nENDFOR\n",
+            "R90=0\nWHILE R90<3\nR91=0\nREPEAT\nR91=R91+1 X=R91\nIF R91>1\nBAR\nELSE\nM6\nENDIF\nUNTIL R91>2\nR90=R90+1\nENDWHILE\n",
+            "R90=0\nAGAIN: R90=R90+1 X=SIN(R90)\nM6\nIF R90<3 GOTOB AGAIN\nLOOP\nR90=R90+1\nIF R90>6 GOTOF DONE\nENDLOOP\nDONE: M30\n",
+            // The second pass reaches a block that the first pass skipped.
+            "FOR R90=1 TO 3\nIF R90<2 GOTOF SKIP\nR1=NOFUNCTION(1)\nSKIP: X=R90\nENDFOR\n",
+            "FOR R90=1 TO 3\nIF R90>1\nACC=5\nENDIF\nX=R90\nENDFOR\n",
+            "FOR R90=1 TO 2\nFOR R91=1 TO 2\nX=R91 M6\nENDFOR ID=1 DO M8\nENDFOR\n",
+        ];
+        let soup = crate::source_map::tests::soup_lines(4_000, 0xD6E8_FEB8_6659_FD93);
+        let lines = crate::source_map::tests::fixture_lines();
+        let looped = lines
+            .iter()
+            .copied()
+            .chain(soup.iter().map(String::as_str))
+            .map(|line| format!("FOR R90=1 TO 3\nG1 F100 X=R90\n{line}\nENDFOR\n"));
+        let (mut passed, mut refused) = (0, 0);
+        for body in fixed.iter().map(|program| program.to_string()).chain(looped) {
+            // The body runs as the main program and one level down, where no M function is replaced.
+            let foo = format!("PROC FOO(REAL P)\n{body}");
+            let bar = format!("PROC BAR\nM6\n{body}");
+            let subprograms = [("TOOLCHANGE", cycle), ("FOO", foo.as_str()), ("BAR", bar.as_str())];
+            for program in [body.as_str(), "FOO(1)\nFOO(2)\n", "FOR R95=1 TO 2\nBAR\nM6\nENDFOR\n"] {
+                let run_once = |every_pass: bool| {
+                    crate::block_check::CHECK_EVERY_PASS.with(|flag| flag.set(every_pass));
+                    let result = run(program, &subprograms).map(|(table, _)| format!("{:?}", table.columns));
+                    crate::block_check::CHECK_EVERY_PASS.with(|flag| flag.set(false));
+                    result
+                };
+                let kept = run_once(false);
+                assert_eq!(kept, run_once(true), "{program:?} with {body:?}");
+                match kept {
+                    Ok(_) => passed += 1,
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+        // Both outcomes are common, so the comparison covers rows and errors.
+        assert!(passed > 500 && refused > 500, "{passed} passed, {refused} refused");
+    }
+
     struct Recorder {
         log: Arc<Mutex<Vec<String>>>,
         input: f64,

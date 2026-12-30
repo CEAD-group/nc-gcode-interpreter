@@ -72,9 +72,30 @@ fn source_start(pair: &Pair<Rule>) -> usize {
     pair.as_str().as_ptr() as usize
 }
 
+/// Proof that [`check_block`] accepted a block and found nothing to hand the
+/// executor: no call and no action on a closer line. The check reads the
+/// block and the registry only, so the answer holds for every later pass
+/// over the block while the registry is the same.
+#[derive(Clone, Copy)]
+pub(crate) struct Accepted(());
+
 impl<'i> CheckedBlock<'i> {
     pub(crate) fn witness(&self) -> Checked {
         self.witness
+    }
+
+    /// The acceptance a scope may keep for its later passes over the block.
+    pub(crate) fn accepted(&self) -> Option<Accepted> {
+        (self.calls.as_slice().is_empty() && self.closer_action.is_none()).then_some(Accepted(()))
+    }
+
+    /// What the check answers again for a block with a kept acceptance.
+    pub(crate) fn again(_: Accepted) -> Self {
+        Self {
+            witness: Checked(()),
+            calls: Vec::new().into_iter(),
+            closer_action: None,
+        }
     }
 
     /// The classification of `call`, which must be the next call word of the
@@ -107,6 +128,21 @@ fn may_skip(cannot_apply: bool) -> bool {
 thread_local! {
     /// Set by a test to make [`may_skip`] skip nothing on this thread.
     pub(crate) static READ_EVERYTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The acceptance a scope kept for a block, which stands for the check. A test checks every pass and compares.
+pub(crate) fn kept(accepted: Option<Accepted>) -> Option<Accepted> {
+    #[cfg(test)]
+    if CHECK_EVERY_PASS.with(|flag| flag.get()) {
+        return None;
+    }
+    accepted
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test to make [`kept`] keep nothing on this thread.
+    pub(crate) static CHECK_EVERY_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The most M functions one block holds: the row has five M cells.

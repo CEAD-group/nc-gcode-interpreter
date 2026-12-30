@@ -1,6 +1,6 @@
 use crate::axis_settings::AxisSetting;
 use crate::block_check::{
-    lone_primary, CallTarget, Checked, CheckedBlock, ClassifiedCall, FunctionKind, GeometryFamily, Written,
+    lone_primary, Accepted, CallTarget, Checked, CheckedBlock, ClassifiedCall, FunctionKind, GeometryFamily, Written,
 };
 use crate::errors::{Cause, Origin, ParsingError, RunError};
 use crate::frame::{self, Matrix3};
@@ -1523,11 +1523,24 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
 }
 
 /// Refuse `block` when the static block check refuses it, located in the running source.
-pub(crate) fn check_block<'i>(block: &Pair<'i, Rule>, state: &State) -> Result<CheckedBlock<'i>, RunError> {
-    with_registry(state, |registry| {
-        crate::block_check::check_block(block, registry, &|pair| get_error_context(pair, state))
-    })
-    .map_err(ParsingError::in_text)
+/// `accepted` is the acceptance the block's scope keeps for it, which a later pass reads.
+pub(crate) fn check_block<'i>(
+    block: &Pair<'i, Rule>,
+    accepted: &mut Option<Accepted>,
+    state: &State,
+) -> Result<CheckedBlock<'i>, RunError> {
+    let check = || {
+        with_registry(state, |registry| {
+            crate::block_check::check_block(block, registry, &|pair| get_error_context(pair, state))
+        })
+    };
+    if let Some(accepted) = crate::block_check::kept(*accepted) {
+        debug_assert!(check().is_ok_and(|checked| checked.accepted().is_some()));
+        return Ok(CheckedBlock::again(accepted));
+    }
+    let checked = check().map_err(ParsingError::in_text)?;
+    *accepted = checked.accepted();
+    Ok(checked)
 }
 
 /// Refuse the `until_line` of a REPEAT that the run has reached.
@@ -3196,9 +3209,10 @@ fn interpret_statement_while(
     let mut pairs = structure_parts(element).into_iter();
     let condition = pairs.next().expect("Expected a pair, got none");
     let blocks = pairs.next().expect("Expected a pair, got none");
+    let mut scope = None;
     let mut passes = PassCounter::default();
     while evaluate_condition(condition.clone(), state)? {
-        match interpret_blocks(blocks.clone(), output, state)? {
+        match run_scope(&mut scope, &blocks, output, state)? {
             BlockFlow::Continue => {}
             // A jump leaves the loop (resolving in an enclosing scope), and
             // an executed end-of-program M code stops it outright.
@@ -3220,9 +3234,10 @@ fn interpret_statement_loop(
     let line_no = element.line_col().0;
     let mut pairs = structure_parts(element).into_iter();
     let blocks = pairs.next().expect("Expected a pair, got none");
+    let mut scope = None;
     let mut passes = PassCounter::default();
     loop {
-        match interpret_blocks(blocks.clone(), output, state)? {
+        match run_scope(&mut scope, &blocks, output, state)? {
             BlockFlow::Continue => {}
             other => return Ok(other),
         }
@@ -3280,6 +3295,7 @@ fn interpret_statement_for(
     let blocks = pairs.next().expect("Expected blocks, got none");
 
     // Loop control
+    let mut scope = None;
     let mut passes = PassCounter::default();
     while let Some(&current_value) = state.symbol_table.get(&variable_name) {
         if current_value > end_value {
@@ -3287,7 +3303,7 @@ fn interpret_statement_for(
         }
 
         // Parse and execute the blocks
-        match interpret_blocks(blocks.clone(), output, state)? {
+        match run_scope(&mut scope, &blocks, output, state)? {
             BlockFlow::Continue => {}
             // A jump leaves the loop (resolving in an enclosing scope), and
             // an executed end-of-program M code stops it outright.
@@ -3368,9 +3384,10 @@ fn interpret_statement_repeat_until(
         }
     }
     let condition = pairs.next().expect("Expected condition, got none");
+    let mut scope = None;
     let mut passes = PassCounter::default();
     loop {
-        match interpret_blocks(blocks.clone(), output, state)? {
+        match run_scope(&mut scope, &blocks, output, state)? {
             BlockFlow::Continue => {}
             // A jump leaves the loop (resolving in an enclosing scope), and
             // an executed end-of-program M code stops it outright.
@@ -4210,8 +4227,10 @@ pub(crate) fn closer_action<'i>(
     }
 }
 
+/// Run one block. `accepted` is what the block's scope keeps of the block check, `None` at first.
 pub(crate) fn interpret_block(
     element: Pair<Rule>,
+    accepted: &mut Option<Accepted>,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -4220,7 +4239,7 @@ pub(crate) fn interpret_block(
             // Start this block's output row, flushing the previous one.
             let line_no = element.line_col().0;
             output.close_row()?;
-            let mut checked = check_block(&element, state)?;
+            let mut checked = check_block(&element, accepted, state)?;
             let suppressed = begin_offset_block(&element, state, line_no)?;
             output.start_row(line_no)?;
             let omit_comment = state.ext.omit_comment_rows && is_comment_line(&element);
@@ -4287,20 +4306,47 @@ pub(crate) fn interpret_block(
 }
 
 pub fn interpret_blocks(blocks: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
+    run_scope(&mut None, &blocks, output, state)
+}
+
+/// The blocks of one scope, the labels and block numbers its jumps resolve
+/// against, and the acceptances of the block check. The check reads the
+/// block and the names of the run, which a call level does not change, so a
+/// scope asks it once for a block that every pass of a loop runs.
+struct Scope<'i> {
+    blocks: Vec<Pair<'i, Rule>>,
+    targets: HashMap<String, Vec<usize>>,
+    accepted: Vec<Option<Accepted>>,
+}
+
+/// Run the blocks of `blocks` once. A loop hands every pass the same
+/// `scope`, which the first pass fills.
+fn run_scope<'i>(
+    scope: &mut Option<Scope<'i>>,
+    blocks: &Pair<'i, Rule>,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     if blocks.as_rule() != Rule::blocks {
         return Err(annotate_error(
-            &blocks,
+            blocks,
             "blocks interpretation",
             format!("Expected blocks, found {:?}", blocks.as_rule()),
             state,
         )
         .at_run(Cause::Internal));
     }
-    let block_pairs: Vec<Pair<Rule>> = blocks.into_inner().collect();
-    let targets = scan_jump_targets(&block_pairs);
-    state.seen_jump_targets.extend(targets.keys().cloned());
-    state.jump_scopes.push(targets.keys().cloned().collect());
-    let result = run_blocks(&block_pairs, &targets, output, state);
+    let scope = scope.get_or_insert_with(|| {
+        let blocks: Vec<Pair<Rule>> = blocks.clone().into_inner().collect();
+        Scope {
+            targets: scan_jump_targets(&blocks),
+            accepted: vec![None; blocks.len()],
+            blocks,
+        }
+    });
+    state.seen_jump_targets.extend(scope.targets.keys().cloned());
+    state.jump_scopes.push(scope.targets.keys().cloned().collect());
+    let result = run_blocks(scope, output, state);
     state.jump_scopes.pop();
     result
 }
@@ -4309,19 +4355,14 @@ pub fn interpret_blocks(blocks: Pair<Rule>, output: &mut Output, state: &mut Sta
 /// scope's own labels and block numbers. A jump that cannot be resolved here
 /// is handed to the enclosing scope (that is how a jump leaves an IF body or
 /// a LOOP); the outermost caller turns an unresolved jump into an error.
-fn run_blocks(
-    block_pairs: &[Pair<Rule>],
-    targets: &HashMap<String, Vec<usize>>,
-    output: &mut Output,
-    state: &mut State,
-) -> Result<BlockFlow, RunError> {
+fn run_blocks(scope: &mut Scope, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
     let mut index = 0;
     let mut backward_jumps = PassCounter::default();
-    while index < block_pairs.len() {
-        match interpret_block(block_pairs[index].clone(), output, state)? {
+    while index < scope.blocks.len() {
+        match interpret_block(scope.blocks[index].clone(), &mut scope.accepted[index], output, state)? {
             BlockFlow::Continue => index += 1,
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
-            BlockFlow::Jump(request) => match resolve_jump(targets, index, &request) {
+            BlockFlow::Jump(request) => match resolve_jump(&scope.targets, index, &request) {
                 Some(destination) => {
                     // Only backward jumps can form cycles; forward jumps
                     // strictly advance and are fine in any number.

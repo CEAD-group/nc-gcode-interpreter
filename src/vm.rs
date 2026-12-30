@@ -285,7 +285,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     }
     let line_no = block.line_col().0;
     output.close_row()?;
-    let mut checked = check_block(&block, state)?;
+    let mut checked = check_block(&block, &mut None, state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
     let omit_comment = state.ext.omit_comment_rows && super::is_comment_line(&block);
