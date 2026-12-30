@@ -746,40 +746,22 @@ fn execute_decoded(
                     }
                     None => *factor,
                 };
-                // IC(): new LOCAL coordinate = current local + increment (or the
-                // bare increment, with a warning, if never set) - exactly
-                // interpret_axis_increment. The lookup name is the resolved key
-                // (uppercased interned name for axes/blocks, as-written for
-                // variables), matching the pre-interning normalize_key behavior.
-                let increment_local = |state: &mut State, name: &str, value: f64| -> f64 {
+                // IC() adds to the local value under the resolved key (uppercased for axes and blocks).
+                let increment_local = |state: &mut State, name: &str, value: f64| -> Result<f64, RunError> {
                     if !*incremental {
-                        return value;
+                        return Ok(value);
                     }
-                    match state.get_axis_local(name) {
-                        Some(local) => local + value,
-                        None => {
-                            crate::state::emit_warning(format_args!(
-                                "Warning: axis '{}' is incremented with IC() before any absolute position was set; assuming it starts at 0 (a real control would start from the actual axis position).",
-                                name
-                            ));
-                            // The flattener ramps the axis from the same assumed start.
-                            if matches!(state.resolve_output_key(name), Some((ColKind::Axis, _))) {
-                                let start = state.get_translation(name);
-                                state.assumed_starts.push((name.to_string(), start));
-                            }
-                            value
-                        }
-                    }
+                    crate::interpret_rules::incremented(state, name, value, line.line_no)
                 };
                 match state.resolve_output_key(key) {
                     Some((ColKind::Axis, skey)) => {
-                        let local_value = increment_local(state, skey, value);
+                        let local_value = increment_local(state, skey, value)?;
                         state.update_axis(skey, local_value)?;
                         let last = output.last_mut().expect("row was just pushed");
                         state.insert_machine_axis(skey, local_value, last);
                     }
                     Some((ColKind::Block | ColKind::Modal, skey)) => {
-                        let local_value = increment_local(state, skey, value);
+                        let local_value = increment_local(state, skey, value)?;
                         let last = output.last_mut().expect("row was just pushed");
                         last.insert(skey, Value::Float(local_value));
                     }
@@ -789,7 +771,7 @@ fn execute_decoded(
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
                         state.note_assignment(&key, written, line.line_no, None)?;
-                        let local_value = increment_local(state, &key, value);
+                        let local_value = increment_local(state, &key, value)?;
                         let local_value = state.typed_number(&key, local_value, line.line_no)?;
                         output.record_variable_change(&key, local_value);
                         record_tool_number(&key, local_value, output);
@@ -919,7 +901,7 @@ fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
     if *i < bytes.len() && (bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_' || bytes[*i] == b'.') {
         return None;
     }
-    line[start..*i].parse::<f64>().ok()
+    line[start..*i].parse::<f64>().ok().and_then(arith::real)
 }
 
 /// Control-flow keywords the grammar's `reserved` rule forbids as an
@@ -3344,7 +3326,7 @@ M30
     #[test]
     fn arithmetic_errors_agree_on_every_path() {
         // (program, line and a part of the message, or None for a program that must run)
-        let cases: [(&str, Option<(usize, &str)>); 30] = [
+        let cases: [(&str, Option<(usize, &str)>); 37] = [
             ("R1=0\nR3=100/R1\nG1 F100 X=R3\n", Some((2, "Division (/) by zero"))),
             ("R1=0\nG1 F100 X=100/R1\n", Some((2, "Division (/) by zero"))),
             ("G1 F100 X=1/0\n", Some((1, "Division (/) by zero"))),
@@ -3363,7 +3345,7 @@ M30
             ("R2=ACOS(2)\n", Some((1, "ACOS(2) gives no finite number"))),
             ("R2=ASIN(-2)\n", Some((1, "ASIN(-2) gives no finite number"))),
             ("R2=EXP(1000)\n", Some((1, "EXP(1000) gives no finite number"))),
-            ("R1=1EX200\nR2=POT(R1)\n", Some((2, "POT(")),),
+            ("R1=1EX200\nR2=POT(R1)\n", Some((2, "POT(1e200) gives no finite number"))),
             ("DEF INT NN\nR1=0\nNN=ROUND(100/R1)\nFOR R2=1 TO NN\nENDFOR\n", Some((3, "Division (/) by zero"))),
             ("DEF INT NN\nNN=3000000000\n", Some((2, "NN is 3000000000; an INT variable holds"))),
             ("DEF INT NN\nR1=-3EX9\nNN=R1\n", Some((3, "NN is -3000000000; an INT variable holds"))),
@@ -3371,6 +3353,18 @@ M30
             ("DEF INT LIST[3]\nLIST[1]=1EX10\n", Some((2, "LIST[1] is 10000000000; an INT variable holds"))),
             ("DEF INT LIST[3]=SET(1, 1EX10, 3)\n", Some((1, "LIST[1] is 10000000000; an INT variable holds"))),
             ("DEF INT LIST[3]\nLIST[0]=REP(-1EX10)\n", Some((2, "LIST[0] is -10000000000; an INT variable holds"))),
+            // A literal outside the REAL range, also where the decoder reads the line.
+            ("R1=1EX400\nG1 F1 X=R1\n", Some((1, "the number 1EX400 is no finite number"))),
+            ("G1 F1 X1EX400\n", Some((1, "the number 1EX400 is no finite number"))),
+            ("G1 F1\nX=1EX999\n", Some((2, "the number 1EX999 is no finite number"))),
+            ("G1 F1\nX=-1EX999 Y1\n", Some((2, "the number 1EX999 is no finite number"))),
+            ("R1=NUMBER(\"1EX999\")\nG1 F1 X=R1\n", Some((1, "the string is not a valid number"))),
+            ("G1 F1 X=1EX308\nX=IC(1EX308)\n", Some((2, "Addition (+) gives no finite number"))),
+            // The increment of a FOR counter is an assignment to it.
+            (
+                "DEF INT KK\nFOR KK=2147483647 TO 2147483647\nG1 F1 X1\nENDFOR\nG1 Y=KK\n",
+                Some((2, "KK is 2147483648; an INT variable holds")),
+            ),
             // An INT rounds like ROUND, and the limits of its range are values.
             (
                 "DEF INT NN=2.5, MM\nDEF INT LIST[2]=SET(0.4, -1.5)\nMM=2147483647.4\nG1 F1 X=NN Y=LIST[0] Z=LIST[1]\nNN=-2147483648\nX=NN+MM\n",
@@ -3426,7 +3420,7 @@ M30
     /// The values an INT stores: rounded like ROUND, on both line paths.
     #[test]
     fn an_int_stores_the_rounded_value() {
-        let program = "DEF INT NN=2.5, MM\nDEF REAL RR\nMM=-2.5\nRR=2.5\nNN=7.4\nDEF INT LIST[2]=SET(0.5, 1.4)\nLIST[1]=LIST[1]+0.6\n";
+        let program = "DEF INT NN=2.5, MM, AA=-0.4\nDEF REAL RR\nMM=-2.5\nRR=2.5\nNN=7.4\nDEF INT LIST[2]=SET(0.5, 1.4)\nLIST[1]=LIST[1]+0.6\n";
         assert_paths_agree(program, false);
         let _guard = env_lock();
         for stage1 in [false, true] {
@@ -3443,6 +3437,7 @@ M30
                 [7.0, -3.0, 2.5, 1.0, 2.0],
                 "stage1={stage1}"
             );
+            assert!(value("AA") == 0.0 && value("AA").is_sign_positive(), "stage1={stage1}");
         }
     }
 

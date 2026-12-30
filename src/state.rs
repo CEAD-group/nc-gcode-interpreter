@@ -111,6 +111,17 @@ pub enum VarType {
 }
 
 impl VarType {
+    /// The name of the type in the NC language.
+    pub fn name(self) -> &'static str {
+        match self {
+            VarType::Int => "INT",
+            VarType::Real => "REAL",
+            VarType::Bool => "BOOL",
+            VarType::Char => "CHAR",
+            VarType::Str(_) => "STRING",
+        }
+    }
+
     /// The type of a grammar `data_type` such as `INT` or `STRING[13]`.
     pub fn from_data_type(text: &str) -> Self {
         let upper = text.to_uppercase();
@@ -474,12 +485,21 @@ impl State {
 
     /// Store `value` in the numeric variable `key` and return what it holds:
     /// an INT rounds the value, and one outside its range is a run error on
-    /// `line_no` (manual 4.1.1.12, alarm 14096).
+    /// `line_no` (manual 4.1.1.16, alarm 14096).
     #[inline]
     pub fn store_number(&mut self, key: String, value: f64, line_no: usize) -> Result<f64, RunError> {
         let value = self.typed_number(&key, value, line_no)?;
         self.symbol_table.insert(key, value);
         Ok(value)
+    }
+
+    /// The type of the variable `key`: its declaration, or REAL for a name
+    /// without one (an R parameter, an input, a name an assignment made).
+    pub fn declared_type(&self, key: &str) -> VarType {
+        self.var_types
+            .get(crate::subprogram::base_name(key))
+            .copied()
+            .unwrap_or(VarType::Real)
     }
 
     /// The value the numeric variable `key` holds when it is assigned `value`.
@@ -489,8 +509,8 @@ impl State {
         if self.var_types.is_empty() {
             return Ok(value);
         }
-        match self.var_types.get(crate::subprogram::base_name(key)) {
-            Some(VarType::Int) => crate::arith::to_int(value).ok_or_else(|| self.int_range_error(key, value, line_no)),
+        match self.declared_type(key) {
+            VarType::Int => crate::arith::to_int(value).ok_or_else(|| self.int_range_error(key, value, line_no)),
             _ => Ok(value),
         }
     }

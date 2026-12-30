@@ -280,11 +280,20 @@ released to PyPI.
   - An assignment to a variable declared `INT` (a `DEF INT` with or without
     an initialiser, an element of an INT array, `SET` and `REP`, an INT
     `PROC` parameter) stores the value rounded like `ROUND`, as the implicit
-    type conversion of the control does (manual 4.1.1.12). Before, the
+    type conversion of the control does (manual 4.1.1.16). Before, the
     variable kept the fraction. A value outside -2147483648 to 2147483647
     is a `value_out_of_range` error. So `NN=ROUND(100/R1)` with a divisor
     that is 0 or close to it fails on that line, and no longer gives a
     `FOR R2=1 TO NN` that runs to the loop limit.
+  - The increment of a FOR counter is such an assignment, and `IC()` adds
+    under the same rule as `+`.
+  - A number written outside the REAL range (`1EX400`, as a literal or an
+    axis word) is the same `arithmetic` error. `NUMBER("1EX400")` fails and
+    `ISNUMBER("1EX400")` is FALSE.
+  - A `VAR` parameter takes a variable of precisely its own type (alarm
+    12330): `VAR INT` with a REAL variable or an R parameter, or `VAR REAL`
+    with an INT variable, is an error of the call. A name without a
+    declaration is REAL.
   - The declared type of a variable belongs to its program level, like its
     value: a `DEF INT` in a subprogram does not type a variable of the same
     name in the caller.

@@ -233,8 +233,7 @@ pub(crate) const ORIENTATION_FRAME_COMMANDS: &[&str] = &[
 fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     let inner_pair = primary.into_inner().next().expect("Error");
     match inner_pair.as_rule() {
-        Rule::value => parse_value_literal(inner_pair.as_str())
-            .ok_or_else(|| invalid_literal(&inner_pair, state).at_run(Cause::Internal)),
+        Rule::value => literal_value(&inner_pair, state),
         Rule::variable => {
             let (line_no, preview) = get_error_context(&inner_pair, state);
             if let Some((name, indices)) = external_target(&inner_pair, state)? {
@@ -1251,7 +1250,7 @@ fn run_subprogram_pass(
         state.declare_local(&param.name);
         state.var_types.insert(param.name.clone(), param.declared);
         match value {
-            // A parameter transfer converts like an assignment (manual 4.1.1.12).
+            // A parameter transfer converts like an assignment (manual 4.1.1.16).
             BoundValue::Number(v) | BoundValue::NumberRef(_, v) => {
                 state.store_number(param.name.clone(), *v, call_line)?;
             }
@@ -1404,6 +1403,18 @@ fn bind_reference(
     };
 
     let key: String = argument.as_str().split_whitespace().collect::<String>().to_uppercase();
+    // A VAR parameter and its argument are of precisely the same type (alarm 12330).
+    let passed = state.declared_type(&key);
+    if std::mem::discriminant(&passed) != std::mem::discriminant(&param.declared)
+        && (state.symbol_table.contains_key(&key) || state.var_types.contains_key(&key))
+    {
+        return Err(call_error(format!(
+            "'{key}' passed for VAR parameter {} is of type {}, and the parameter of type {}; a VAR parameter takes a variable of its own type (alarm 12330)",
+            param.name,
+            passed.name(),
+            param.declared.name()
+        )));
+    }
     let value = if param.is_array {
         let prefix = format!("{key}[");
         let elements: Vec<(String, f64)> = state
@@ -1866,8 +1877,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
         (Rule::variable_single_char, Rule::value) => {
             // Uppercase: the rule matches case-insensitively (x100 == X100).
             let key = variable_pair.as_str().to_uppercase();
-            let value = parse_value_literal(expression_pair.as_str())
-                .ok_or_else(|| invalid_literal(&expression_pair, state).at_run(Cause::Internal))?;
+            let value = literal_value(&expression_pair, state)?;
             (key, value)
         }
         (Rule::variable, Rule::axis_increment) => {
@@ -2173,6 +2183,13 @@ fn format_nc_concat_number(n: f64) -> String {
 
 /// Parse the lexeme of a `value` literal. Rust's float parser wants `E` where
 /// SINUMERIK writes `EX`; the plain form is tried first to keep it cheap.
+/// The number of a `value` literal, or the run error of one no REAL holds (`1EX400`).
+fn literal_value(literal: &Pair<Rule>, state: &State) -> Result<f64, RunError> {
+    let text = literal.as_str().trim();
+    let value = parse_value_literal(text).ok_or_else(|| invalid_literal(literal, state).at_run(Cause::Internal))?;
+    arith::real(value).ok_or_else(|| arithmetic_error(literal, arith::literal_fault(text), state))
+}
+
 fn parse_value_literal(lexeme: &str) -> Option<f64> {
     lexeme
         .parse::<f64>()
@@ -2188,7 +2205,12 @@ fn parse_nc_number(s: &str) -> Option<f64> {
     if t.is_empty() {
         return None;
     }
-    t.to_uppercase().replace("EX", "E").parse::<f64>().ok()
+    // A text outside the REAL range is no number: ISNUMBER is FALSE and NUMBER fails.
+    t.to_uppercase()
+        .replace("EX", "E")
+        .parse::<f64>()
+        .ok()
+        .and_then(arith::real)
 }
 
 /// String-returning functions (manual 4.1.4): SPRINT and SUBSTR.
@@ -2521,20 +2543,24 @@ fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) ->
         .at_run(Cause::Internal));
     }
     let increment = evaluate_expression(inner_pair, state)?;
-    match state.get_axis_local(&key) {
-        Some(local_coord) => {
-            // Add increment to current local coordinate
-            Ok(local_coord + increment)
-        }
+    incremented(state, &key, increment, pair_clone.line_col().0)
+}
+
+/// The local value of `key` after `IC(increment)`: the current value plus the
+/// increment, or the increment alone, with a warning, when nothing set the value.
+pub(crate) fn incremented(state: &mut State, key: &str, increment: f64, line_no: usize) -> Result<f64, RunError> {
+    match state.get_axis_local(key) {
+        Some(local) => arith::apply(Op::Add, local, increment)
+            .map_err(|fault| arithmetic_error_at(line_no, state.line_preview(line_no), fault)),
         None => {
             crate::state::emit_warning(format_args!(
                 "Warning: axis '{}' is incremented with IC() before any absolute position was set; assuming it starts at 0 (a real control would start from the actual axis position).",
                 key
             ));
             // The flattener ramps the axis from the same assumed start.
-            if matches!(state.resolve_output_key(&key), Some((ColKind::Axis, _))) {
-                let start = state.get_translation(&key);
-                state.assumed_starts.push((key.clone(), start));
+            if matches!(state.resolve_output_key(key), Some((ColKind::Axis, _))) {
+                let start = state.get_translation(key);
+                state.assumed_starts.push((key.to_string(), start));
             }
             Ok(increment)
         }
@@ -3277,6 +3303,24 @@ pub(crate) fn initialize_for_counter(
     })
 }
 
+/// Add 1 to the counter of a FOR loop after a pass and return the new value.
+/// It is an assignment: an INT counter converts and keeps its range.
+pub(crate) fn advance_for_counter(
+    counter: &str,
+    line_no: usize,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<f64, RunError> {
+    let current = *state.symbol_table.get(counter).expect("FOR counter exists");
+    let next = arith::apply(Op::Add, current, 1.0)
+        .map_err(|fault| arithmetic_error_at(line_no, state.line_preview(line_no), fault))?;
+    let next = state.typed_number(counter, next, line_no)?;
+    *state.symbol_table.get_mut(counter).expect("FOR counter exists") = next;
+    // Recorded on the row of the ENDFOR line, where the control increments.
+    output.record_variable_change(counter, next);
+    Ok(next)
+}
+
 fn interpret_statement_for(
     element: Pair<Rule>,
     checked: &mut CheckedBlock,
@@ -3316,20 +3360,7 @@ fn interpret_statement_for(
         // The body can set the counter back, so the passes are bounded too.
         passes.count(state, line_no)?;
 
-        // After parsing blocks, increment the loop control variable
-        // Ensure this is done in a separate scope to avoid mutable borrow conflict
-        {
-            let loop_control_value = state
-                .symbol_table
-                .get_mut(&variable_name)
-                .expect("Variable should exist");
-            *loop_control_value += 1.0; // Increment value directly
-            let new_value = *loop_control_value;
-            // Recorded on the row current at this point: the ENDFOR line,
-            // whose (otherwise empty) block is the loop body's last row -
-            // exactly where the control performs the increment.
-            output.record_variable_change(&variable_name, new_value);
-        }
+        advance_for_counter(&variable_name, line_no, output, state)?;
     }
     Ok(BlockFlow::Continue)
 }
@@ -3483,8 +3514,7 @@ fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, RunE
             Rule::case_arm => {
                 let mut arm_pairs = arm.clone().into_inner();
                 let constant_pair = arm_pairs.next().expect("case_arm starts with a value");
-                let constant = parse_value_literal(constant_pair.as_str().trim())
-                    .ok_or_else(|| invalid_literal(&constant_pair, state).at_run(Cause::Internal))?;
+                let constant = literal_value(&constant_pair, state)?;
                 if reals_equal(value, constant) {
                     let goto = arm_pairs.next().expect("case_arm contains a goto_statement");
                     return interpret_goto(goto, state);
@@ -3845,8 +3875,7 @@ fn values_without_motion(pairs: Vec<Pair<Rule>>, state: &mut State, op: &str) ->
         }
         match value.as_rule() {
             Rule::value => {
-                parse_value_literal(value.as_str())
-                    .ok_or_else(|| invalid_literal(&value, state).at_run(Cause::Internal))?;
+                literal_value(&value, state)?;
             }
             Rule::expression => {
                 evaluate_expression(value, state)?;
@@ -3902,8 +3931,7 @@ fn geometry_words(
         let value_pair = unwrap_lone_operand(inner.next().expect("assignment has a value"));
         let name = target.as_str().trim().to_uppercase();
         let value = match value_pair.as_rule() {
-            Rule::value => parse_value_literal(value_pair.as_str())
-                .ok_or_else(|| invalid_literal(&value_pair, state).at_run(Cause::Internal))?,
+            Rule::value => literal_value(&value_pair, state)?,
             Rule::expression => evaluate_expression(value_pair, state)?,
             _ => return Err(unchecked(&pair, "a frame word without a numeric value", state).at_run(Cause::Internal)),
         };

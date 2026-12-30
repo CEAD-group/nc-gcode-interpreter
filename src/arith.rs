@@ -70,8 +70,30 @@ pub(crate) fn apply(op: Op, lhs: f64, rhs: f64) -> Result<f64, Fault> {
 /// The message for a function call whose result is no finite number, such as SQRT(-1) or LN(0).
 #[cold]
 pub(crate) fn function_fault(name: &str, args: &[f64]) -> String {
-    let args: Vec<String> = args.iter().map(f64::to_string).collect();
+    let args: Vec<String> = args.iter().map(|value| show(*value)).collect();
     format!("{name}({}) gives no finite number: {RANGE}", args.join(", "))
+}
+
+/// The message for a numeric literal that no REAL holds, such as 1EX400.
+#[cold]
+pub(crate) fn literal_fault(literal: &str) -> String {
+    format!("the number {} is no finite number: {RANGE}", literal.trim())
+}
+
+/// A number read from text, when a REAL holds it: `1EX400` reads as infinity.
+#[inline]
+pub(crate) fn real(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
+
+/// A value for an error message: a very large or very small one in exponent form.
+pub(crate) fn show(value: f64) -> String {
+    let size = value.abs();
+    if value.is_finite() && size != 0.0 && !(1e-5..1e16).contains(&size) {
+        format!("{value:e}")
+    } else {
+        value.to_string()
+    }
 }
 
 /// What an INT variable holds, for the error of a value that does not fit.
@@ -79,10 +101,11 @@ pub(crate) const INT_RANGE: &str =
     "an INT variable holds a whole number from -2147483648 to 2147483647 (alarm 14096, illegal type conversion)";
 
 /// The INT a REAL converts to on an assignment or a parameter transfer: the
-/// value rounded like ROUND, or `None` outside the INT range (manual 4.1.1.12).
+/// value rounded like ROUND (manual 4.1.1.16), or `None` outside the INT range (4.1.1.12).
 #[inline]
 pub(crate) fn to_int(value: f64) -> Option<f64> {
-    let whole = value.round();
+    // Adding 0.0 turns the -0.0 that -0.4 rounds to into 0.0.
+    let whole = value.round() + 0.0;
     (f64::from(i32::MIN)..=f64::from(i32::MAX))
         .contains(&whole)
         .then_some(whole)
@@ -91,6 +114,19 @@ pub(crate) fn to_int(value: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_outside_the_real_range_is_no_number_and_messages_stay_short() {
+        assert_eq!(real(1e308), Some(1e308));
+        assert_eq!(real("1E400".parse().unwrap()), None);
+        assert_eq!(show(3000000000.0), "3000000000");
+        assert_eq!(show(-2.5), "-2.5");
+        assert_eq!(show(0.0), "0");
+        assert_eq!(show(1e200), "1e200");
+        assert_eq!(show(-1.5e-7), "-1.5e-7");
+        assert_eq!(show(f64::INFINITY), "inf");
+        assert_eq!(function_fault("POT", &[1e200]).split(' ').next(), Some("POT(1e200)"));
+    }
 
     #[test]
     fn a_zero_divisor_is_a_fault_of_all_three_divisions() {
@@ -118,6 +154,7 @@ mod tests {
         assert_eq!(to_int(2.5), Some(3.0));
         assert_eq!(to_int(2.4), Some(2.0));
         assert_eq!(to_int(-2.6), Some(-3.0));
+        assert!(to_int(-0.4).is_some_and(|zero| zero == 0.0 && zero.is_sign_positive()));
         assert_eq!(to_int(2147483647.4), Some(2147483647.0));
         assert_eq!(to_int(-2147483648.4), Some(-2147483648.0));
         assert_eq!(to_int(2147483647.5), None);

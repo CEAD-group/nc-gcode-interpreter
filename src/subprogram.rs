@@ -624,10 +624,10 @@ mod tests {
         assert_eq!(floats(&table, "Y").last(), Some(&Some(3.0)));
         assert_eq!(state.symbol_table["TOTAL"], 3.0);
 
-        let error = run("R1=0\nSTEP(3EX9, R1)\n", &[("STEP", sub)]).unwrap_err();
+        let error = run("DEF INT TOTAL\nSTEP(3EX9, TOTAL)\n", &[("STEP", sub)]).unwrap_err();
         assert!(error.contains("on line 2"), "{error}");
         assert!(error.contains("COUNT is 3000000000; an INT variable holds"), "{error}");
-        let error = run("R1=0\nSTEP(1/R1, R1)\n", &[("STEP", sub)]).unwrap_err();
+        let error = run("DEF INT TOTAL\nSTEP(1/TOTAL, TOTAL)\n", &[("STEP", sub)]).unwrap_err();
         assert!(error.contains("on line 2"), "{error}");
         assert!(error.contains("Division (/) by zero"), "{error}");
         // A fault in the body is an error of the call, with the line of the body.
@@ -635,6 +635,37 @@ mod tests {
         let error = run("R1=0\nSTEP(1, R1)\n", &[("STEP", sub)]).unwrap_err();
         assert!(error.contains("STEP"), "{error}");
         assert!(error.contains("Division (/) by zero"), "{error}");
+    }
+
+    #[test]
+    fn a_var_parameter_takes_a_variable_of_its_own_type() {
+        // Alarm 12330: no conversion for a call by reference, so the caller's value is never rewritten.
+        let sub = "PROC SUBA(VAR INT PP)\nG1 F1 X=1\nM17\n";
+        let error = run("R1=2.5\nSUBA(R1)\nG1 F1 Y=R1\n", &[("SUBA", sub)]).unwrap_err();
+        assert!(error.contains("on line 2"), "{error}");
+        assert!(
+            error.contains("'R1' passed for VAR parameter PP is of type REAL, and the parameter of type INT"),
+            "{error}"
+        );
+        let array = "PROC SUBB(VAR INT PP[2])\nG1 F1 X=PP[0]\nM17\n";
+        let error = run("DEF REAL LIST[2]=SET(1.5, 2)\nSUBB(LIST)\n", &[("SUBB", array)]).unwrap_err();
+        assert!(
+            error.contains("'LIST' passed for VAR parameter PP is of type REAL"),
+            "{error}"
+        );
+        let error = run(
+            "DEF INT COUNT=2\nSUBC(COUNT)\n",
+            &[("SUBC", "PROC SUBC(VAR REAL PP)\nM17\n")],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("is of type INT, and the parameter of type REAL"),
+            "{error}"
+        );
+        // The same type on both sides runs, for a scalar and for an array.
+        let (table, state) = run("DEF INT LIST[2]=SET(1.5, 2)\nSUBB(LIST)\n", &[("SUBB", array)]).unwrap();
+        assert_eq!(floats(&table, "X").iter().flatten().next(), Some(&2.0));
+        assert_eq!(state.symbol_table["LIST[0]"], 2.0);
     }
 
     #[test]

@@ -117,6 +117,36 @@ ERRORS = {
         2,
         f"LIST[1] is 10000000000; {INT_RANGE}",
     ),
+    "literal outside the REAL range": (
+        "R1=1EX400\nG1 F1 X=R1\n",
+        "parse_context",
+        1,
+        "the number 1EX400 is no finite number",
+    ),
+    "axis word outside the REAL range": (
+        "G1 F1 X1EX400\n",
+        "parse_context",
+        1,
+        "the number 1EX400 is no finite number",
+    ),
+    "NUMBER outside the REAL range": (
+        'R1=NUMBER("1EX999")\nG1 F1 X=R1\n',
+        "parse_context",
+        1,
+        "the string is not a valid number",
+    ),
+    "increment beyond the REAL range": (
+        "G1 F1 X=1EX308\nX=IC(1EX308)\n",
+        "parse_context",
+        2,
+        "Addition (+) gives no finite number",
+    ),
+    "INT counter of a FOR loop": (
+        "DEF INT KK\nFOR KK=2147483647 TO 2147483647\nG1 F1 X1\nENDFOR\nG1 Y=KK\n",
+        "value_out_of_range",
+        2,
+        f"KK is 2147483648; {INT_RANGE}",
+    ),
     "INT count of a loop": (
         "DEF INT NN\nR1=0.00000001\nNN=ROUND(100/R1)\nFOR R2=1 TO NN\nENDFOR\n",
         "value_out_of_range",
@@ -235,3 +265,21 @@ def test_arithmetic_errors_on_every_execution_path(stage1, vm, stream):
         assert result is not None, name
         assert result[:2] == [kind, line], name
         assert part in result[2], name
+
+
+def test_a_var_parameter_takes_a_variable_of_its_own_type():
+    subprograms = {"SUBA": "PROC SUBA(VAR INT PP)\nG1 F1 X=1\nM17\n"}
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe("R1=2.5\nSUBA(R1)\nG1 F1 Y=R1\n", subprograms=subprograms)
+    assert excinfo.value.line == 2
+    assert "is of type REAL, and the parameter of type INT" in str(excinfo.value)
+    frame, _ = nc_to_dataframe(
+        "DEF INT NN=2.5\nSUBA(NN)\nG1 F1 Y=NN\n", subprograms=subprograms
+    )
+    assert frame["Y"][-1] == 3.0
+
+
+def test_a_message_shows_a_huge_value_in_exponent_form():
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe("R1=1EX200\nR2=POT(R1)\n")
+    assert "POT(1e200) gives no finite number" in str(excinfo.value)

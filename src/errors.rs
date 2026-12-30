@@ -121,8 +121,9 @@ Value out of range on line {line_no}
 ----------------------------------------
 Line: {preview}
 
-Details: {name} is {value}; {expected}.
-"#
+Details: {name} is {}; {expected}.
+"#,
+        crate::arith::show(*.value)
     )]
     ValueOutOfRange {
         line_no: usize,
