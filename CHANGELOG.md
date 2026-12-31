@@ -273,8 +273,10 @@ released to PyPI.
   zero was refused. The rules hold on every execution path and in a
   subprogram:
   - `/`, `DIV` and `MOD` by zero, and a result of `+`, `-`, `*` or `/`
-    outside the REAL range, are a `parse_context` error with the context
-    `arithmetic` (`Division (/) by zero`). A huge finite REAL stays a value.
+    outside the REAL range, are an error of the new kind `arithmetic_error`
+    (`Division (/) by zero`). `DIV` by zero was a `parse_context` error with
+    the context `integer division` and now has this kind too. A huge finite
+    REAL stays a value.
   - A function call whose result is no finite number is the same error:
     `SQRT(-1)`, `LN(0)`, `ASIN(2)`, `ACOS(2)`, `EXP(1000)`.
   - An assignment to a variable declared `INT` (a `DEF INT` with or without
@@ -288,7 +290,7 @@ released to PyPI.
   - The increment of a FOR counter is such an assignment, and `IC()` adds
     under the same rule as `+`.
   - A number written outside the REAL range (`1EX400`, as a literal or an
-    axis word) is the same `arithmetic` error. `NUMBER("1EX400")` fails and
+    axis word) is an `arithmetic_error` too, and so is `NUMBER("1EX400")`.
     `ISNUMBER("1EX400")` is FALSE.
   - A `VAR` parameter takes a variable of precisely its own type (alarm
     12330): `VAR INT` with a REAL variable or an R parameter, or `VAR REAL`

@@ -295,6 +295,22 @@ Details: {message}
         preview: String,
         message: String,
     },
+    /// A computation without a result: a division by zero, a result or a
+    /// literal outside the REAL range (alarm 14051). Built by `arith::error`.
+    #[error(
+        r#"
+Arithmetic error on line {line_no}
+----------------------------------------
+Line: {preview}
+
+Details: {message}
+"#
+    )]
+    Arithmetic {
+        line_no: usize,
+        preview: String,
+        message: String,
+    },
     /// An error while reading one of the `definitions` files. The inner error's
     /// line is the line within that file.
     #[error("In definitions[{index}]:{error}")]
@@ -376,6 +392,7 @@ impl ParsingError {
             | Self::InvalidFunctionArity { line_no, preview, .. }
             | Self::LoopLimit { line_no, preview, .. }
             | Self::FeedNotProgrammed { line_no, preview, .. }
+            | Self::Arithmetic { line_no, preview, .. }
             // Semantic/validation errors: the offending block is known at raise
             // time, so they anchor to a line (no column) like the others above.
             | Self::UnexpectedAxis { line_no, preview, .. }
@@ -453,6 +470,7 @@ impl ParsingError {
             Self::InDefinitionFile { error, .. } => error.kind(),
             Self::InvalidInput { .. } => "invalid_input",
             Self::FeedNotProgrammed { .. } => "feed_not_programmed",
+            Self::Arithmetic { .. } => "arithmetic_error",
         }
     }
 }
@@ -806,6 +824,14 @@ mod tests {
                     actual: 2,
                 },
                 "invalid_function_arity",
+            ),
+            (
+                ParsingError::Arithmetic {
+                    line_no: 1,
+                    preview: s(),
+                    message: s(),
+                },
+                "arithmetic_error",
             ),
         ];
         for (err, expected) in &cases {

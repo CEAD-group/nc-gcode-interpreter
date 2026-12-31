@@ -400,7 +400,7 @@ fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f
     };
     // SQRT(-1), LN(0), ACOS(2), EXP(1000): no REAL holds the result.
     if !value.is_finite() {
-        return Err(arithmetic_error_at(
+        return Err(arith::error(
             line_no,
             preview,
             arith::function_fault(&func_upper, &args),
@@ -703,13 +703,7 @@ fn evaluate_multiplicative(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut St
 #[cold]
 fn arithmetic_error(at: &Pair<Rule>, fault: impl std::fmt::Display, state: &State) -> RunError {
     let (line_no, preview) = get_error_context(at, state);
-    arithmetic_error_at(line_no, preview, fault)
-}
-
-/// The run error of an arithmetic fault on a known line (alarm 14051).
-#[cold]
-pub(crate) fn arithmetic_error_at(line_no: usize, preview: String, fault: impl std::fmt::Display) -> RunError {
-    ParsingError::with_context(line_no, preview, "arithmetic".to_string(), fault.to_string()).at_run(Cause::Value)
+    arith::error(line_no, preview, fault)
 }
 
 fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> Result<f64, RunError> {
@@ -2212,12 +2206,7 @@ fn parse_nc_number(s: &str) -> Option<f64> {
     if t.is_empty() {
         return None;
     }
-    // A text outside the REAL range is no number: ISNUMBER is FALSE and NUMBER fails.
-    t.to_uppercase()
-        .replace("EX", "E")
-        .parse::<f64>()
-        .ok()
-        .and_then(arith::real)
+    t.to_uppercase().replace("EX", "E").parse::<f64>().ok()
 }
 
 /// String-returning functions (manual 4.1.4): SPRINT and SUBSTR.
@@ -2295,7 +2284,7 @@ fn evaluate_string_query_function(
         }
         "NUMBER" => {
             let s = evaluate_string(raw_args[0].clone(), state)?;
-            parse_nc_number(&s).ok_or_else(|| {
+            let value = parse_nc_number(&s).ok_or_else(|| {
                 ParsingError::with_context(
                     line_no,
                     preview.to_string(),
@@ -2303,7 +2292,9 @@ fn evaluate_string_query_function(
                     format!("NUMBER(\"{s}\"): the string is not a valid number"),
                 )
                 .at_run(Cause::Value)
-            })
+            })?;
+            // A number no REAL holds is the fault of a literal of that text.
+            arith::real(value).ok_or_else(|| arith::error(line_no, preview.to_string(), arith::literal_fault(&s)))
         }
         "STRLEN" => {
             let s = evaluate_string(raw_args[0].clone(), state)?;
@@ -2312,7 +2303,7 @@ fn evaluate_string_query_function(
         }
         "ISNUMBER" => {
             let s = evaluate_string(raw_args[0].clone(), state)?;
-            Ok(parse_nc_number(&s).is_some() as u8 as f64)
+            Ok(parse_nc_number(&s).and_then(arith::real).is_some() as u8 as f64)
         }
         _ => unreachable!("caller restricts the name set"),
     }
@@ -2558,7 +2549,7 @@ fn interpret_axis_increment(pair: Pair<Rule>, state: &mut State, key: String) ->
 pub(crate) fn incremented(state: &mut State, key: &str, increment: f64, line_no: usize) -> Result<f64, RunError> {
     match state.get_axis_local(key) {
         Some(local) => arith::apply(Op::Add, local, increment)
-            .map_err(|fault| arithmetic_error_at(line_no, state.line_preview(line_no), fault)),
+            .map_err(|fault| arith::error(line_no, state.line_preview(line_no), fault)),
         None => {
             crate::state::emit_warning(format_args!(
                 "Warning: axis '{}' is incremented with IC() before any absolute position was set; assuming it starts at 0 (a real control would start from the actual axis position).",
@@ -3320,7 +3311,7 @@ pub(crate) fn advance_for_counter(
 ) -> Result<f64, RunError> {
     let current = *state.symbol_table.get(counter).expect("FOR counter exists");
     let next = arith::apply(Op::Add, current, 1.0)
-        .map_err(|fault| arithmetic_error_at(line_no, state.line_preview(line_no), fault))?;
+        .map_err(|fault| arith::error(line_no, state.line_preview(line_no), fault))?;
     let next = state.typed_number(counter, next, line_no)?;
     *state.symbol_table.get_mut(counter).expect("FOR counter exists") = next;
     // Recorded on the row of the ENDFOR line, where the control increments.

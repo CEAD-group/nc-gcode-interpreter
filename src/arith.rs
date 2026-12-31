@@ -3,6 +3,7 @@
 //! a result outside the REAL range, and a REAL an INT cannot hold. Every
 //! execution path computes through these functions, so they refuse alike.
 
+use crate::errors::{Cause, ParsingError, RunError};
 use std::fmt;
 
 /// A binary arithmetic operator of the NC language (manual 4.1.3.1).
@@ -46,6 +47,18 @@ impl fmt::Display for Fault {
 }
 
 const RANGE: &str = "the result is outside the value range of REAL (alarm 14051, arithmetic error)";
+
+/// The run error of an arithmetic fault on `line_no`: the one place that
+/// gives it its kind, `arithmetic_error`, and its origin.
+#[cold]
+pub(crate) fn error(line_no: usize, preview: String, fault: impl fmt::Display) -> RunError {
+    ParsingError::Arithmetic {
+        line_no,
+        preview,
+        message: fault.to_string(),
+    }
+    .at_run(Cause::Value)
+}
 
 /// `lhs <op> rhs`, or the fault the control answers with alarm 14051.
 #[inline]

@@ -22,74 +22,74 @@ INT_RANGE = "an INT variable holds a whole number from -2147483648 to 2147483647
 ERRORS = {
     "division": (
         "R1=0\nR3=100/R1\nG1 F100 X=R3\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Division (/) by zero",
     ),
     "division in an axis word": (
         "R1=0\nG1 F100 X=100/R1\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Division (/) by zero",
     ),
     "constant division": (
         "G1 F100 X=1/0\n",
-        "parse_context",
+        "arithmetic_error",
         1,
         "Division (/) by zero",
     ),
     "modulo": (
         "R1=0\nR2=7 MOD R1\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Modulo division (MOD) by zero",
     ),
     "integer division": (
         "R1=0\nR2=7 DIV R1\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Integer division (DIV) by zero",
     ),
     "division in a condition": (
         "R1=0\nIF 1/R1 > 0\nG1 X1 F1\nENDIF\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Division (/) by zero",
     ),
     "overflow": (
         "R1=1EX308\nR2=R1*10\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Multiplication (*) gives no finite number",
     ),
     "root of a negative number": (
         "R1=-1\nR2=SQRT(R1)\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "SQRT(-1) gives no finite number",
     ),
     "logarithm of zero": (
         "R2=LN(0)\n",
-        "parse_context",
+        "arithmetic_error",
         1,
         "LN(0) gives no finite number",
     ),
     "arc cosine out of range": (
         "R2=ACOS(2)\n",
-        "parse_context",
+        "arithmetic_error",
         1,
         "ACOS(2) gives no finite number",
     ),
     "exponential overflow": (
         "R2=EXP(1000)\n",
-        "parse_context",
+        "arithmetic_error",
         1,
         "EXP(1000) gives no finite number",
     ),
     # A count that passes through 0 while it is typed: the assignment fails, not the loop.
     "count typed in progress": (
         "DEF INT NN\nR1=0\nNN=ROUND(100/R1)\nFOR R2=1 TO NN\nG1 X=R2 F100\nENDFOR\n",
-        "parse_context",
+        "arithmetic_error",
         3,
         "Division (/) by zero",
     ),
@@ -119,25 +119,25 @@ ERRORS = {
     ),
     "literal outside the REAL range": (
         "R1=1EX400\nG1 F1 X=R1\n",
-        "parse_context",
+        "arithmetic_error",
         1,
         "the number 1EX400 is no finite number",
     ),
     "axis word outside the REAL range": (
         "G1 F1 X1EX400\n",
-        "parse_context",
+        "arithmetic_error",
         1,
         "the number 1EX400 is no finite number",
     ),
     "NUMBER outside the REAL range": (
         'R1=NUMBER("1EX999")\nG1 F1 X=R1\n',
-        "parse_context",
+        "arithmetic_error",
         1,
-        "the string is not a valid number",
+        "the number 1EX999 is no finite number",
     ),
     "increment beyond the REAL range": (
         "G1 F1 X=1EX308\nX=IC(1EX308)\n",
-        "parse_context",
+        "arithmetic_error",
         2,
         "Addition (+) gives no finite number",
     ),
@@ -328,3 +328,22 @@ def test_a_var_argument_of_a_known_other_type_is_refused(program, passed, parame
     assert excinfo.value.line == 2
     expected = f"is of type {passed}, and the parameter of type {parameter}"
     assert expected in str(excinfo.value)
+
+
+def test_an_arithmetic_error_has_its_own_kind_and_isnumber_is_false():
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe("R1=0\nR2=7 DIV R1\n")
+    assert (excinfo.value.kind, excinfo.value.line) == ("arithmetic_error", 2)
+    assert str(excinfo.value).lstrip().startswith("Arithmetic error on line 2")
+    frame, _ = nc_to_dataframe('G1 F1 X=ISNUMBER("1EX999") Y=ISNUMBER("1EX9")\n')
+    assert (frame["X"][0], frame["Y"][0]) == (0.0, 1.0)
+
+
+def test_a_fault_in_a_subprogram_is_an_error_of_the_call():
+    # The call wraps every error of the body: its kind, with the line of the call.
+    subprograms = {"SUBD": "PROC SUBD(REAL PP)\nR2=1/PP\nM17\n"}
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe("G1 F1 X0\nSUBD(0)\n", subprograms=subprograms)
+    error = excinfo.value
+    assert (error.kind, error.line) == ("parse_context", 2)
+    assert "Division (/) by zero" in str(error)

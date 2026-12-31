@@ -736,13 +736,8 @@ fn execute_decoded(
                                 .at_run(Cause::Value));
                             }
                         };
-                        arith::apply(Op::Mul, ident_value, *factor).map_err(|fault| {
-                            crate::interpret_rules::arithmetic_error_at(
-                                line.line_no,
-                                state.line_preview(line.line_no),
-                                fault,
-                            )
-                        })?
+                        arith::apply(Op::Mul, ident_value, *factor)
+                            .map_err(|fault| arith::error(line.line_no, state.line_preview(line.line_no), fault))?
                     }
                     None => *factor,
                 };
@@ -3358,7 +3353,7 @@ M30
             ("G1 F1 X1EX400\n", Some((1, "the number 1EX400 is no finite number"))),
             ("G1 F1\nX=1EX999\n", Some((2, "the number 1EX999 is no finite number"))),
             ("G1 F1\nX=-1EX999 Y1\n", Some((2, "the number 1EX999 is no finite number"))),
-            ("R1=NUMBER(\"1EX999\")\nG1 F1 X=R1\n", Some((1, "the string is not a valid number"))),
+            ("R1=NUMBER(\"1EX999\")\nG1 F1 X=R1\n", Some((1, "the number 1EX999 is no finite number"))),
             ("G1 F1 X=1EX308\nX=IC(1EX308)\n", Some((2, "Addition (+) gives no finite number"))),
             // The increment of a FOR counter is an assignment to it.
             (
@@ -3391,7 +3386,7 @@ M30
                             let kind = if part.contains("INT variable") {
                                 "value_out_of_range"
                             } else {
-                                "parse_context"
+                                "arithmetic_error"
                             };
                             assert_eq!(error.kind(), kind, "{path}");
                         }
