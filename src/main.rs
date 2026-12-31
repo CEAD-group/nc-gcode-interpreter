@@ -6,6 +6,7 @@ use clap::{Arg, ArgAction, Command};
 use std::collections::HashMap;
 use std::io::{self};
 
+mod arith;
 mod axis_settings;
 mod block_check;
 mod block_ids;

@@ -21,6 +21,7 @@
 //! python/tests/test_stage1.py re-runs programs with the fast path
 //! disabled and asserts identical output.
 
+use crate::arith::{self, Op};
 use crate::errors::{Cause, ParsingError, RunError};
 use crate::interpret_rules::{
     canonical_block_number, insert_m_key, interpret_block, is_end_of_program_m_code, resolve_jump, scan_jump_targets,
@@ -686,9 +687,10 @@ fn execute_decoded(
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
                         state.note_assignment(&key, written, line.line_no, None)?;
-                        output.record_variable_change(&key, *value);
-                        record_tool_number(&key, *value, output);
-                        state.symbol_table.insert(key, *value);
+                        let value = state.typed_number(&key, *value, line.line_no)?;
+                        output.record_variable_change(&key, value);
+                        record_tool_number(&key, value, output);
+                        state.symbol_table.insert(key, value);
                     }
                 }
             }
@@ -734,44 +736,27 @@ fn execute_decoded(
                                 .at_run(Cause::Value));
                             }
                         };
-                        ident_value * *factor
+                        arith::apply(Op::Mul, ident_value, *factor)
+                            .map_err(|fault| arith::error(line.line_no, state.line_preview(line.line_no), fault))?
                     }
                     None => *factor,
                 };
-                // IC(): new LOCAL coordinate = current local + increment (or the
-                // bare increment, with a warning, if never set) - exactly
-                // interpret_axis_increment. The lookup name is the resolved key
-                // (uppercased interned name for axes/blocks, as-written for
-                // variables), matching the pre-interning normalize_key behavior.
-                let increment_local = |state: &mut State, name: &str, value: f64| -> f64 {
+                // IC() adds to the local value under the resolved key (uppercased for axes and blocks).
+                let increment_local = |state: &mut State, name: &str, value: f64| -> Result<f64, RunError> {
                     if !*incremental {
-                        return value;
+                        return Ok(value);
                     }
-                    match state.get_axis_local(name) {
-                        Some(local) => local + value,
-                        None => {
-                            crate::state::emit_warning(format_args!(
-                                "Warning: axis '{}' is incremented with IC() before any absolute position was set; assuming it starts at 0 (a real control would start from the actual axis position).",
-                                name
-                            ));
-                            // The flattener ramps the axis from the same assumed start.
-                            if matches!(state.resolve_output_key(name), Some((ColKind::Axis, _))) {
-                                let start = state.get_translation(name);
-                                state.assumed_starts.push((name.to_string(), start));
-                            }
-                            value
-                        }
-                    }
+                    crate::interpret_rules::incremented(state, name, value, line.line_no)
                 };
                 match state.resolve_output_key(key) {
                     Some((ColKind::Axis, skey)) => {
-                        let local_value = increment_local(state, skey, value);
+                        let local_value = increment_local(state, skey, value)?;
                         state.update_axis(skey, local_value)?;
                         let last = output.last_mut().expect("row was just pushed");
                         state.insert_machine_axis(skey, local_value, last);
                     }
                     Some((ColKind::Block | ColKind::Modal, skey)) => {
-                        let local_value = increment_local(state, skey, value);
+                        let local_value = increment_local(state, skey, value)?;
                         let last = output.last_mut().expect("row was just pushed");
                         last.insert(skey, Value::Float(local_value));
                     }
@@ -781,7 +766,8 @@ fn execute_decoded(
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
                         state.note_assignment(&key, written, line.line_no, None)?;
-                        let local_value = increment_local(state, &key, value);
+                        let local_value = increment_local(state, &key, value)?;
+                        let local_value = state.typed_number(&key, local_value, line.line_no)?;
                         output.record_variable_change(&key, local_value);
                         record_tool_number(&key, local_value, output);
                         state.symbol_table.insert(key, local_value);
@@ -910,7 +896,7 @@ fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
     if *i < bytes.len() && (bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_' || bytes[*i] == b'.') {
         return None;
     }
-    line[start..*i].parse::<f64>().ok()
+    line[start..*i].parse::<f64>().ok().and_then(arith::real)
 }
 
 /// Control-flow keywords the grammar's `reserved` rule forbids as an
@@ -1043,7 +1029,8 @@ fn decode_ic_word(line: &str, start: usize) -> Option<(Option<&str>, f64, usize)
 /// bit-for-bit (left-associative, `* /` binding tighter than `+ -`). Word
 /// operators (DIV, MOD, AND, ...), parentheses, variables and anything else
 /// stop the fold; if the fold stops mid-operator the caller's next-token scan
-/// rejects the line to the grammar.
+/// rejects the line to the grammar. An arithmetic fault (`1/0`) ends the fold
+/// with `None`, so the grammar path reports it when the block runs.
 fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
     let bytes = line.as_bytes();
     let n = bytes.len();
@@ -1083,11 +1070,11 @@ fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
             match bytes.get(*i) {
                 Some(b'*') => {
                     *i += 1;
-                    lhs *= unary(line, i, &skip_ws)?;
+                    lhs = arith::apply(Op::Mul, lhs, unary(line, i, &skip_ws)?).ok()?;
                 }
                 Some(b'/') => {
                     *i += 1;
-                    lhs /= unary(line, i, &skip_ws)?;
+                    lhs = arith::apply(Op::Div, lhs, unary(line, i, &skip_ws)?).ok()?;
                 }
                 _ => {
                     *i = mark;
@@ -1103,11 +1090,11 @@ fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
         match bytes.get(*i) {
             Some(b'+') => {
                 *i += 1;
-                lhs += multiplicative(i)?;
+                lhs = arith::apply(Op::Add, lhs, multiplicative(i)?).ok()?;
             }
             Some(b'-') => {
                 *i += 1;
-                lhs -= multiplicative(i)?;
+                lhs = arith::apply(Op::Sub, lhs, multiplicative(i)?).ok()?;
             }
             _ => {
                 *i = mark;
@@ -1638,6 +1625,19 @@ mod tests {
         // grammar); also with an undefined operand (identical errors).
         assert_paths_agree("R1=10\nX=5 DIV R1\nX=5 MOD R1", false);
         assert_paths_agree("X=5 DIV UNSET\nX1", false);
+        // a fault in a constant expression is the grammar's error, not a folded inf
+        for program in ["P_1 = 1/0", "X1\nX=5/0-1", "X1\nP_1 = 2*3/0.0", "R1=0\nX=(R1*2) Y=1/R1"] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let message = run(program, stage1, false).err().expect(program).to_string();
+                assert!(message.contains("Division (/) by zero"), "{message}");
+            }
+        }
+        // a literal the decoder stores takes the type of its variable
+        assert_paths_agree("DEF INT K\nK=2.5\nK = -0.5\nX=K", false);
+        assert_paths_agree("DEF INT K\nK=2.5\nK = 3000000000\nX=K", false);
+        assert_paths_agree("DEF INT K=4\nR1=1.25\nK=IC(R1*2)\nK=(R1*3)\nX=K", false);
     }
 
     #[test]
@@ -2453,7 +2453,7 @@ M30
             "B_XOR", "DIV", "MOD", "NOT", "TRANS", "ROT", "SCALE", "MIRROR", "RPL", "DEF", "IC(2)", "(3*R1)", "(", ")",
             "*", "+", "/", "LBL:", ";c", "G1", "M3", "R1", "_V", "SIN(30)", "E", "F100", "IF", "GOTOF", "X1=", "T",
             "\"s\"", "[", ",", "<", "x5", "n10", "SET", "$P", "G01", "g003", "M03", "+.5", "1.", "-.", "Y-2", "S1000",
-            "X=1", "FOO", "Q7", "L10", "(1)",
+            "X=1", "FOO", "Q7", "L10", "(1)", "0", "/0", "R1=1/0",
         ];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = |bound: usize| {
@@ -3313,6 +3313,126 @@ M30
                     }
                 }
             }
+        }
+    }
+
+    /// An arithmetic fault and an INT out of range stop the run on the line
+    /// that computes them, with the same error on every path (alarms 14051, 14096).
+    #[test]
+    fn arithmetic_errors_agree_on_every_path() {
+        // (program, line and a part of the message, or None for a program that must run)
+        let cases: [(&str, Option<(usize, &str)>); 37] = [
+            ("R1=0\nR3=100/R1\nG1 F100 X=R3\n", Some((2, "Division (/) by zero"))),
+            ("R1=0\nG1 F100 X=100/R1\n", Some((2, "Division (/) by zero"))),
+            ("G1 F100 X=1/0\n", Some((1, "Division (/) by zero"))),
+            ("R1=1/0\n", Some((1, "Division (/) by zero"))),
+            ("G1 F100\nX=IC(1/0)\n", Some((2, "Division (/) by zero"))),
+            ("R1=0\nR2=7 MOD R1\n", Some((2, "Modulo division (MOD) by zero"))),
+            ("R1=0\nR2=7 DIV R1\n", Some((2, "Integer division (DIV) by zero"))),
+            ("R1=0\nIF 1/R1 > 0\nG1 X1 F1\nENDIF\n", Some((2, "Division (/) by zero"))),
+            ("R1=0\nWHILE 5 MOD R1 == 0\nENDWHILE\n", Some((2, "Modulo division (MOD) by zero"))),
+            ("R1=1EX308\nR2=R1*10\n", Some((2, "Multiplication (*) gives no finite number"))),
+            ("R1=1EX308\nR2=R1+R1\n", Some((2, "Addition (+) gives no finite number"))),
+            ("R1=1EX308\nG1 F1 X=(R1*10)\n", Some((2, "Multiplication (*) gives no finite number"))),
+            ("R1=1EX308\nIF R1*10 > 5\nENDIF\n", Some((2, "Multiplication (*) gives no finite number"))),
+            ("R1=-1\nR2=SQRT(R1)\n", Some((2, "SQRT(-1) gives no finite number"))),
+            ("R2=LN(0)\n", Some((1, "LN(0) gives no finite number"))),
+            ("R2=ACOS(2)\n", Some((1, "ACOS(2) gives no finite number"))),
+            ("R2=ASIN(-2)\n", Some((1, "ASIN(-2) gives no finite number"))),
+            ("R2=EXP(1000)\n", Some((1, "EXP(1000) gives no finite number"))),
+            ("R1=1EX200\nR2=POT(R1)\n", Some((2, "POT(1e200) gives no finite number"))),
+            ("DEF INT NN\nR1=0\nNN=ROUND(100/R1)\nFOR R2=1 TO NN\nENDFOR\n", Some((3, "Division (/) by zero"))),
+            ("DEF INT NN\nNN=3000000000\n", Some((2, "NN is 3000000000; an INT variable holds"))),
+            ("DEF INT NN\nR1=-3EX9\nNN=R1\n", Some((3, "NN is -3000000000; an INT variable holds"))),
+            ("DEF INT NN=2147483648\n", Some((1, "NN is 2147483648; an INT variable holds"))),
+            ("DEF INT LIST[3]\nLIST[1]=1EX10\n", Some((2, "LIST[1] is 10000000000; an INT variable holds"))),
+            ("DEF INT LIST[3]=SET(1, 1EX10, 3)\n", Some((1, "LIST[1] is 10000000000; an INT variable holds"))),
+            ("DEF INT LIST[3]\nLIST[0]=REP(-1EX10)\n", Some((2, "LIST[0] is -10000000000; an INT variable holds"))),
+            // A literal outside the REAL range, also where the decoder reads the line.
+            ("R1=1EX400\nG1 F1 X=R1\n", Some((1, "the number 1EX400 is no finite number"))),
+            ("G1 F1 X1EX400\n", Some((1, "the number 1EX400 is no finite number"))),
+            ("G1 F1\nX=1EX999\n", Some((2, "the number 1EX999 is no finite number"))),
+            ("G1 F1\nX=-1EX999 Y1\n", Some((2, "the number 1EX999 is no finite number"))),
+            ("R1=NUMBER(\"1EX999\")\nG1 F1 X=R1\n", Some((1, "the number 1EX999 is no finite number"))),
+            ("G1 F1 X=1EX308\nX=IC(1EX308)\n", Some((2, "Addition (+) gives no finite number"))),
+            // The increment of a FOR counter is an assignment to it.
+            (
+                "DEF INT KK\nFOR KK=2147483647 TO 2147483647\nG1 F1 X1\nENDFOR\nG1 Y=KK\n",
+                Some((2, "KK is 2147483648; an INT variable holds")),
+            ),
+            // An INT rounds like ROUND, and the limits of its range are values.
+            (
+                "DEF INT NN=2.5, MM\nDEF INT LIST[2]=SET(0.4, -1.5)\nMM=2147483647.4\nG1 F1 X=NN Y=LIST[0] Z=LIST[1]\nNN=-2147483648\nX=NN+MM\n",
+                None,
+            ),
+            // A REAL keeps a huge finite value and its fraction.
+            ("DEF REAL BIG=1EX300\nBIG=BIG*1EX8\nR1=3000000000.5\nG1 F1 X=BIG Y=R1\n", None),
+            ("R1=4\nR2=7 MOD R1\nR3=7 DIV R1\nR4=7/R1\nG1 F1 X=R2 Y=R3 Z=R4\nX=TAN(90)\n", None),
+            ("R1=0\nR2=0/5+R1*0\nG1 F1 X=SQRT(0) Y=LN(1) Z=ACOS(1)\n", None),
+        ];
+        let _guard = env_lock();
+        for (program, expected) in cases {
+            let mut reference: Option<Table> = None;
+            for min_bytes in ["0", "18446744073709551615"] {
+                let _min_bytes = EnvVar::set("NC_STREAM_MIN_BYTES", min_bytes);
+                for (stage1, vm) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let path = format!("stage1={stage1} vm={vm} min_bytes={min_bytes}, program:\n{program}");
+                    match (run_limited(program, stage1, vm, 50), expected) {
+                        (Err(error), Some((line, part))) => {
+                            let location = error.location().expect("an arithmetic error has a line");
+                            assert_eq!(location.line, line, "{error} {path}");
+                            assert_eq!(location.line_text.as_deref(), program.lines().nth(line - 1), "{path}");
+                            assert!(error.details().contains(part), "{error} {path}");
+                            let kind = if part.contains("INT variable") {
+                                "value_out_of_range"
+                            } else {
+                                "arithmetic_error"
+                            };
+                            assert_eq!(error.kind(), kind, "{path}");
+                        }
+                        (Ok(table), None) => match &reference {
+                            Some(first) => assert_eq!(sorted_columns(first), sorted_columns(&table), "{path}"),
+                            None => reference = Some(table),
+                        },
+                        (Ok(_), Some(_)) => panic!("ran to the end, expected an arithmetic error: {path}"),
+                        (Err(error), None) => panic!("unexpected error {error}: {path}"),
+                    }
+                }
+            }
+            if let Some(table) = reference {
+                for (name, column) in &table.columns {
+                    if let Column::Float(values) = column {
+                        assert!(
+                            values.iter().flatten().all(|v| v.is_finite()),
+                            "column {name} of:\n{program}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The values an INT stores: rounded like ROUND, on both line paths.
+    #[test]
+    fn an_int_stores_the_rounded_value() {
+        let program = "DEF INT NN=2.5, MM, AA=-0.4\nDEF REAL RR\nMM=-2.5\nRR=2.5\nNN=7.4\nDEF INT LIST[2]=SET(0.5, 1.4)\nLIST[1]=LIST[1]+0.6\n";
+        assert_paths_agree(program, false);
+        let _guard = env_lock();
+        for stage1 in [false, true] {
+            let (_, state) = run(program, stage1, false).unwrap();
+            let value = |key: &str| state.symbol_table[key];
+            assert_eq!(
+                [
+                    value("NN"),
+                    value("MM"),
+                    value("RR"),
+                    value("LIST[0]"),
+                    value("LIST[1]")
+                ],
+                [7.0, -3.0, 2.5, 1.0, 2.0],
+                "stage1={stage1}"
+            );
+            assert!(value("AA") == 0.0 && value("AA").is_sign_positive(), "stage1={stage1}");
         }
     }
 

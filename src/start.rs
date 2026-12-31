@@ -342,7 +342,7 @@ fn is_declared(target: &str, state: &State, declared: &HashSet<String>) -> bool 
 }
 
 /// `R1`, `R[1]`: arithmetic parameters exist without a DEF.
-fn is_r_parameter(key: &str) -> bool {
+pub(crate) fn is_r_parameter(key: &str) -> bool {
     let Some(rest) = key.strip_prefix('R') else {
         return false;
     };

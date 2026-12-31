@@ -250,13 +250,7 @@ fn scope_end(stack: &mut Vec<Frame>, output: &mut Output, state: &mut State) -> 
         FrameKind::Loop => true,
         FrameKind::While { cond } => evaluate_condition(cond.clone(), state)?,
         FrameKind::Repeat { cond, .. } => !evaluate_condition(cond.clone(), state)?,
-        FrameKind::For { var, end } => {
-            let counter = state.symbol_table.get_mut(var).expect("FOR counter exists");
-            *counter += 1.0;
-            let new_value = *counter;
-            output.record_variable_change(var, new_value);
-            new_value <= *end
-        }
+        FrameKind::For { var, end } => super::advance_for_counter(var, top.line_no, output, state)? <= *end,
     };
     if again {
         top.index = 0;

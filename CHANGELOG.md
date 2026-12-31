@@ -266,6 +266,42 @@ released to PyPI.
 
 ### Fixed
 
+- An arithmetic fault stops the run on the line that computes it, as the
+  control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
+  type conversion) (#184). Before, `R3=100/R1` with `R1=0` stored `inf`, which then
+  reached the output (`X=R3`), and `MOD` by zero gave `NaN`; only `DIV` by
+  zero was refused. The rules hold on every execution path and in a
+  subprogram:
+  - `/`, `DIV` and `MOD` by zero, and a result of `+`, `-`, `*` or `/`
+    outside the REAL range, are an error of the new kind `arithmetic_error`
+    (`Division (/) by zero`). `DIV` by zero was a `parse_context` error with
+    the context `integer division` and now has this kind too. A huge finite
+    REAL stays a value.
+  - A function call whose result is no finite number is the same error:
+    `SQRT(-1)`, `LN(0)`, `ASIN(2)`, `ACOS(2)`, `EXP(1000)`.
+  - An assignment to a variable declared `INT` (a `DEF INT` with or without
+    an initialiser, an element of an INT array, `SET` and `REP`, an INT
+    `PROC` parameter) stores the value rounded like `ROUND`, as the implicit
+    type conversion of the control does (manual 4.1.1.16). Before, the
+    variable kept the fraction. A value outside -2147483648 to 2147483647
+    is a `value_out_of_range` error. So `NN=ROUND(100/R1)` with a divisor
+    that is 0 or close to it fails on that line, and no longer gives a
+    `FOR R2=1 TO NN` that runs to the loop limit.
+  - The increment of a FOR counter is such an assignment, and `IC()` adds
+    under the same rule as `+`.
+  - A number written outside the REAL range (`1EX400`, as a literal or an
+    axis word) is an `arithmetic_error` too, and so is `NUMBER("1EX400")`.
+    `ISNUMBER("1EX400")` is FALSE.
+  - A `VAR` parameter takes a variable of precisely its own type (alarm
+    12330): `VAR INT` with a REAL variable or an R parameter, or `VAR REAL`
+    with an INT variable, is an error of the call. The types are compared
+    when the run knows the type of the argument: a `DEF`, a `PROC`
+    parameter, or an R parameter, which is REAL. A variable known only by
+    its value (from `start` or `variables`, a system variable, an
+    undeclared name) is accepted.
+  - The declared type of a variable belongs to its program level, like its
+    value: a `DEF INT` in a subprogram does not type a variable of the same
+    name in the caller.
 - An M function that a subprogram replaces (`m_function_subprograms`)
   follows the rules of the control (Basic Functions 3.17.2.1, MD10716,
   alarm 14016):

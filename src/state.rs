@@ -111,6 +111,17 @@ pub enum VarType {
 }
 
 impl VarType {
+    /// The name of the type in the NC language.
+    pub fn name(self) -> &'static str {
+        match self {
+            VarType::Int => "INT",
+            VarType::Real => "REAL",
+            VarType::Bool => "BOOL",
+            VarType::Char => "CHAR",
+            VarType::Str(_) => "STRING",
+        }
+    }
+
     /// The type of a grammar `data_type` such as `INT` or `STRING[13]`.
     pub fn from_data_type(text: &str) -> Self {
         let upper = text.to_uppercase();
@@ -470,6 +481,52 @@ impl State {
         self.note_undefined_read(key, line_no);
         self.symbol_table.insert(key.to_string(), 0.0);
         self.implicit_zeros.insert(key.to_string());
+    }
+
+    /// Store `value` in the numeric variable `key` and return what it holds:
+    /// an INT rounds the value, and one outside its range is a run error on
+    /// `line_no` (manual 4.1.1.16, alarm 14096).
+    #[inline]
+    pub fn store_number(&mut self, key: String, value: f64, line_no: usize) -> Result<f64, RunError> {
+        let value = self.typed_number(&key, value, line_no)?;
+        self.symbol_table.insert(key, value);
+        Ok(value)
+    }
+
+    /// The type of the variable `key` when the run knows it: its declaration,
+    /// or REAL for an R parameter (manual 4.1.1.2). A name known only by its
+    /// value (an input, a system variable, an undeclared assignment) has none.
+    pub fn declared_type(&self, key: &str) -> Option<VarType> {
+        self.var_types
+            .get(crate::subprogram::base_name(key))
+            .copied()
+            .or_else(|| crate::start::is_r_parameter(key).then_some(VarType::Real))
+    }
+
+    /// The value the numeric variable `key` holds when it is assigned `value`.
+    #[inline]
+    pub fn typed_number(&self, key: &str, value: f64, line_no: usize) -> Result<f64, RunError> {
+        // Only a DEF or a PROC parameter gives a name a type.
+        if self.var_types.is_empty() {
+            return Ok(value);
+        }
+        match self.declared_type(key) {
+            Some(VarType::Int) => crate::arith::to_int(value).ok_or_else(|| self.int_range_error(key, value, line_no)),
+            // A name of another or of no known type keeps the value.
+            _ => Ok(value),
+        }
+    }
+
+    #[cold]
+    fn int_range_error(&self, key: &str, value: f64, line_no: usize) -> RunError {
+        ParsingError::ValueOutOfRange {
+            line_no,
+            preview: self.line_preview(line_no),
+            name: key.to_string(),
+            value,
+            expected: crate::arith::INT_RANGE.to_string(),
+        }
+        .at_run(Cause::Value)
     }
 
     /// Record that the main program declares `base`, which ends an implicit
