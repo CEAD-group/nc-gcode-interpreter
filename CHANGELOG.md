@@ -268,7 +268,7 @@ released to PyPI.
 
 - An arithmetic fault stops the run on the line that computes it, as the
   control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
-  type conversion). Before, `R3=100/R1` with `R1=0` stored `inf`, which then
+  type conversion) (#184). Before, `R3=100/R1` with `R1=0` stored `inf`, which then
   reached the output (`X=R3`), and `MOD` by zero gave `NaN`; only `DIV` by
   zero was refused. The rules hold on every execution path and in a
   subprogram:
