@@ -2190,7 +2190,7 @@ M30
         let result = super::interpret_lines(program, &mut output, &mut state);
         std::env::remove_var("NC_STREAM_MIN_BYTES");
         let error = result.unwrap_err();
-        assert!(matches!(error.error, ParsingError::ParsingContext { line_no: 3, .. }));
+        assert!(matches!(*error.error, ParsingError::ParsingContext { line_no: 3, .. }));
         assert!(rx.try_recv().is_err(), "syntax failure must not emit earlier rows");
     }
 
@@ -2261,7 +2261,7 @@ M30
         for (program, expected) in &cases {
             state.set_input(program);
             for parts in [1, 2, 7, 64, 5000] {
-                let got = super::preflight_streaming_in(program, &state, parts).map_err(|e| match e.error {
+                let got = super::preflight_streaming_in(program, &state, parts).map_err(|e| match *e.error {
                     ParsingError::ParsingContext { line_no, .. } => line_no,
                     other => panic!("unexpected error {other:?}"),
                 });
