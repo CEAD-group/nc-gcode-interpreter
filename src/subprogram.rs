@@ -9,6 +9,7 @@
 //!   of the variable names it serves (I/O, PLC data, actual positions, ...).
 
 use crate::errors::ParsingError;
+use crate::interpret_rules::{Acceptances, Scope};
 use crate::interpreter::SourceText;
 use crate::output::BatchStreamSink;
 use crate::types::{Pair, Rule};
@@ -117,14 +118,21 @@ pub(crate) struct Subprogram {
     pub first_block: Option<u32>,
 }
 
-type Blocks<'a> = Pair<'a, Rule>;
+/// The parse tree of a subprogram, and what every run of it shares.
+pub(crate) struct Body<'a> {
+    blocks: Pair<'a, Rule>,
+    scope: Scope<'a>,
+    /// The acceptances outside and inside a replacement of an M function:
+    /// there no M function is replaced, which the block check looks at.
+    accepted: [Acceptances; 2],
+}
 
 self_cell::self_cell!(
     /// A subprogram body parsed once per run: later calls reuse the parse tree.
     pub(crate) struct ParsedBody {
         owner: SourceText,
         #[covariant]
-        dependent: Blocks,
+        dependent: Body,
     }
 );
 
@@ -148,13 +156,30 @@ impl ParsedBody {
                 })?
                 .next()
                 .and_then(|file| file.into_inner().next())
-                .map(Pair::from)
+                .map(|blocks| {
+                    let blocks = Pair::from(blocks);
+                    let scope = Scope::new(&blocks);
+                    Body {
+                        accepted: [scope.no_acceptances(), scope.no_acceptances()],
+                        scope,
+                        blocks,
+                    }
+                })
                 .ok_or_else(|| "the subprogram text is empty".to_string())
         })
     }
 
     pub fn blocks(&self) -> Pair<'_, Rule> {
-        self.borrow_dependent().clone()
+        self.borrow_dependent().blocks.clone()
+    }
+
+    pub fn scope(&self) -> &Scope<'_> {
+        &self.borrow_dependent().scope
+    }
+
+    /// What the block check accepted in earlier runs of the body.
+    pub fn accepted(&self, in_m_function_replacement: bool) -> &Acceptances {
+        &self.borrow_dependent().accepted[usize::from(in_m_function_replacement)]
     }
 }
 
@@ -414,6 +439,11 @@ impl ExtState {
         let body = Rc::new(ParsedBody::parse(source)?);
         self.parsed.insert(name.to_string(), body.clone());
         Ok(body)
+    }
+
+    /// Whether a level of the call stack was opened by the replacement of an M function.
+    pub fn in_m_function_replacement(&self) -> bool {
+        self.frames.iter().any(|frame| frame.replaces_m_function)
     }
 
     /// Whether any extension is in use; the line fast path is bypassed then.
@@ -902,6 +932,18 @@ mod tests {
         }
         // Both outcomes are common, so the comparison covers rows and errors.
         assert!(passed > 500 && refused > 500, "{passed} passed, {refused} refused");
+    }
+
+    #[test]
+    fn an_acceptance_inside_an_m_function_replacement_does_not_hold_outside_it() {
+        // Inside the replacement M6 is a plain M code, which may stand beside M17.
+        let subprograms = [("TOOLCHANGE", "SHARED\n"), ("SHARED", "G1 F100 X1\nM6 M17\n")];
+        run("M6\nM6\n", &subprograms).unwrap();
+        let refused = run("SHARED\n", &subprograms).unwrap_err();
+        assert_eq!(
+            run("M6\nSHARED\n", &subprograms).unwrap_err(),
+            refused.replace("line 1", "line 2")
+        );
     }
 
     struct Recorder {

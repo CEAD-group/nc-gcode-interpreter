@@ -10,6 +10,7 @@ use crate::state::{ColKind, PassCounter, State};
 use crate::types::Pair;
 use crate::types::Rule;
 use crate::types::Value;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 type Output = crate::output::OutputRows;
@@ -1209,7 +1210,7 @@ fn run_subprogram(
         run_subprogram_pass(
             name,
             &subprogram,
-            blocks.clone(),
+            &parsed,
             &params,
             &bound,
             call_line,
@@ -1232,7 +1233,7 @@ fn run_subprogram(
 fn run_subprogram_pass(
     name: &str,
     subprogram: &crate::subprogram::Subprogram,
-    blocks: Pair<Rule>,
+    parsed: &crate::subprogram::ParsedBody,
     params: &[ProcParam],
     bound: &[BoundValue],
     call_line: usize,
@@ -1271,7 +1272,8 @@ fn run_subprogram_pass(
         first_block: subprogram.first_block,
     }));
 
-    let result = match interpret_blocks(blocks, output, state) {
+    let accepted = parsed.accepted(state.ext.in_m_function_replacement());
+    let result = match run_kept_scope(parsed.scope(), accepted, output, state) {
         Ok(BlockFlow::Jump(request)) => Err(request.into_not_found_error(state)),
         Ok(BlockFlow::Continue | BlockFlow::EndProgram) => Ok(()),
         Err(error) => Err(error),
@@ -1520,7 +1522,7 @@ fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, Run
 /// no M function is replaced (Basic Functions 3.17.2.1).
 fn replacing_subprogram(number: u32, state: &State) -> Option<&String> {
     let name = state.ext.m_functions.get(&number)?;
-    (!state.ext.frames.iter().any(|frame| frame.replaces_m_function)).then_some(name)
+    (!state.ext.in_m_function_replacement()).then_some(name)
 }
 
 /// Call `check` with the names of the run, as the block check reads them.
@@ -1543,7 +1545,7 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
 /// `accepted` is the acceptance the block's scope keeps for it, which a later pass reads.
 pub(crate) fn check_block<'i>(
     block: &Pair<'i, Rule>,
-    accepted: &mut Option<Accepted>,
+    accepted: &Cell<Option<Accepted>>,
     state: &State,
 ) -> Result<CheckedBlock<'i>, RunError> {
     let check = || {
@@ -1551,12 +1553,12 @@ pub(crate) fn check_block<'i>(
             crate::block_check::check_block(block, registry, &|pair| get_error_context(pair, state))
         })
     };
-    if let Some(accepted) = crate::block_check::kept(*accepted) {
+    if let Some(accepted) = crate::block_check::kept(accepted.get()) {
         debug_assert!(check().is_ok_and(|checked| checked.accepted().is_some()));
         return Ok(CheckedBlock::again(accepted));
     }
     let checked = check().map_err(ParsingError::in_text)?;
-    *accepted = checked.accepted();
+    accepted.set(checked.accepted());
     Ok(checked)
 }
 
@@ -4277,7 +4279,7 @@ pub(crate) fn synchronized_action<'i>(
 /// Run one block. `accepted` is what the block's scope keeps of the block check, `None` at first.
 pub(crate) fn interpret_block(
     element: Pair<Rule>,
-    accepted: &mut Option<Accepted>,
+    accepted: &Cell<Option<Accepted>>,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -4356,20 +4358,37 @@ pub fn interpret_blocks(blocks: Pair<Rule>, output: &mut Output, state: &mut Sta
     run_scope(&mut None, &blocks, output, state)
 }
 
-/// The blocks of one scope, the labels and block numbers its jumps resolve
-/// against, and the acceptances of the block check. The check reads the
-/// block and the names of the run, which a call level does not change, so a
-/// scope asks it once for a block that every pass of a loop runs.
-struct Scope<'i> {
+/// The blocks of one scope, and the labels and block numbers its jumps
+/// resolve against.
+pub(crate) struct Scope<'i> {
     blocks: Vec<Pair<'i, Rule>>,
     targets: HashMap<String, Vec<usize>>,
-    accepted: Vec<Option<Accepted>>,
+}
+
+/// The acceptances of the block check for the blocks of a scope. The check
+/// reads the block and the names of the run, so it is asked once for a block
+/// that every pass of a loop or every call of a subprogram runs.
+pub(crate) type Acceptances = Vec<Cell<Option<Accepted>>>;
+
+impl<'i> Scope<'i> {
+    pub(crate) fn new(blocks: &Pair<'i, Rule>) -> Self {
+        let blocks: Vec<Pair<Rule>> = blocks.clone().into_inner().collect();
+        Scope {
+            targets: scan_jump_targets(&blocks),
+            blocks,
+        }
+    }
+
+    /// The acceptances before the first pass.
+    pub(crate) fn no_acceptances(&self) -> Acceptances {
+        vec![Cell::new(None); self.blocks.len()]
+    }
 }
 
 /// Run the blocks of `blocks` once. A loop hands every pass the same
 /// `scope`, which the first pass fills.
 fn run_scope<'i>(
-    scope: &mut Option<Scope<'i>>,
+    scope: &mut Option<(Scope<'i>, Acceptances)>,
     blocks: &Pair<'i, Rule>,
     output: &mut Output,
     state: &mut State,
@@ -4383,17 +4402,24 @@ fn run_scope<'i>(
         )
         .at_run(Cause::Internal));
     }
-    let scope = scope.get_or_insert_with(|| {
-        let blocks: Vec<Pair<Rule>> = blocks.clone().into_inner().collect();
-        Scope {
-            targets: scan_jump_targets(&blocks),
-            accepted: vec![None; blocks.len()],
-            blocks,
-        }
+    let (scope, accepted) = scope.get_or_insert_with(|| {
+        let scope = Scope::new(blocks);
+        let accepted = scope.no_acceptances();
+        (scope, accepted)
     });
+    run_kept_scope(scope, accepted, output, state)
+}
+
+/// Run the blocks of a scope its owner keeps.
+fn run_kept_scope(
+    scope: &Scope,
+    accepted: &Acceptances,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     state.seen_jump_targets.extend(scope.targets.keys().cloned());
     state.jump_scopes.push(scope.targets.keys().cloned().collect());
-    let result = run_blocks(scope, output, state);
+    let result = run_blocks(scope, accepted, output, state);
     state.jump_scopes.pop();
     result
 }
@@ -4402,11 +4428,16 @@ fn run_scope<'i>(
 /// scope's own labels and block numbers. A jump that cannot be resolved here
 /// is handed to the enclosing scope (that is how a jump leaves an IF body or
 /// a LOOP); the outermost caller turns an unresolved jump into an error.
-fn run_blocks(scope: &mut Scope, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
+fn run_blocks(
+    scope: &Scope,
+    accepted: &Acceptances,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     let mut index = 0;
     let mut backward_jumps = PassCounter::default();
     while index < scope.blocks.len() {
-        match interpret_block(scope.blocks[index].clone(), &mut scope.accepted[index], output, state)? {
+        match interpret_block(scope.blocks[index].clone(), &accepted[index], output, state)? {
             BlockFlow::Continue => index += 1,
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(&scope.targets, index, &request) {

@@ -33,6 +33,7 @@ use crate::state::{ColKind, PassCounter, State};
 use crate::types::{NCParser, Pair, Rule, Value};
 use pest::Parser;
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -522,7 +523,7 @@ fn execute_streamed(
             execute_decoded(decoded, arena, output, state)
         }
         DecodeResult::Trivial(..) | DecodeResult::NeedsGrammar => {
-            interpret_block(parse_single_line(line, index, state)?, &mut None, output, state)
+            interpret_block(parse_single_line(line, index, state)?, &Cell::new(None), output, state)
         }
     }
 }
@@ -596,10 +597,15 @@ fn run_lines(
         let flow = match &execs[index] {
             LineExec::Blank => BlockFlow::Continue,
             LineExec::Decoded(line, chunk_idx) if needs_extension(line, &chunk_arenas[*chunk_idx], state) => {
-                interpret_block(parse_single_line(lines[index], index, state)?, &mut None, output, state)?
+                interpret_block(
+                    parse_single_line(lines[index], index, state)?,
+                    &Cell::new(None),
+                    output,
+                    state,
+                )?
             }
             LineExec::Decoded(line, chunk_idx) => execute_decoded(line, &chunk_arenas[*chunk_idx], output, state)?,
-            LineExec::Parsed(block) => interpret_block(block.clone(), &mut None, output, state)?,
+            LineExec::Parsed(block) => interpret_block(block.clone(), &Cell::new(None), output, state)?,
         };
         match flow {
             BlockFlow::Continue => index += 1,
