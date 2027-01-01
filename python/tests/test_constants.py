@@ -1,0 +1,111 @@
+"""`$PI` is a constant of the control (list manual System variables): read in every expression, never written."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+
+import pytest
+from nc_gcode_interpreter import NcError, nc_source_map, nc_to_dataframe
+
+PI = 3.1415927
+
+# statement after "G1 F100" -> the last X
+READS = {
+    "X=$PI": PI,
+    "X=$pi": PI,
+    "X=2*$PI+1": 2 * PI + 1,
+    "X=SIN($PI)+POT($PI)": None,
+    "X1\nX=IC($PI)": 1 + PI,
+    "DEF REAL LEN=$PI\nX=LEN": PI,
+    "DEF INT CNT\nCNT=$PI\nX=CNT": 3.0,
+    "R[TRUNC($PI)]=5\nX=R[3]": 5.0,
+    "IF $PI>3\nX1\nELSE\nX2\nENDIF": 1.0,
+    "FOR R1=$PI-$PI TO $PI\nX=R1\nENDFOR": 3.0,
+    "IF $PI<3 GOTOF DONE\nX7\nDONE: Y1": 7.0,
+    "ARC($PI)": PI,
+}
+WRITES = [
+    "$PI=3",
+    "$pi = R1+1",
+    '$PI="a"',
+    "$PI[1]=3",
+    "$PI[0]=SET(1,2)",
+    "$PI[0]=REP(1)",
+    "FOR $PI=1 TO 3\nENDFOR",
+]
+SUBPROGRAMS = {"ARC": "PROC ARC(REAL LEN)\nX=LEN\n", "BYREF": "PROC BYREF(VAR REAL LEN)\nLEN=1\n"}
+
+
+def last_x(statement):
+    rows, state = nc_to_dataframe(f"G1 F100\n{statement}\n", subprograms=SUBPROGRAMS)
+    assert "$PI" not in state["symbol_table"]
+    return rows["X"].drop_nulls()[-1]
+
+
+@pytest.mark.parametrize("statement", READS)
+def test_pi_is_read_in_every_expression(statement):
+    expected = READS[statement]
+    if expected is None:
+        expected = math.sin(math.radians(PI)) + PI**2
+    assert last_x(statement) == pytest.approx(expected, abs=1e-12)
+
+
+def test_pi_in_text_and_in_a_per_axis_setting():
+    program = 'G1 F100\nDEF STRING[30] TXT\nTXT="pi "<<$PI\nFGREF[X]=360/(2*$PI)\nX1\n'
+    rows, state = nc_to_dataframe(program)
+    assert state["string_table"] == {"TXT": "pi 3.1415927"}
+    assert rows["FGREF[X]"][-1] == pytest.approx(57.2957787, abs=1e-6)
+
+
+@pytest.mark.parametrize("statement", WRITES)
+def test_pi_cannot_be_assigned(statement):
+    program = f"G1 F100\n{statement}\n"
+    with pytest.raises(NcError, match=r"\$PI is a constant \(3.1415927\); it cannot be assigned") as error:
+        nc_to_dataframe(program, allow_undefined_variables=True)
+    assert (error.value.kind, error.value.line) == ("parse_context", 2)
+    diagnostics = nc_source_map(program).blocks["diagnostic"].drop_nulls().to_list()
+    assert len(diagnostics) == 1 and "$PI is a constant" in diagnostics[0]
+
+
+def test_pi_cannot_be_declared_indexed_or_passed_by_reference():
+    for declaration in ("DEF REAL $PI", "DEF REAL $PI=3", "DEF REAL $PI[2]"):
+        with pytest.raises(NcError, match=r"is a constant \(3.1415927\)") as error:
+            nc_to_dataframe(declaration)
+        assert error.value.kind == "reserved_name_used_as_variable", declaration
+    with pytest.raises(NcError, match="it takes no index"):
+        nc_to_dataframe("R1=$PI[0]", allow_undefined_variables=True)
+    with pytest.raises(NcError, match="VAR parameter"):
+        nc_to_dataframe("BYREF($PI)", subprograms=SUBPROGRAMS, allow_undefined_variables=True)
+
+
+def test_no_input_sets_pi():
+    class Provider:
+        names = ("$PI",)
+
+        def read(self, name, indices):
+            raise AssertionError("the name is refused before the run")
+
+    for inputs in (
+        {"variables": {"$PI": 3.0}},
+        {"start": {"symbol_table": {"$PI": 0.0}}},
+        {"external_variables": Provider()},
+    ):
+        with pytest.raises(NcError, match="is a constant") as error:
+            nc_to_dataframe("X=$PI", **inputs)
+        assert error.value.kind == "invalid_input", inputs
+
+
+@pytest.mark.parametrize(("stage1", "vm"), [("0", "0"), ("0", "1"), ("1", "0")])
+def test_pi_on_every_execution_path(stage1, vm):
+    code = (
+        "import json\nfrom nc_gcode_interpreter import NcError, nc_to_dataframe\n"
+        "rows, _ = nc_to_dataframe('G1 F100\\nFOR R1=1 TO 2\\nX=R1*$PI\\nENDFOR\\nIF $PI>3 GOTOF DONE\\nX9\\nDONE: Y=$PI')\n"
+        "try: nc_to_dataframe('X1\\nIF 1\\n$PI=3\\nENDIF')\n"
+        "except NcError as error: refused = error.line\n"
+        "print(json.dumps([rows['X'].to_list()[-1], rows['Y'].to_list()[-1], refused]))\n"
+    )
+    env = {**os.environ, "NC_STAGE1": stage1, "NC_VM": vm}
+    run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert json.loads(run.stdout) == [pytest.approx(2 * PI), PI, 3]

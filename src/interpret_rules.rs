@@ -243,7 +243,9 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
             interpret_variable(inner_pair, state).and_then(|key| {
                 // Checked before the lookup, so no input can make a setting command readable.
                 no_bare_axis_setting(&variable, &key, state)?;
-                if let Some(value) = state.symbol_table.get(&key).cloned() {
+                if let Some(value) = crate::constants::value(&key) {
+                    Ok(value)
+                } else if let Some(value) = state.symbol_table.get(&key).cloned() {
                     state.note_read(&key);
                     Ok(value)
                 } else if state.string_table.contains_key(&key) {

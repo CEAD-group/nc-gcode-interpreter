@@ -274,6 +274,15 @@ released to PyPI.
 
 ### Fixed
 
+- `$PI` is the constant 3.1415927 in every expression, as the list manual
+  "System variables" gives it. It was an unknown variable: an error, or 0
+  with `allow_undefined_variables`, so `FGREF[RA1]=360/(2*$PI)` divided by
+  zero. The program cannot assign, declare, index or count with it
+  (`parse_context`, for a `DEF` `reserved_name_used_as_variable`), and
+  `variables`, `start["symbol_table"]` and the `names` of an
+  `external_variables` provider cannot give it (`invalid_input`). It is not
+  in the returned state.
+
 - An arithmetic fault stops the run on the line that computes it, as the
   control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
   type conversion) (#184). Before, `R3=100/R1` with `R1=0` stored `inf`, which then

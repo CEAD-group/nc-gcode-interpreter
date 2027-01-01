@@ -234,9 +234,12 @@ impl AxisSetting {
 }
 
 /// Why `name` cannot be a variable name, when a per-axis setting reserves
-/// it. The text completes "<name> ...". Every input that supplies variable
+/// it or it is a constant. The text completes "<name> ...". Every input that supplies variable
 /// names (`variables`, `start`, the external provider) refuses by this rule.
 pub fn reserved_name(name: &str) -> Option<String> {
+    if let Some(value) = crate::constants::value(name) {
+        return Some(format!("is a constant ({value}), not a variable"));
+    }
     let setting = AxisSetting::reserving(name)?;
     Some(format!(
         "is a reserved NC command (the per-axis setting {}), not a variable",

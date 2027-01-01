@@ -7,6 +7,7 @@ mod arith;
 mod axis_settings;
 mod block_check;
 pub mod block_ids;
+mod constants;
 mod errors;
 pub mod flatten;
 mod frame;

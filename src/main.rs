@@ -10,6 +10,7 @@ mod arith;
 mod axis_settings;
 mod block_check;
 mod block_ids;
+mod constants;
 mod errors;
 mod flatten;
 mod frame;
