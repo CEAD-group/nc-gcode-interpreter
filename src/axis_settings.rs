@@ -211,8 +211,31 @@ impl AxisSetting {
     }
 
     /// The setting and axis of an output column name.
+    #[inline]
     pub fn of_column(name: &str) -> Option<(AxisSetting, &str)> {
-        // Only these columns end in a bracket, so every other cell key leaves here.
+        // Only these columns end in a bracket, so every other cell key leaves here: an axis by its length, without a call.
+        if name.len() < Self::SHORTEST_COLUMN || name.as_bytes().last() != Some(&b']') {
+            return None;
+        }
+        Self::of_bracketed(name)
+    }
+
+    /// The length of the shortest column name, `ACC[X]`.
+    const SHORTEST_COLUMN: usize = {
+        let mut shortest = usize::MAX;
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            let length = Self::ALL[i].spec().column_prefix.len() + "X]".len();
+            if length < shortest {
+                shortest = length;
+            }
+            i += 1;
+        }
+        shortest
+    };
+
+    #[inline(never)]
+    fn of_bracketed(name: &str) -> Option<(AxisSetting, &str)> {
         let name = name.strip_suffix(']')?;
         Self::ALL
             .into_iter()

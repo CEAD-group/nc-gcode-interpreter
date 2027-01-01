@@ -615,6 +615,8 @@ impl ModalTracker {
             .map(|(_, code)| code.as_str())
     }
 
+    // Out of line, like the two below: `track` runs for every row, and few programs write a setting.
+    #[inline(never)]
     fn set_axis_setting(&mut self, column: &'static str, value: f64) {
         match self.axis_settings.iter_mut().find(|(name, _)| key_eq(name, column)) {
             Some((_, current)) => *current = value,
@@ -648,6 +650,7 @@ impl ModalTracker {
     }
 
     /// Runs only when a setting or a G group changes, so `track` tests one flag per row.
+    #[inline(never)]
     fn note_inactive_settings(&mut self) {
         let inactive = self.inactive_settings().next().is_some();
         self.inactive_setting = inactive;
@@ -655,6 +658,8 @@ impl ModalTracker {
 
     /// Warn about each setting a motion block runs without: once per column
     /// under a known G code, once per G group while its reset value decides.
+    #[cold]
+    #[inline(never)]
     fn warn_inactive_settings(&mut self, line_no: usize) {
         let mut columns: Vec<&'static str> = Vec::new();
         let mut groups: Vec<&'static str> = Vec::new();
@@ -1153,12 +1158,7 @@ impl OutputRows {
         rekey_g4_dwell(&mut row);
         // Track before seeding: seeded values are start state, not words of this block.
         if let Err(error) = self.modal.track(&row.cells, row.line_no) {
-            let cause = match error {
-                TrackError::MissingFeed(_) => Cause::Modal,
-                // Which words are axis words is the machine's.
-                TrackError::DwellNotAlone => Cause::Machine,
-            };
-            return Err(self.track_error(&row, error).at_run(cause));
+            return Err(self.track_error(&row, error));
         }
         if !self.seed.is_empty() && !row.cells.is_empty() {
             for (key, value) in self.seed.drain(..) {
@@ -1191,30 +1191,39 @@ impl OutputRows {
     /// Begin the row for the block at `line_no`, flushing the previous row.
     pub fn start_row(&mut self, line_no: usize) -> Result<(), RunError> {
         self.flush()?;
-        let first_block = match &self.call_context {
+        match &self.call_context {
             Some(context) => {
                 self.current.line_no = context.call_line;
                 self.current_subprogram = Some((context.path.clone(), line_no));
-                context.first_block
             }
             None => {
                 self.current.line_no = line_no;
                 self.current_subprogram = None;
-                Some(0)
             }
-        };
-        if self.number_blocks {
-            // Never a null id: a source without a number is a defect of the run setup.
-            let id = first_block
-                .zip(line_no.checked_sub(1))
-                .and_then(|(first, index)| u32::try_from(index).ok()?.checked_add(first));
-            self.current.block_id = Some(id.ok_or_else(|| {
-                ParsingError::ParseError {
-                    message: format!("internal error: line {line_no} of the running source has no block id"),
-                }
-                .at_run(Cause::Internal)
-            })?);
         }
+        if self.number_blocks {
+            return self.number_row(line_no);
+        }
+        Ok(())
+    }
+
+    /// Give the row of the block at `line_no` its `block_id`.
+    #[inline(never)]
+    fn number_row(&mut self, line_no: usize) -> Result<(), RunError> {
+        let first_block = self
+            .call_context
+            .as_ref()
+            .map_or(Some(0), |context| context.first_block);
+        // Never a null id: a source without a number is a defect of the run setup.
+        let id = first_block
+            .zip(line_no.checked_sub(1))
+            .and_then(|(first, index)| u32::try_from(index).ok()?.checked_add(first));
+        self.current.block_id = Some(id.ok_or_else(|| {
+            ParsingError::ParseError {
+                message: format!("internal error: line {line_no} of the running source has no block id"),
+            }
+            .at_run(Cause::Internal)
+        })?);
         Ok(())
     }
 
@@ -1265,7 +1274,8 @@ impl OutputRows {
         self.modal.motion_axes = state.channel_axis_columns();
     }
 
-    fn track_error(&self, row: &Row, error: TrackError) -> ParsingError {
+    #[cold]
+    fn track_error(&self, row: &Row, error: TrackError) -> RunError {
         let preview = self
             .source
             .as_ref()
@@ -1286,6 +1296,8 @@ impl OutputRows {
                     context: "dwell".to_string(),
                     message: format!("G4 must stand alone in its block{place}, without axis words (manual 3.14.7)"),
                 }
+                // Which words are axis words is the machine's.
+                .at_run(Cause::Machine);
             }
         };
         let reason = match missing.deleted_by {
@@ -1303,6 +1315,7 @@ impl OutputRows {
                 missing.motion
             ),
         }
+        .at_run(Cause::Modal)
     }
 
     /// As [`OutputRows::finish`], storing the modal state of the last row in
@@ -1891,26 +1904,39 @@ impl BatchBuilder {
         // internal state, e.g. definitions - their variable_changes are a
         // streaming-only concern). Keep the source line number alongside the
         // cells for when `emit_line_no` is set.
+        let block_ids = self.block_ids(rows);
         self.build(
             rows.iter()
                 .filter(|r| !r.cells.is_empty())
-                .map(|r| (r.line_no, r.block_id, BatchCells::Shared(&r.cells)))
+                .map(|r| (r.line_no, BatchCells::Shared(&r.cells)))
                 .collect(),
+            block_ids,
         )
     }
 
     /// As [`build_batch`](Self::build_batch), but moves the cell values out of
     /// `rows` (left empty) instead of cloning their strings.
     pub(crate) fn build_batch_owned(&mut self, rows: &mut [Row]) -> Table {
+        let block_ids = self.block_ids(rows);
         self.build(
             rows.iter_mut()
                 .filter(|r| !r.cells.is_empty())
-                .map(|r| (r.line_no, r.block_id, BatchCells::Owned(&mut r.cells)))
+                .map(|r| (r.line_no, BatchCells::Owned(&mut r.cells)))
                 .collect(),
+            block_ids,
         )
     }
 
-    fn build(&mut self, mut kept: Vec<(usize, Option<u32>, BatchCells)>) -> Table {
+    /// The `block_id` column of the rows with output, when the batches carry it.
+    fn block_ids(&self, rows: &[Row]) -> Option<Column> {
+        let number = |row: &Row| row.block_id.expect("start_row numbers every row of a numbered run");
+        self.emit_block_ids.then(|| {
+            let kept = rows.iter().filter(|row| !row.cells.is_empty());
+            Column::Int(kept.map(|row| Some(i64::from(number(row)))).collect())
+        })
+    }
+
+    fn build(&mut self, mut kept: Vec<(usize, BatchCells)>, block_ids: Option<Column>) -> Table {
         let height = kept.len();
         // One typed builder per known column, each pre-filled with `height`
         // nulls. A column first seen in this batch gets a builder appended and
@@ -1922,7 +1948,7 @@ impl BatchBuilder {
         // builder. Interning does not guarantee one instance per name, so a
         // key instance not seen before is matched by content once.
         let slots = &mut self.slots;
-        for (row_index, (_, _, cells)) in kept.iter_mut().enumerate() {
+        for (row_index, (_, cells)) in kept.iter_mut().enumerate() {
             cells.for_each(|key, value| {
                 let instance = (key.as_ptr() as usize, key.len());
                 let position = match slots.get(&instance) {
@@ -1958,22 +1984,14 @@ impl BatchBuilder {
         // value per kept row, never null and never forward-filled. It is not a
         // cell key, so it stays out of `self.columns` / `canonical_order` and is
         // simply prepended. Default off keeps the output schema unchanged.
-        let extra = usize::from(self.emit_line_no) + usize::from(self.emit_block_ids);
+        let extra = usize::from(self.emit_line_no) + usize::from(block_ids.is_some());
         let mut columns: Vec<(String, Column)> = Vec::with_capacity(self.columns.len() + extra);
         if self.emit_line_no {
-            let line_no_column = Column::Int(kept.iter().map(|&(line_no, _, _)| Some(line_no as i64)).collect());
+            let line_no_column = Column::Int(kept.iter().map(|&(line_no, _)| Some(line_no as i64)).collect());
             columns.push((LINE_NO_COLUMN.to_string(), line_no_column));
         }
-        if self.emit_block_ids {
-            let block_ids = kept
-                .iter()
-                .map(|(_, block_id, _)| {
-                    Some(i64::from(
-                        block_id.expect("start_row numbers every row of a numbered run"),
-                    ))
-                })
-                .collect();
-            columns.push((BLOCK_ID_COLUMN.to_string(), Column::Int(block_ids)));
+        if let Some(block_ids) = block_ids {
+            columns.push((BLOCK_ID_COLUMN.to_string(), block_ids));
         }
         for (&name, builder) in self.columns.iter().zip(builders) {
             let mut column = builder.into_column();
