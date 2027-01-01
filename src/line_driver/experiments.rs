@@ -4,14 +4,15 @@ use super::*;
 use crate::output::{Row, Table};
 
 pub fn fresh_state(input: &str) -> State {
-    let mut state = crate::interpreter::build_state(
+    let options = crate::interpreter::RunOptions::resolve(
         None,
         Some(vec!["ELX".into()]),
         10_000,
         axis_index_map(),
         allow_undefined(),
     )
-    .expect("valid limit");
+    .expect("the experiment's options are valid");
+    let mut state = State::new(options);
     state.set_input(input);
     state
 }

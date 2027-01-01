@@ -20,7 +20,14 @@ comment             = @{ ";" ~ (!newline ~ ANY)* }
 // therefore can never parse as a statement. definition and frame_op must
 // stay in front: DEF/TRANS/... are not reserved words, so a statement would
 // otherwise swallow them as function calls or assignments.
-block               =  { block_number_set? ~ (label_def ~ !structure_line_kw)? ~ ((proc_header | extern_decl | redef_decl | definition | frame_op | statement+ | control) ~ !body_end_kw)? ~ comment? }
+block               =  { block_number_set? ~ (label_def ~ !structure_line_kw)? ~ ((proc_header | extern_decl | redef_decl | definition | frame_op | statement+ | control) ~ !body_end_kw)? ~ synchronized_action? ~ comment? }
+// A synchronized action (manual 4.18): [ID=<n> | IDS=<n>] [WHEN | WHENEVER |
+// FROM | EVERY <condition>] DO <actions>. It is taken whole, from its first
+// keyword to the end of the block, and the interpreter refuses it: its
+// actions run in the main run, not as statements of the program. The words
+// before the keyword (ID=1) parse as statements of the same block.
+synchronized_action = { sync_action_kw ~ (!(newline | ";") ~ ANY)* }
+sync_action_kw      = @{ (^"WHENEVER" | ^"WHEN" | ^"FROM" | ^"EVERY" | ^"DO") ~ !(ASCII_ALPHANUMERIC | "_") }
 // A block with a control-structure keyword carries no label (alarm 12630); a
 // conditional jump (IF ... GOTO) is no structure and keeps its label.
 structure_line_kw   = _{ body_end_kw | structure_head_kw | (block_if_kw ~ condition ~ comment? ~ (newline | EOI)) }
@@ -81,16 +88,40 @@ block_number           =  { integer }
 // forms like `(A == 1 AND B == 1)` and `R11 = R10 >= 100` parse uniformly.
 condition              =  { expression }
 relational_operator    =  { "<=" | ">=" | "==" | "<>" | "<" | ">" }
+// Every alternative starts with a letter, an underscore or "$" (a system
+// variable), and the block has skipped the blanks in front, so the lookahead
+// changes no parse. It keeps the end of a block, where `statement+` asks for
+// one more statement, from trying all of them. A test holds the alternatives
+// to that first character.
 statement              =  {
-    axis_word
-  | g_command_numbered
-  | m_command
-  | tool_selection
-  | assignment_multi
-  | assignment
-  | g_command
-  | non_returning_function_call
+    &(ASCII_ALPHA | "_" | "$") ~ (
+        axis_word
+      | g_command_numbered
+      | m_command
+      | tool_selection
+      | assignment_multi
+      | assignment
+      | g_command
+      | (!call_shaped ~ unseparated_words)
+      | non_returning_function_call
+    )
 }
+// The words of a block are separated by blanks (#140). A DIN word (manual
+// 3.2.2.1 and 3.2.2.3: an address letter and a number, or an address, "="
+// and a number) that runs into further characters is not split into words:
+// how the controller reads it has not been checked on a machine. The pair
+// spans the whole blank-delimited text and the interpreter refuses it when
+// the block runs. It is tried after every separated reading has failed,
+// which the word boundaries of value, g_command and m_command guarantee.
+// A value in brackets or quotes ends its word unambiguously, so the next
+// word may follow it without a blank (Z=IC(-10)E=IC(2), T="A"M6): real
+// programs do that, and it keeps running.
+unseparated_words      = @{ din_word ~ (!(WHITESPACE | ";" | newline) ~ ANY)+ }
+din_word               = _{ ((ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ WHITESPACE* ~ "=" ~ WHITESPACE* ~ number) | (ASCII_ALPHA ~ number) }
+// Text that tokenises as one name (X10Y20, N10G55(1)) is a call: only the
+// interpreter knows the registered subprograms, so it applies the name rule.
+// Atomic, so no blank is skipped inside the name; never emitted (only used under `!`).
+call_shaped            = @{ (ASCII_ALPHANUMERIC | "_")+ ~ !(WHITESPACE* ~ "=") ~ (WHITESPACE | ";" | newline | EOI | "(") }
 // Fast path for the by-far most common statement in real programs: a bare
 // axis word like `X123.456`. Semantically identical to the first alternative
 // of `assignment`, but hoisted above `assignment_multi` so that flood lines
@@ -228,8 +259,11 @@ value_none       =  { "" }
 // Atomic: the interpreter only reads the full lexeme (as_str). Siemens
 // accepts X.5, Z-.5 and an explicit positive sign; at least one digit is
 // required, on either side of the decimal point. The exponent is written
-// <mantissa>EX<exponent> (8.2EX-3). Keep block numbers separate.
-value            = @{ ("+" | "-")? ~ (ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT*)? | "." ~ ASCII_DIGIT+) ~ (^"EX" ~ ("+" | "-")? ~ ASCII_DIGIT+)? ~ !ASCII_ALPHA }
+// <mantissa>EX<exponent> (8.2EX-3). Keep block numbers separate. A value
+// never runs into a name character: that is a word boundary, as for
+// g_command and m_command (see unseparated_words).
+value            = @{ number ~ !(ASCII_ALPHA | "_") }
+number           = _{ ("+" | "-")? ~ (ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT*)? | "." ~ ASCII_DIGIT+) ~ (^"EX" ~ ("+" | "-")? ~ ASCII_DIGIT+)? }
 op               = _{
     op_add | op_sub | op_mul | op_div | op_int_div | op_mod
   | op_b_and | op_b_xor | op_b_or
@@ -261,7 +295,7 @@ neg              =  { "-" }
 not_op           = @{ ^"NOT" ~ !(ASCII_ALPHANUMERIC | "_") }
 // A quoted string is an operand only of == and <> (manual 4.1.3.2).
 primary          =  { arith_fun | value | string_value | variable_array | variable | "(" ~ expression ~ ")" }
-integer          = @{ "-"? ~ ASCII_DIGIT+ ~ !ASCII_ALPHA } // Ensure integers are not followed by letters
+integer          = @{ "-"? ~ ASCII_DIGIT+ ~ !(ASCII_ALPHA | "_") } // A word boundary, like value
 // Any call-shaped name is accepted here; the interpreter dispatches on the
 // (case-insensitive) name and rejects unknown functions with line context.
 // Keeping the vocabulary out of the grammar means adding a function is a
@@ -276,7 +310,7 @@ tool_selection = { ^"T" ~ "=" ~ string_value }
 // number of axis assignments, including none: a bare substituting frame
 // instruction like `TRANS` resets the frame component). The keyword is
 // atomic so that identifiers such as TRANSFORM cannot half-match.
-frame_op = { frame_kw ~ assignment* }
+frame_op = { frame_kw ~ (assignment | unseparated_words)* }
 // A frame value: CTRANS(X, 10) : CROT(Z, 90). Only assignable to a variable
 // the external provider serves.
 frame_chain = { frame_term ~ (":" ~ frame_term)* }
@@ -292,7 +326,8 @@ frame_g_code = _{ ^"G" ~ "0"* ~ ("58" | "59" | "25" | "26" | "110" | "111" | "11
 // PCALL may prefix a path to the name and P sets the number of runs (manual
 // 4.2.3.8 and 4.2.3.3). Plain calls keep their span, which is the output value.
 non_returning_function_call =  { (pcall_kw ~ call_path?)? ~ call_target ~ call_repetitions? }
-call_target                 =  { identifier ~ ("(" ~ function_arguments? ~ ")")? }
+// A synchronized-action keyword is no subprogram name: it starts the action part of its block.
+call_target                 =  { !sync_action_kw ~ identifier ~ ("(" ~ function_arguments? ~ ")")? }
 pcall_kw                    = @{ ^"PCALL" ~ !(ASCII_ALPHANUMERIC | "_") }
 call_path                   = @{ ("/" ~ (ASCII_ALPHANUMERIC | "_")+)* ~ "/" }
 call_repetitions            =  { call_repetitions_literal | (^"P" ~ "=" ~ expression) }
@@ -311,7 +346,9 @@ string                      = @{ (!"\"" ~ ANY)* }
 // builtins, globally available names
 nc_variable = { "$" ~ identifier }
 
-m_command = { ^"M" ~ ASCII_DIGIT+ }
+// Word-bounded like g_command, so M3S1000 is not read as M3 and S1000 (#140).
+// Blanks may follow the address letter (manual 3.2.2.3), not split the number.
+m_command = @{ ^"M" ~ WHITESPACE* ~ ASCII_DIGIT+ ~ !(ASCII_ALPHANUMERIC | "_") }
 
 // G commands are recognized by lexical shape only: `G<digits>` and the
 // grinding-frame form `GFRAME[<n>]`. Membership in the G vocabulary - and

@@ -145,3 +145,51 @@ def test_an_iteration_limit_below_one_is_refused(stage1, vm):
     message = "Invalid iteration_limit: must be at least 1, got 0"
     for key, result in results.items():
         assert result == ["invalid_input", None, None, message], key
+
+
+@pytest.mark.parametrize("api", ["nc_to_batches", "nc_to_rows"])
+def test_a_stream_refuses_the_limit_before_the_run_starts(api):
+    import nc_gcode_interpreter
+
+    # No next(): the call itself raises, as it does for the axis options (#170).
+    with pytest.raises(nc_gcode_interpreter.NcError) as info:
+        getattr(nc_gcode_interpreter, api)("G1 X1 F1\n", iteration_limit=0)
+    assert info.value.kind == "invalid_input"
+    assert str(info.value) == "Invalid iteration_limit: must be at least 1, got 0"
+
+
+@pytest.mark.parametrize(("stage1", "vm"), [("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")])
+def test_a_limit_below_one_emits_no_row_of_a_program_that_would_end_early(stage1, vm):
+    # The loop body ends the program on its first pass, so no pass count could refuse it.
+    programs = {
+        "early exit": "G1 X1 F1\nWHILE 1==1\nM30\nENDWHILE\n",
+        "end first": "M30\nG1 X1 F1\n",
+    }
+    child = """
+import json, sys
+from nc_gcode_interpreter import NcError, nc_to_batches, nc_to_dataframe, nc_to_rows
+
+results = {}
+for name, program in json.load(sys.stdin).items():
+    for api in (nc_to_dataframe, nc_to_batches, nc_to_rows):
+        emitted = []
+        try:
+            out = api(program, iteration_limit=0)
+            emitted.extend(out if api is not nc_to_dataframe else [out])
+            results[f"{name} / {api.__name__}"] = ["ran", len(emitted)]
+        except NcError as error:
+            results[f"{name} / {api.__name__}"] = [error.kind, len(emitted)]
+json.dump(results, sys.stdout)
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", child],
+        input=json.dumps(programs),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "NC_STAGE1": stage1, "NC_VM": vm},
+        timeout=TIMEOUT,
+        check=True,
+    )
+    results = json.loads(done.stdout)
+    assert len(results) == 6
+    assert set(map(tuple, results.values())) == {("invalid_input", 0)}, results

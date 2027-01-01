@@ -7,6 +7,7 @@ from typing import Any, Protocol, TypedDict
 import polars as pl
 
 from ._internal import (
+    AXIS_SETTING_COMMANDS,
     NcError,
     __doc__,  # noqa: F401
 )
@@ -101,7 +102,8 @@ def _definition_texts(
         if isinstance(item, str):
             texts.append(item)
         elif isinstance(item, os.PathLike):
-            texts.append(Path(item).read_text())
+            # UTF-8 like the program path, which Rust reads; not the locale encoding.
+            texts.append(Path(item).read_text(encoding="utf-8"))
         else:
             texts.append(item.read())
     return texts
@@ -179,10 +181,11 @@ def nc_to_dataframe(
         ``feed`` (float; pass the control's default feed SD42110
         ``$SC_DEFAULT_FEED`` here), ``tool`` (str or number, the ``T`` column)
         ``transformation`` (e.g. ``"TRAORI"``), ``fgroup`` (the FGROUP value,
-        e.g. ``"X,A"``, or ``""`` for the machine-data default) and ``fgref``
-        (dict[str, float], reference radius per axis). The G groups, feed,
-        tool, transformation, FGROUP and FGREF fill the first output row where
-        the program does not set them; positions and frame only seed the
+        e.g. ``"X,A"``, or ``""`` for the machine-data default), ``fgref``
+        (dict[str, float], reference radius per axis) and ``acc``, ``jerklim``
+        and ``velolim`` (dict[str, float], percentage per axis). The G groups,
+        feed, tool, transformation, FGROUP, FGREF, ACC, JERKLIM and VELOLIM
+        fill the first output row where the program does not set them; positions and frame only seed the
         internal state. Its variables restore a snapshot: names no definition
         declared are created. A name in both ``variables`` and ``start`` is an
         error. Applied after ``variables``; a DEF in the main program
@@ -380,7 +383,7 @@ class GGroups:
     @classmethod
     def _load_data(cls) -> None:
         json_file = Path(__file__).parent / "ggroups.json"
-        with open(json_file) as file:
+        with open(json_file, encoding="utf-8") as file:
             g_groups = json.load(file)
             cls._g_groups = g_groups
             cls._g_group_short_names = {group["short_name"] for group in g_groups}
@@ -432,6 +435,14 @@ def _batch_frame(batch: Any, xyz_in_g500: bool) -> pl.DataFrame:
     return frame.with_columns(columns) if columns else frame
 
 
+def _axis_setting_rank(column: str) -> int | None:
+    """Position of a per-axis setting column (``JERKLIM[X]``) by its command, None for any other column."""
+    command, bracket, rest = column.partition("[")
+    if bracket and rest.endswith("]") and command in AXIS_SETTING_COMMANDS:
+        return AXIS_SETTING_COMMANDS.index(command)
+    return None
+
+
 def sanitize_dataframe(
     df: pl.DataFrame, disable_forward_fill: bool = False
 ) -> pl.DataFrame:
@@ -481,6 +492,8 @@ def sanitize_dataframe(
     value_columns = [
         c for c in df.columns if c not in string_columns and c not in ("M", "N", "xyz_in_g500")
     ]
+    # Per-axis setting columns follow the other value columns in the command order of the Rust table.
+    setting_rank = {c: rank for c in value_columns if (rank := _axis_setting_rank(c)) is not None}
 
     # Cast to the canonical dtypes.
     casts = []
@@ -501,7 +514,12 @@ def sanitize_dataframe(
         *modal,
         *non_modal,
         *known_axes,
-        *sorted(c for c in value_columns if c not in known_axes and c not in block_addresses),
+        *sorted(
+            c
+            for c in value_columns
+            if c not in known_axes and c not in block_addresses and c not in setting_rank
+        ),
+        *sorted(setting_rank, key=lambda c: (setting_rank[c], c)),
         *block_addresses,
         "xyz_in_g500",
         "T",
@@ -667,7 +685,8 @@ def nc_to_rows(
     Errors raise ``ValueError`` from ``next()`` when reached. After the
     iterator is exhausted, its ``state`` attribute holds the final
     interpreter state (axes, symbol_table, translation, fine_translation,
-    rotation, axis_scale, string_table, g_groups, feed, tool, transformation, fgroup, fgref).
+    rotation, axis_scale, string_table, g_groups, feed, tool, transformation, fgroup, fgref,
+    acc, jerklim, velolim).
 
     Example:
     --------
@@ -710,7 +729,7 @@ class _BatchIterator:
     capsule directly (polars >= 1.3), so no ``pyarrow`` is involved. After
     exhaustion its ``state`` attribute holds the final interpreter state (axes,
     symbol_table, translation, fine_translation, rotation, axis_scale, string_table, g_groups, feed, tool,
-    transformation, fgroup, fgref), like
+    transformation, fgroup, fgref, acc, jerklim, velolim), like
     the iterator returned by :func:`nc_to_rows`.
     """
 
