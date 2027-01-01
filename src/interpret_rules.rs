@@ -6,7 +6,8 @@ use crate::block_check::{
 use crate::errors::{Cause, Origin, ParsingError, RunError};
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
-use crate::state::{ColKind, PassCounter, State};
+use crate::state::{ColKind, PassCounter, State, VarType};
+use crate::subprogram::ExternalValue;
 use crate::types::Pair;
 use crate::types::Rule;
 use crate::types::Value;
@@ -251,14 +252,12 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
                     state.note_read(&key);
                     Ok(value)
                 } else if state.string_table.contains_key(&key) {
-                    Err(ParsingError::with_context(
-                        line_no,
-                        preview.clone(),
-                        "expression evaluation".to_string(),
-                        format!("'{key}' is a STRING variable; string values cannot be used in numeric expressions (string expressions are not supported)"),
-                    ).at_run(Cause::Type))
+                    Err(string_in_numeric_expression(&key, line_no, preview))
                 } else if state.allow_undefined_variables {
-                    crate::state::emit_warning(format_args!("Warning: Variable '{}' is undefined, initializing to 0.0", key));
+                    crate::state::emit_warning(format_args!(
+                        "Warning: Variable '{}' is undefined, initializing to 0.0",
+                        key
+                    ));
                     state.initialize_undefined(&key, line_no);
                     Ok(0.0)
                 } else {
@@ -266,7 +265,8 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
                         line_no,
                         preview,
                         name: key,
-                    }.at_run(Cause::Value))
+                    }
+                    .at_run(Cause::Value))
                 }
             })
         }
@@ -287,6 +287,8 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
                 if let Some(value) = state.symbol_table.get(key).cloned() {
                     state.note_read(key);
                     Ok(value)
+                } else if state.string_table.contains_key(key) {
+                    Err(string_in_numeric_expression(key, line_no, preview))
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!(
                         "Warning: Variable array element '{}' is undefined, initializing to 0.0",
@@ -326,6 +328,19 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
         }
     }
 }
+
+fn string_in_numeric_expression(key: &str, line_no: usize, preview: String) -> RunError {
+    ParsingError::with_context(
+        line_no,
+        preview,
+        "expression evaluation".to_string(),
+        format!(
+            "'{key}' is a STRING variable; string values cannot be used in numeric expressions (string expressions are not supported)"
+        ),
+    )
+    .at_run(Cause::Type)
+}
+
 fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     let (line_no, preview) = get_error_context(&pair, state);
     // String functions consume some arguments as text, so they are
@@ -545,12 +560,79 @@ fn primary_is_string(operand: &Pair<Rule>, state: &State) -> bool {
         {
             false
         }
+        Rule::variable_array => is_text_array(operand, state),
         Rule::variable => interpret_variable(operand.clone(), state)
             .map(|k| state.string_table.contains_key(&normalize_reserved_case(k, state)))
             .unwrap_or(false),
         Rule::expression => expression_is_string(operand, state),
         _ => false,
     }
+}
+
+/// Whether the indexed name `operand` is an array of strings that the caller
+/// supplied (`$MN_RMR_ID_INFO[0]`). Only an input stores a string under an index.
+fn is_text_array(operand: &Pair<Rule>, state: &State) -> bool {
+    if state.string_table.is_empty() {
+        return false;
+    }
+    let Some(name) = operand.clone().into_inner().next().map(|name| name.as_str().trim()) else {
+        return false;
+    };
+    let is_element = |key: &String| {
+        key.as_bytes().get(name.len()) == Some(&b'[')
+            && key
+                .get(..name.len())
+                .is_some_and(|base| base.eq_ignore_ascii_case(name))
+    };
+    state.string_table.keys().any(is_element) && !state.ext.is_external(&name.to_uppercase())
+}
+
+/// The text of an element of an array of strings ([`is_text_array`]).
+fn text_element(element: Pair<Rule>, state: &mut State) -> Result<String, RunError> {
+    let (line_no, preview) = get_error_context(&element, state);
+    let key = interpret_variable_array(element, state)?.pop().unwrap_or_default();
+    match state.string_table.get(&key).cloned() {
+        Some(text) => {
+            state.note_read(&key);
+            Ok(text)
+        }
+        None if state.allow_undefined_variables => {
+            crate::state::emit_warning(format_args!(
+                "Warning: Variable array element '{key}' is undefined, read as an empty string"
+            ));
+            state.note_undefined_read(&key, line_no);
+            Ok(String::new())
+        }
+        None => Err(ParsingError::UnknownVariable {
+            line_no,
+            preview,
+            variable: key,
+        }
+        .at_run(Cause::Value)),
+    }
+}
+
+/// The value of the served variable that alone makes up `expression`, in
+/// parentheses or not. Only the provider knows whether it holds a string.
+fn lone_served_value(expression: &Pair<Rule>, state: &mut State) -> Result<Option<ExternalValue>, RunError> {
+    if !state.ext.has_external() || expression.as_rule() != Rule::expression {
+        return Ok(None);
+    }
+    let mut parts = expression.clone().into_inner();
+    let (Some(primary), None) = (parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let Some(operand) = primary.into_inner().next() else {
+        return Ok(None);
+    };
+    if operand.as_rule() == Rule::expression {
+        return lone_served_value(&operand, state);
+    }
+    let Some((name, indices)) = external_target(&operand, state)? else {
+        return Ok(None);
+    };
+    let (line_no, preview) = get_error_context(&operand, state);
+    external_result(state.ext.read_value(&name, &indices), &name, line_no, preview).map(Some)
 }
 
 /// Evaluate one side of a comparison. A served variable is read as text when
@@ -1825,7 +1907,18 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     // string-returning function such as SPRINT/SUBSTR). All are stored as text.
     let rhs_is_string = matches!(expression_pair.as_rule(), Rule::string_value | Rule::string_expression)
         || (expression_pair.as_rule() == Rule::expression && expression_is_string(&expression_pair, state));
-    if rhs_is_string {
+    let mut served_text = None;
+    if !rhs_is_string && is_string_target(&variable_pair, state) {
+        match lone_served_value(&expression_pair, state)? {
+            Some(ExternalValue::Text(text)) => served_text = Some(text),
+            Some(ExternalValue::Number(_)) => {
+                let key = variable_pair.as_str().trim().to_uppercase();
+                return Err(number_to_string_error(&key, element_line_no, element_preview));
+            }
+            None => {}
+        }
+    }
+    if rhs_is_string || served_text.is_some() {
         // The block check refuses text as written; a STRING variable is known only here.
         if let Some((name, _)) = external_target(&variable_pair, state)? {
             return Err(
@@ -1835,7 +1928,10 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
                 .at_run(Cause::Type),
             );
         }
-        let text = evaluate_string(expression_pair.clone(), state)?;
+        let text = match served_text {
+            Some(text) => text,
+            None => evaluate_string(expression_pair.clone(), state)?,
+        };
         // STRING[<index>] = <one char>: write a single character into a string
         // variable (manual 4.1.4.8), as opposed to reassigning the whole string.
         if variable_pair.as_rule() == Rule::variable_array {
@@ -1963,13 +2059,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     } else if state.string_table.contains_key(&key) {
         // Keep every name in exactly one type: a STRING variable must not
         // silently become numeric (a real control raises a type error).
-        return Err(ParsingError::with_context(
-            element_line_no,
-            element_preview,
-            "assignment".to_string(),
-            format!("'{key}' is a STRING variable; it cannot be assigned a number"),
-        )
-        .at_run(Cause::Type));
+        return Err(number_to_string_error(&key, element_line_no, element_preview));
     } else {
         state.note_assignment(&key, written, element_line_no, element_column)?;
         let stored = state.store_number(key.clone(), local_value, element_line_no)?;
@@ -1977,6 +2067,27 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     };
 
     Ok(Assigned::new(target, key, Some(local_value)))
+}
+
+/// Whether an assignment to `target` stores a string. Asked only when a
+/// provider serves variables: the type of every other value is known.
+fn is_string_target(target: &Pair<Rule>, state: &State) -> bool {
+    if !state.ext.has_external() || target.as_rule() != Rule::variable {
+        return false;
+    }
+    let key = target.as_str().trim().to_uppercase();
+    state.string_table.contains_key(&key)
+        || state.declaring && matches!(state.var_types.get(&key), Some(VarType::Str(_)))
+}
+
+fn number_to_string_error(key: &str, line_no: usize, preview: String) -> RunError {
+    ParsingError::with_context(
+        line_no,
+        preview,
+        "assignment".to_string(),
+        format!("'{key}' is a STRING variable; it cannot be assigned a number"),
+    )
+    .at_run(Cause::Type)
 }
 
 /// Write a single character into a STRING variable: `STRING[<index>] = "<char>"`
@@ -2146,6 +2257,7 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunErr
         }
         Rule::concat_operand => evaluate_string(pair.into_inner().next().expect("concat_operand has one child"), state),
         Rule::arith_fun => evaluate_string_function(pair, state),
+        Rule::variable_array => text_element(pair, state),
         Rule::expression => {
             if expression_is_string(&pair, state) {
                 let prim = pair
@@ -2160,7 +2272,7 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunErr
                         Ok(state.string_table.get(&key).cloned().unwrap_or_default())
                     }
                     Rule::arith_fun => evaluate_string_function(prim, state),
-                    Rule::string_value => evaluate_string(prim, state),
+                    Rule::string_value | Rule::variable_array => evaluate_string(prim, state),
                     // Parenthesized: recurse into the wrapped expression (mirrors
                     // the recursive case in expression_is_string above).
                     Rule::expression => evaluate_string(prim, state),
@@ -2169,9 +2281,14 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunErr
                     ),
                 }
             } else {
+                let number = match lone_served_value(&pair, state)? {
+                    Some(ExternalValue::Text(text)) => return Ok(text),
+                    Some(ExternalValue::Number(number)) => number,
+                    None => evaluate_expression(pair, state)?,
+                };
                 // A number joined by << (manual 4.1.4.1): plain integer, or a
                 // real with up to 10 decimals, trailing zeros trimmed.
-                Ok(format_nc_concat_number(evaluate_expression(pair, state)?))
+                Ok(format_nc_concat_number(number))
             }
         }
         other => {
@@ -2474,22 +2591,16 @@ fn format_sprint_spec(
             }
         }
         'B' => {
-            let truthy = if arg_is_string(arg, state) {
-                !evaluate_string(arg.clone(), state)?.is_empty()
-            } else {
-                eval_number_arg(arg, state, line_no, preview)? != 0.0
+            let truthy = match evaluate_either_arg(arg, state, line_no, preview)? {
+                ExternalValue::Text(text) => !text.is_empty(),
+                ExternalValue::Number(number) => number != 0.0,
             };
             (if truthy { "TRUE" } else { "FALSE" }).to_string()
         }
-        'C' => {
-            if arg_is_string(arg, state) {
-                evaluate_string(arg.clone(), state)?
-                    .chars()
-                    .next()
-                    .map(String::from)
-                    .unwrap_or_default()
-            } else {
-                let code = eval_number_arg(arg, state, line_no, preview)?.round();
+        'C' => match evaluate_either_arg(arg, state, line_no, preview)? {
+            ExternalValue::Text(text) => text.chars().next().map(String::from).unwrap_or_default(),
+            ExternalValue::Number(number) => {
+                let code = number.round();
                 if !(0.0..=255.0).contains(&code) {
                     return Err(
                         sprint_err(line_no, preview, format!("%c character code {code} is outside 0..255"))
@@ -2498,7 +2609,7 @@ fn format_sprint_spec(
                 }
                 ((code as u8) as char).to_string()
             }
-        }
+        },
         other => {
             return Err(sprint_err(
                 line_no,
@@ -2525,6 +2636,22 @@ fn arg_is_string(arg: &Pair<Rule>, state: &State) -> bool {
         Rule::string | Rule::string_value | Rule::string_expression => true,
         Rule::expression => expression_is_string(arg, state),
         _ => false,
+    }
+}
+
+/// Evaluate a function argument that takes a number or a string.
+fn evaluate_either_arg(
+    arg: &Pair<Rule>,
+    state: &mut State,
+    line_no: usize,
+    preview: &str,
+) -> Result<ExternalValue, RunError> {
+    if arg_is_string(arg, state) {
+        return evaluate_string(arg.clone(), state).map(ExternalValue::Text);
+    }
+    match lone_served_value(arg, state)? {
+        Some(value) => Ok(value),
+        None => eval_number_arg(arg, state, line_no, preview).map(ExternalValue::Number),
     }
 }
 

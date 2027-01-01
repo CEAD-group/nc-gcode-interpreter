@@ -37,6 +37,13 @@ pub enum ExternalError {
     Failed(String),
 }
 
+/// What a served variable holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExternalValue {
+    Number(f64),
+    Text(String),
+}
+
 /// Answers reads and receives writes of the variables the interpreter does
 /// not own. Called in program order, after the rows that precede the access
 /// were handed to the consumer.
@@ -47,6 +54,11 @@ pub trait ExternalVariables: Send {
     /// compares it with a string.
     fn read_text(&mut self, name: &str, _indices: &[ExternalIndex]) -> Result<String, ExternalError> {
         Err(ExternalError::Failed(format!("{name} is not served as a string")))
+    }
+    /// The value of a served variable where the program takes a number or a
+    /// string, such as the argument of a string function.
+    fn read_value(&mut self, name: &str, indices: &[ExternalIndex]) -> Result<ExternalValue, ExternalError> {
+        self.read(name, indices).map(ExternalValue::Number)
     }
     /// A frame value assigned to a served variable: `CTRANS(X, 10) : CROT(Z, 90)`.
     fn write_frame(
@@ -496,6 +508,15 @@ impl ExtState {
             .lock()
             .expect("provider mutex poisoned")
             .read_text(name, indices)
+    }
+
+    pub fn read_value(&self, name: &str, indices: &[ExternalIndex]) -> Result<ExternalValue, ExternalError> {
+        let provider = self.provider.as_ref().expect("external name without provider");
+        self.flush_rows()?;
+        provider
+            .lock()
+            .expect("provider mutex poisoned")
+            .read_value(name, indices)
     }
 
     pub fn write_frame(&self, name: &str, indices: &[ExternalIndex], frame: &[FrameTerm]) -> Result<(), ExternalError> {

@@ -299,6 +299,16 @@ released to PyPI.
   spaces. A value above 2147483647 is refused (`value_out_of_range`), because
   the manual limits them to INT.
 
+- A string from outside is text to every string function: `read` of an
+  `external_variables` provider may return a `str` for the argument of
+  `MATCH`, `INDEX`, `RINDEX`, `MINDEX`, `STRLEN`, `NUMBER`, `ISNUMBER`,
+  `SUBSTR` and `SPRINT`, for an operand of `<<`, for a STRING parameter and in
+  an assignment to a STRING variable, and not only in a comparison with a
+  string. `MATCH($MN_RMR_ID_INFO[0], "R100")` failed with "must be real number,
+  not str". The same holds for an array element given as text in `variables`
+  or `start` (`{"$MN_RMR_ID_INFO[0]": "..."}`), which was accepted and then
+  reported as undefined.
+
 - An arithmetic fault stops the run on the line that computes it, as the
   control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
   type conversion) (#184). Before, `R3=100/R1` with `R1=0` stored `inf`, which then

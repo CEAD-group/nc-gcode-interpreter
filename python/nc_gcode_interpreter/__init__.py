@@ -72,8 +72,8 @@ class ExternalVariables(Protocol):
     ``indices`` holds the array indices as ints, or the axis name where an
     axis is used as index (``$AA_IW[X]`` gives ``("X",)``).
 
-    Where the program compares a served variable with a string, ``read`` must
-    return a ``str``. A frame assignment (``$P_UIFR[1] = CTRANS(X, 10) :
+    ``read`` returns a ``str`` for a variable that holds a string. Where the
+    program compares it with a string it must. A frame assignment (``$P_UIFR[1] = CTRANS(X, 10) :
     CROT(Z, 90)``) reaches ``write`` as ``[("CTRANS", ("X", 10.0)), ("CROT",
     ("Z", 90.0))]``.
 
