@@ -1148,14 +1148,20 @@ impl Walker<'_> {
         self.words[word as usize].group = g_group(text);
     }
 
-    /// A synchronized action: its first keyword and the rest of the block.
+    /// A synchronized action: the number of its `ID=` or `IDS=`, its first keyword and the rest of the block.
     fn synchronized_action(&mut self, pair: Pair<Rule>) {
         let span = pair_range(&pair);
-        let keyword = pair.into_inner().next().map(|p| pair_range(&p));
+        let (mut number, mut keyword) = (None, None);
+        for part in pair.into_inner() {
+            match part.as_rule() {
+                Rule::sync_id => number = part.into_inner().next().map(|p| pair_range(&p)),
+                _ => keyword = Some(pair_range(&part)),
+            }
+        }
         let value = keyword
             .as_ref()
             .and_then(|keyword| self.rest_after(keyword.end, span.end));
-        self.push(None, WordKind::SynchronizedAction, span, keyword, None, value);
+        self.push(None, WordKind::SynchronizedAction, span, keyword, number, value);
     }
 
     /// Words written without a blank between them, which the grammar spans as one.
@@ -1709,8 +1715,11 @@ pub(crate) mod tests {
             ("CALL FOO", "FOO follows the call CALL"),
             ("DEFINE XX AS Y", "XX follows the call DEFINE"),
             ("DEFINE X AS Y", "The word 'X' is not supported"),
-            ("WHEN TRUE DO M3", "A synchronized action"),
-            ("ID=1 EVERY $AA_IM[X]>5 DO M8", "A synchronized action"),
+            (
+                "X1 WHEN TRUE DO M3",
+                "A synchronized action in a block with other words",
+            ),
+            ("ID=1 EVERY $AA_IM[X]>5", "A synchronized action without DO"),
             ("N10G55", "The words of a block must be separated by a space"),
             ("TRANS X1Y2", "The word 'X1Y2' is not supported"),
             ("ACC=50", "ACC without an axis index"),

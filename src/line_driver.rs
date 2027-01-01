@@ -1774,15 +1774,13 @@ mod tests {
             let _guard = env_lock();
             run(program, true, false).err().expect(program).to_string()
         };
-        // A synchronized action is refused whole, whatever its words look like.
-        for program in [
-            "ID=1 DO R1=5",
-            "WHEN $AA_IM[X]>5 DO M3",
-            "ID=1 DO M3S1000",
-            "X10Y20 DO R1=1",
-            "N10G55 DO R1=5",
-            "TRANS X10Y20 DO R1=1",
-        ] {
+        // A synchronized action is taken whole, whatever its words look like: alone in its block it is skipped.
+        for program in ["ID=1 DO R1=5", "WHEN $AA_IM[X]>5 DO M3", "ID=1 DO M3S1000"] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            run(program, true, false).expect(program);
+        }
+        for program in ["X10Y20 DO R1=1", "N10G55 DO R1=5", "TRANS X10Y20 DO R1=1"] {
             let message = refusal(program);
             assert!(message.contains("A synchronized action"), "{program}: {message}");
         }
@@ -2311,6 +2309,10 @@ M30
             "X1\nWHEN $AA_IW[X]>5 DO M3",
             "X1\nID=2 WHENEVER R1==0 DO R2=1",
             "X1\nN20 X2 DO R1=5",
+            "X1\nAA: IDS = 3 EVERY G710 R1==0 DO POS[X]=5 ELSE MOV[Y]=1 ; note\nX2",
+            "R1=0\nWHILE R1<3\nR1=R1+1\nDO $R2=\"a;b\" ELX=5\nDO $R3=1\nENDWHILE\nX9",
+            "X1\nWHEN DO M8",
+            "X1\nEVERY R1==0",
             "FROM=1 EVERY=2 WHEN=3\nX=FROM+EVERY+WHEN",
             // Loops: a setting made in a loop body carries on after it.
             "R1=0\nWHILE R1<3\nR1=R1+1\nJERKLIM[X]=R1*10\nX=R1\nENDWHILE\nX9",

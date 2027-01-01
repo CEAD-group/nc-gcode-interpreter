@@ -1124,9 +1124,9 @@ def nc_source_map(
     block before it evaluates a value: the parse error, an unbalanced control
     structure, or a block refused as written (a skip marker ``/``, words
     without spaces between them (#140), a word that is no valid name, a
-    synchronized action, a per-axis setting without its axis index, a second
-    call, an unknown G code or function, a frame instruction with words it
-    does not take, ...). A refused block keeps its kind and its words.
+    synchronized action beside other words, a per-axis setting without its
+    axis index, a second call, an unknown G code or function, a frame
+    instruction with words it does not take, ...). A refused block keeps its kind and its words.
 
     Which blocks are refused depends on the names given to the run, so pass
     the ones the run gets: ``subprograms`` (a word that is a supplied

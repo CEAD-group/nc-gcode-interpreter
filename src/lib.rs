@@ -21,6 +21,7 @@ pub mod start;
 mod state;
 mod structure_scan;
 pub mod subprogram;
+mod synchronized_action;
 pub mod undeclared;
 mod words;
 // Only the Python bindings interpret on a worker thread.

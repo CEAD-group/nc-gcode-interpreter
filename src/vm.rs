@@ -315,7 +315,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
                 }
                 ControlOutcome::Flow(f) => flow = f,
             },
-            Rule::synchronized_action => super::closer_action(&item, &mut checked, &flow, state)?,
+            Rule::synchronized_action => super::synchronized_action(&item, &mut checked, &flow, output, state)?,
             other => {
                 let (line_no, preview) = get_error_context(&item, state);
                 return Err(ParsingError::UnexpectedRule {

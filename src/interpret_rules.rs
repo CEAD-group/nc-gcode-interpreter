@@ -4239,21 +4239,37 @@ fn closer_reached(checked: &mut CheckedBlock, state: &State) -> Result<(), RunEr
     }
 }
 
-/// The synchronized action `item` of a checked block stands after the
-/// closer of its control structure. Refuse it when the structure ended
-/// there without a pass (an IF, a loop that ran no pass), and not when a
-/// jump or the end of the program left it.
-pub(crate) fn closer_action<'i>(
+/// The synchronized action `item` of a checked block. Alone in its block it
+/// is skipped: none of its words runs, and its text stands in the row as that
+/// of a call the interpreter does not run. After the closer of a control
+/// structure it is refused when the structure ended there without a pass (an
+/// IF, a loop that ran no pass), and not when a jump or the end of the
+/// program left it.
+pub(crate) fn synchronized_action<'i>(
     item: &Pair<'i, Rule>,
     checked: &mut CheckedBlock<'i>,
     flow: &BlockFlow,
-    state: &State,
+    output: &mut Output,
+    state: &mut State,
 ) -> Result<(), RunError> {
     match (checked.take_closer_action(), flow) {
-        (Some(action), BlockFlow::Continue) => Err(closer_action_error(&action, state)),
-        (Some(_), _) => Ok(()),
-        (None, _) => Err(unchecked(item, "a synchronized action", state).at_run(Cause::Internal)),
+        (Some(action), BlockFlow::Continue) => return Err(closer_action_error(&action, state)),
+        (Some(_), _) => return Ok(()),
+        (None, _) => {}
     }
+    let mut skipped = std::mem::take(&mut state.skipped_actions);
+    let call = output.call_context().map(|call| (call.path.as_str(), call.call_line));
+    skipped.add(call, item.line_col().0, || {
+        let actions = crate::block_check::synchronized_actions(item);
+        crate::synchronized_action::axis_moves(actions, |name| state.is_channel_axis(name))
+    });
+    state.skipped_actions = skipped;
+    let last = output.last_mut().expect("Output vector should not be empty");
+    last.insert(
+        "non_returning_function_call",
+        Value::Str(item.as_str().trim_end().to_string()),
+    );
+    Ok(())
 }
 
 /// Run one block. `accepted` is what the block's scope keeps of the block check, `None` at first.
@@ -4288,7 +4304,7 @@ pub(crate) fn interpret_block(
                     // execution; at execution time they are inert.
                     Rule::label_def => {}
                     Rule::control => flow = interpret_control(item, &mut checked, output, state)?,
-                    Rule::synchronized_action => closer_action(&item, &mut checked, &flow, state)?,
+                    Rule::synchronized_action => synchronized_action(&item, &mut checked, &flow, output, state)?,
                     Rule::definition => interpret_definition(item, output, state)?,
                     Rule::frame_op => interpret_frame_op(item, checked.witness(), state)?,
                     // A call binds the header's parameters before the body

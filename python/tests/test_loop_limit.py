@@ -122,8 +122,8 @@ def test_the_message_names_the_parameter_to_raise():
     with pytest.raises(NcError) as info:
         nc_to_dataframe("G1 F1\nFOR R1=1 TO 9\nX=R1\nENDFOR\n", iteration_limit=5)
     assert str(info.value) == (
-        "Loop limit of 5 reached on line 2: FOR R1=1 TO 9"
-        " (raise iteration_limit to allow more passes)"
+        "Loop did not end after 5 passes on line 2: FOR R1=1 TO 9."
+        " Check its end condition (iteration_limit sets how many passes may run)"
     )
 
 

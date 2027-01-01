@@ -25,6 +25,7 @@ mod start;
 mod state;
 mod structure_scan;
 mod subprogram;
+mod synchronized_action;
 mod types;
 mod undeclared;
 mod words;

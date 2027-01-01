@@ -165,7 +165,13 @@ pub(crate) fn check_block<'i>(
     let mut order = CallOrder::default();
     let mut action = None;
     let mut structure = false;
+    // Whether the block holds nothing but a number, a label, a synchronized action and a comment.
+    let mut alone = true;
     for item in items {
+        alone &= matches!(
+            item.as_rule(),
+            Rule::block_number | Rule::label_def | Rule::synchronized_action | Rule::comment
+        );
         structure |= item.as_rule() == Rule::control && item.clone().into_inner().next().is_some_and(is_structure);
         let word = match item.as_rule() {
             Rule::statement => item.clone().into_inner().next(),
@@ -207,7 +213,10 @@ pub(crate) fn check_block<'i>(
     // The rules about a whole block come before the rules about its words.
     // An action after a control structure stands on its closer line, which the run reaches later.
     if let Some(action) = action.as_ref().filter(|_| !structure) {
-        return Err(synchronized_action_error(action, locate));
+        if !alone {
+            return Err(synchronized_action_error(action, locate));
+        }
+        synchronized_action_form(action, locate)?;
     }
     preset.verdict(&calls, locate)?;
     order.verdict()?;
@@ -215,7 +224,7 @@ pub(crate) fn check_block<'i>(
     Ok(CheckedBlock {
         witness: Checked(()),
         calls: calls.into_iter(),
-        closer_action: action,
+        closer_action: action.filter(|_| structure),
     })
 }
 
@@ -647,16 +656,54 @@ fn context_error(pair: &Pair<Rule>, context: &str, message: String, locate: Loca
     ParsingError::with_context(line_no, preview, context.to_string(), message)
 }
 
-/// The actions of a synchronized action belong to the main run (manual 4.18),
-/// so no word of its block runs as an ordinary statement.
+/// A synchronized action with other words in its block, which the control does not allow either.
 pub(crate) fn synchronized_action_error(action: &Pair<Rule>, locate: Locate) -> ParsingError {
     let (line_no, preview) = locate(action);
     ParsingError::UnsupportedStatement {
         line_no,
         preview,
-        statement: "A synchronized action (NC programming manual 4.18)".to_string(),
-        hint: "Synchronized actions are not executed by this interpreter, so the block is refused, not run as ordinary statements.".to_string(),
+        statement: "A synchronized action in a block with other words".to_string(),
+        hint: "It must be alone in its block (NC programming manual 4.18.1): write it on a line of its own."
+            .to_string(),
     }
+}
+
+/// The keyword of a synchronized action and the text after it.
+fn synchronized_action_parts<'i>(action: &Pair<'i, Rule>) -> (&'i str, &'i str) {
+    let keyword = action
+        .clone()
+        .into_inner()
+        .find(|part| part.as_rule() == Rule::sync_action_kw)
+        .expect("a synchronized action has a keyword");
+    let text = action.as_str();
+    (
+        keyword.as_str(),
+        &text[keyword.as_span().end() - action.as_span().start()..],
+    )
+}
+
+/// The actions of a synchronized action the check accepted.
+pub(crate) fn synchronized_actions<'i>(action: &Pair<'i, Rule>) -> &'i str {
+    let (keyword, rest) = synchronized_action_parts(action);
+    crate::synchronized_action::actions_of(keyword, rest).unwrap_or_default()
+}
+
+/// Refuse a synchronized action without a condition, `DO` or an action.
+fn synchronized_action_form(action: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    let (keyword, rest) = synchronized_action_parts(action);
+    crate::synchronized_action::actions_of(keyword, rest)
+        .map(|_| ())
+        .map_err(|missing| {
+            let (line_no, preview) = locate(action);
+            ParsingError::UnsupportedStatement {
+                line_no,
+                preview,
+                statement: format!("A synchronized action {missing}"),
+                hint: "Its form is [ID=<n> | IDS=<n>] [WHEN | WHENEVER | FROM | EVERY <condition>] DO <actions> \
+                       (NC programming manual 4.18.1)."
+                    .to_string(),
+            }
+        })
 }
 
 /// The words of a block are separated by blanks (#140); the grammar spans words written together as one pair.

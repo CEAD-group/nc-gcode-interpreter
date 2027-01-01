@@ -338,34 +338,6 @@ def test_start_profile_answers_the_warning(capfd, profile, warning):
 
 
 @PATHS
-@pytest.mark.parametrize(
-    "block",
-    [
-        "DO ACC[X]=50",
-        "ID=1 DO JERKLIM[X]=50",
-        "IDS=1 DO VELOLIM[X]=50",
-        "DO FGREF[A]=5",
-        "ID=1 DO R1=5",
-        "do R1=5",
-        "N40 DO $R1=$AC_TIME",
-        "WHEN $AA_IM[X]>5 DO M3",
-        "ID=3 WHENEVER $AA_IW[X]>5 DO R1=1",
-        "EVERY R1==1 DO POS[X]=10",
-        "IDS=4 FROM $AA_IW[X]>=5 DO M8",
-        "X2 DO R1=5",
-    ],
-)
-def test_synchronized_actions_are_refused(monkeypatch, path, block):
-    """A synchronized action runs in the main run (manual 4.18), not as statements of the program."""
-    set_path(monkeypatch, path)
-    for options in ({}, {"allow_undefined_variables": True}):
-        error = error_of(f"R1=0\nX1\n{block}\nX=R1\n", **options)
-        assert (error.kind, error.line) == ("unsupported_statement", 3), str(error)
-        assert "synchronized action (NC programming manual 4.18)" in str(error)
-        assert "not executed by this interpreter" in str(error)
-
-
-@PATHS
 def test_synchronized_action_keywords_stay_variable_names(monkeypatch, path):
     set_path(monkeypatch, path)
     _, state = nc_to_dataframe("FROM=3 EVERY=FROM+1\nX=EVERY\nM30\nDO R1=5\n")
@@ -462,7 +434,7 @@ def test_streaming_and_indexed_drivers_agree(monkeypatch, capfd, stage1, min_byt
     }
     frames = list(nc_to_batches(program, batch_size=2))
     assert_frame_equal(pl.concat(frames, how="diagonal").select(df.columns), df)
-    for bad, kind in [("ACC[X]=50.5", "value_out_of_range"), ("DO ACC[X]=50", "unsupported_statement")]:
+    for bad, kind in [("ACC[X]=50.5", "value_out_of_range"), ("X1 DO ACC[X]=50", "unsupported_statement")]:
         error = error_of(f"X1\n{bad}\nX2\n")
         assert (error.kind, error.line) == (kind, 2)
 

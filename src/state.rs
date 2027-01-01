@@ -188,6 +188,8 @@ pub struct State {
     pub seen_jump_targets: HashSet<String>,
     /// Unsupported NC addresses already warned about (once per run).
     warned_addresses: HashSet<String>,
+    /// The synchronized actions skipped so far, for the warning at the end of the run.
+    pub(crate) skipped_actions: crate::synchronized_action::SkippedActions,
     /// Axis starts assumed by IC() before any position (axis, machine value), handed to the flattener at block end.
     pub assumed_starts: Vec<(String, f64)>,
     /// The frame the `frame_*` columns and frame events last reported.
@@ -336,6 +338,7 @@ impl State {
             jump_scopes: Vec::new(),
             seen_jump_targets: HashSet::new(),
             warned_addresses: HashSet::new(),
+            skipped_actions: Default::default(),
             assumed_starts: Vec::new(),
             emitted_frame: None,
             frame_cause: None,

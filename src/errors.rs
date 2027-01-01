@@ -83,7 +83,7 @@ Details: {message}
     InvalidCondition,
     #[error("Unexpected operator: {operator}")]
     UnexpectedOperator { operator: String },
-    #[error("Loop limit of {limit} reached on line {line_no}: {preview} (raise iteration_limit to allow more passes)")]
+    #[error("Loop did not end after {limit} passes on line {line_no}: {preview}. Check its end condition (iteration_limit sets how many passes may run)")]
     LoopLimit {
         limit: String,
         line_no: usize,
