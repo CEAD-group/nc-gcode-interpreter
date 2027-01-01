@@ -115,15 +115,8 @@ pub fn nc_to_table_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
-    if let Some(name) = extensions.duplicate_subprogram() {
-        return Err(ParsingError::with_context(
-            0,
-            String::new(),
-            "subprograms".to_string(),
-            format!("more than one entry for {name} (names are not case-sensitive)"),
-        ));
-    }
+    )?;
+    extensions.check()?;
     state.ext = crate::subprogram::ExtState::new(extensions);
     // Definitions, variables and start are global: applied before the main
     // program opens its own level.
@@ -133,7 +126,7 @@ pub fn nc_to_table_with(
     output.seed_first_row(seed);
     install_flattener(&mut output, &state, flatten_tolerance)?;
     let source: SourceText = input.into();
-    output.set_source(source.clone(), state.is_axis("F"));
+    output.set_source(source.clone(), &state);
     interpret_source(source, &mut state, &mut output)?;
     let rows = output.finish_into(&mut state)?;
 
@@ -155,19 +148,96 @@ pub(crate) fn build_state(
     iteration_limit: usize,
     axis_index_map: Option<HashMap<String, usize>>,
     allow_undefined_variables: bool,
-) -> State {
-    // Use the override if provided, otherwise use the default identifiers
-    let mut axis_identifiers: Vec<String> =
-        axis_identifiers.unwrap_or_else(|| DEFAULT_AXIS_IDENTIFIERS.iter().map(|&s| s.to_string()).collect());
-    if let Some(extra_axes) = extra_axes {
-        axis_identifiers.extend(extra_axes);
-    }
-    state::State::new(
+) -> Result<State, ParsingError> {
+    let axis_identifiers = resolve_axis_identifiers(axis_identifiers, extra_axes)?;
+    let axis_index_map = axis_index_map
+        .map(|map| canonical_axis_index_map(&axis_identifiers, map))
+        .transpose()?;
+    Ok(state::State::new(
         axis_identifiers,
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    )
+    ))
+}
+
+/// The axes of a run by canonical name: the override or the defaults, then
+/// the extra axes. A name whose axis is already known counts once, whatever
+/// its spelling. A name the grammar cannot read is an `invalid_input` error.
+pub(crate) fn resolve_axis_identifiers(
+    axis_identifiers: Option<Vec<String>>,
+    extra_axes: Option<Vec<String>>,
+) -> Result<Vec<String>, ParsingError> {
+    let base = match axis_identifiers {
+        Some(names) => names,
+        None => DEFAULT_AXIS_IDENTIFIERS.iter().map(|&s| s.to_string()).collect(),
+    };
+    let configured = base
+        .into_iter()
+        .map(|name| ("axis_identifiers", name))
+        .chain(extra_axes.into_iter().flatten().map(|name| ("extra_axes", name)));
+    let mut axes: Vec<String> = Vec::new();
+    for (field, name) in configured {
+        if !is_identifier(&name) {
+            return Err(ParsingError::InvalidInput {
+                field: field.to_string(),
+                message: format!(
+                    "{name:?} cannot be an axis name: a name is ASCII letters, digits and underscores, \
+                     and does not start with a digit"
+                ),
+            });
+        }
+        let axis = state::canonical_axis_name(&name);
+        if !axes.contains(&axis) {
+            axes.push(axis);
+        }
+    }
+    Ok(axes)
+}
+
+/// Whether `name` has the shape of the grammar's `identifier` rule, the only
+/// form in which a program can write an axis name.
+fn is_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// `axis_index_map` keyed by canonical axis name, which is how
+/// `State::get_axis_index` looks an axis up. A key that is not an axis, or
+/// two keys that name the same axis, is an `invalid_input` error (#170).
+pub(crate) fn canonical_axis_index_map(
+    axis_identifiers: &[String],
+    map: HashMap<String, usize>,
+) -> Result<HashMap<String, usize>, ParsingError> {
+    let invalid = |message: String| ParsingError::InvalidInput {
+        field: "axis_index_map".to_string(),
+        message,
+    };
+    // Sorted, so the key an error names does not depend on hash order.
+    let mut entries: Vec<(String, usize)> = map.into_iter().collect();
+    entries.sort();
+    let mut canonical: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    let mut written: HashMap<String, String> = HashMap::with_capacity(entries.len());
+    for (key, index) in entries {
+        let axis = state::canonical_axis_name(&key);
+        if !axis_identifiers.contains(&axis) {
+            return Err(invalid(format!(
+                "'{key}' is not an axis; the axes are {} (extend them with extra_axes or axis_identifiers)",
+                axis_identifiers.join(", ")
+            )));
+        }
+        if let Some(other) = written.get(&axis) {
+            return Err(invalid(format!(
+                "'{other}' and '{key}' name the same axis {axis} (axis names are not case-sensitive)"
+            )));
+        }
+        canonical.insert(axis.clone(), index);
+        written.insert(axis, key);
+    }
+    Ok(canonical)
 }
 
 /// Install the curve flattener on the output when a tolerance was given
@@ -251,14 +321,14 @@ pub fn nc_to_row_stream_with_comment_rows(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
+    )?;
     state.ext.omit_comment_rows = !comment_rows;
     let seed = apply_inputs(inputs, &mut state)?;
     let mut output = OutputRows::stream(sender);
     output.seed_first_row(seed);
     install_flattener(&mut output, &state, flatten_tolerance)?;
     let source: SourceText = input.into();
-    output.set_source(source.clone(), state.is_axis("F"));
+    output.set_source(source.clone(), &state);
     interpret_source(source, &mut state, &mut output)?;
     output.finish_into(&mut state)?;
     Ok(state)
@@ -377,15 +447,8 @@ pub fn nc_to_batch_stream_with(
         iteration_limit,
         axis_index_map,
         allow_undefined_variables,
-    );
-    if let Some(name) = extensions.duplicate_subprogram() {
-        return Err(ParsingError::with_context(
-            0,
-            String::new(),
-            "subprograms".to_string(),
-            format!("more than one entry for {name} (names are not case-sensitive)"),
-        ));
-    }
+    )?;
+    extensions.check()?;
     let defer_rows = extensions.defer_rows;
     let reject_undeclared = extensions.reject_undeclared_assignments;
     let list_undeclared = extensions.include_undeclared_names || reject_undeclared;
@@ -410,7 +473,7 @@ pub fn nc_to_batch_stream_with(
     output.seed_first_row(seed);
     install_flattener(&mut output, &state, flatten_tolerance)?;
     let source: SourceText = input.into();
-    output.set_source(source.clone(), state.is_axis("F"));
+    output.set_source(source.clone(), &state);
     interpret_source(source, &mut state, &mut output)?;
     output.finish_into(&mut state)?;
     // Raised after the last row, so the error names every undeclared name of the run.
@@ -556,6 +619,13 @@ fn describe_parse_error(error: &pest::error::Error<Rule>) -> String {
     }
     match &error.variant {
         ErrorVariant::ParsingError { positives, .. } if !positives.is_empty() => {
+            // Every block may end in a synchronized action, which is refused: not worth offering.
+            let positives: Vec<Rule> = positives
+                .iter()
+                .copied()
+                .filter(|rule| !matches!(rule, Rule::synchronized_action | Rule::sync_action_kw))
+                .collect();
+            let positives = &positives[..];
             if let Some(message) = describe_structure_head_text(error, positives) {
                 return message;
             }
@@ -682,6 +752,7 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::block_number => "a block number",
         Rule::frame_op | Rule::frame_kw => "a frame instruction (TRANS/ROT/...)",
         Rule::m_command => "an M code",
+        Rule::unseparated_words | Rule::call_shaped => "a word",
         Rule::g_command | Rule::g_command_numbered => "a G code",
         Rule::op_add
         | Rule::op_sub
@@ -903,7 +974,7 @@ mod interpret_speed {
 
         // interpret + materialize into a Vec<Row> collect sink (no table build)
         let start = Instant::now();
-        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true);
+        let mut state = build_state(None, extra.clone(), 10_000, aim.clone(), true).unwrap();
         let mut output = OutputRows::collect();
         interpret_file(&input, &mut state, &mut output).expect("interpret");
         let rows = output.finish().expect("finish");
@@ -923,6 +994,7 @@ mod interpret_speed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::axis_settings::AxisSetting;
     use crate::output::Column;
 
     fn interpret(input: &str) -> Table {
@@ -963,7 +1035,7 @@ mod tests {
         let ptr = program.as_ptr();
         let source = SourceText::from(program);
         assert_eq!(source.as_str().as_ptr(), ptr);
-        let mut state = build_state(None, None, 10000, None, false);
+        let mut state = build_state(None, None, 10000, None, false).unwrap();
         state.set_source(source.clone());
         assert_eq!(state.get_line(2), Some("X10 Y="));
         assert_eq!(state.get_line(2).unwrap().as_ptr(), source.as_str()[14..].as_ptr());
@@ -1125,6 +1197,48 @@ mod tests {
         assert_eq!(names[fgref_at + 1], "FGREF[RA1]");
     }
 
+    /// #170: the map is keyed by canonical axis name whatever case the caller wrote.
+    #[test]
+    fn axis_index_map_keys_are_canonical_axis_names() {
+        let axes = resolve_axis_identifiers(None, Some(vec!["ELX".to_string()])).unwrap();
+        let map = |entries: &[(&str, usize)]| entries.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let canonical = canonical_axis_index_map(&axes, map(&[("x", 1), ("Elx", 4)])).unwrap();
+        assert_eq!(canonical, map(&[("X", 1), ("ELX", 4)]));
+        assert_eq!(canonical_axis_index_map(&axes, canonical.clone()).unwrap(), canonical);
+
+        let message = |entries: &[(&str, usize)]| {
+            let error = canonical_axis_index_map(&axes, map(entries)).unwrap_err();
+            assert_eq!(error.kind(), "invalid_input");
+            error.to_string()
+        };
+        assert!(message(&[("AX1", 1)]).contains("'AX1' is not an axis"));
+        assert!(message(&[("x", 1), ("X", 2)]).contains("'X' and 'x' name the same axis X"));
+    }
+
+    /// The configured axes are canonical once, so every later lookup agrees.
+    #[test]
+    fn configured_axes_are_canonical_axis_names() {
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        // An axis named again counts once, whatever its spelling.
+        assert_eq!(
+            resolve_axis_identifiers(names(&["x", "y", "X"]), names(&["elx", "ELX", "Y", "_a1"])).unwrap(),
+            ["X", "Y", "ELX", "_A1"]
+        );
+        let defaults = resolve_axis_identifiers(None, None).unwrap();
+        assert_eq!(resolve_axis_identifiers(None, names(&["E", "e"])).unwrap(), defaults);
+
+        for name in ["", " ELX", "ELX\n", "E 1", "X-1", "EL.X", "1X", "straße"] {
+            let error = resolve_axis_identifiers(None, names(&[name])).unwrap_err();
+            assert_eq!(error.kind(), "invalid_input");
+            let expected = format!("Invalid extra_axes: {name:?} cannot be an axis name");
+            assert!(error.to_string().starts_with(&expected), "{error}");
+        }
+        let error = resolve_axis_identifiers(names(&["X", "Y Z"]), None).unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("Invalid axis_identifiers: \"Y Z\" cannot"));
+    }
+
     /// An axis_index_map entry no longer turns FGREF into an indexed variable.
     #[test]
     fn fgref_ignores_axis_index_map() {
@@ -1153,6 +1267,314 @@ mod tests {
             matches!(err, ParsingError::UnexpectedAxis { ref axis, .. } if axis == "Q7"),
             "{err:?}"
         );
+    }
+
+    fn run_plain(src: &str) -> Result<(Table, State), ParsingError> {
+        nc_to_table(src, None, None, None, 10000, false, None, true, None)
+    }
+
+    /// ACC, JERKLIM and VELOLIM are modal per axis like FGREF (#168): one
+    /// forward-filled column per command and axis, never a variable.
+    #[test]
+    fn dynamics_overrides_are_modal_per_axis() {
+        let (table, state) = run_plain(
+            "X0
+JERKLIM[X]=150
+X1
+acc[ra1]=R1*2+80 VELOLIM[Y]=50
+JERKLIM[X]=R1+1
+X2
+",
+        )
+        .unwrap();
+        assert_eq!(
+            floats(&table, "JERKLIM[X]"),
+            &[None, Some(150.0), Some(150.0), Some(150.0), Some(1.0), Some(1.0)]
+        );
+        assert_eq!(
+            floats(&table, "ACC[RA1]")[2..],
+            [None, Some(80.0), Some(80.0), Some(80.0)]
+        );
+        assert_eq!(floats(&table, "VELOLIM[Y]")[3..], [Some(50.0), Some(50.0), Some(50.0)]);
+        assert!(!state
+            .symbol_table
+            .keys()
+            .any(|k| k.starts_with("ACC") || k.starts_with("JERKLIM") || k.starts_with("VELOLIM")));
+        let settings = &state.axis_settings;
+        assert_eq!(settings[AxisSetting::Acc], vec![("RA1".to_string(), 80.0)]);
+        assert_eq!(settings[AxisSetting::Jerklim], vec![("X".to_string(), 1.0)]);
+        assert_eq!(settings[AxisSetting::Velolim], vec![("Y".to_string(), 50.0)]);
+        assert!(settings[AxisSetting::Fgref].is_empty());
+        let names = column_names(&table);
+        let at = names.iter().position(|n| *n == "ACC[RA1]").unwrap();
+        assert_eq!(names[at..at + 3], ["ACC[RA1]", "JERKLIM[X]", "VELOLIM[Y]"]);
+        // A program that sets none of them gets no such column.
+        let (table, _) = run_plain("X0\nFGREF[A]=1\n").unwrap();
+        assert_eq!(column_names(&table), ["X", "FGREF[A]"]);
+    }
+
+    /// An axis_index_map entry does not turn the overrides into indexed variables.
+    #[test]
+    fn dynamics_overrides_ignore_axis_index_map() {
+        let map = HashMap::from([("X".to_string(), 1)]);
+        let (table, state) = nc_to_table(
+            "JERKLIM[X]=150 ACC[X]=80 VELOLIM[X]=50\nX1\n",
+            None,
+            None,
+            None,
+            10000,
+            false,
+            Some(map),
+            false,
+            None,
+        )
+        .expect("program should interpret");
+        for (column, value) in [("JERKLIM[X]", 150.0), ("ACC[X]", 80.0), ("VELOLIM[X]", 50.0)] {
+            assert_eq!(floats(&table, column), &[Some(value), Some(value)]);
+        }
+        assert!(!state.symbol_table.keys().any(|k| k.ends_with("[1]")));
+    }
+
+    /// Only a value for a channel axis is a motion: the repeat count of a
+    /// call is a number in the row and no axis.
+    #[test]
+    fn a_repeat_count_is_no_motion() {
+        let jerklim_warnings = |src: &str| {
+            let (result, warnings) = crate::state::capture_warnings(|| run_plain(src));
+            result.unwrap_or_else(|err| panic!("{src}: {err}"));
+            warnings
+                .into_iter()
+                .filter(|warning| warning.contains("JERKLIM[X]=75"))
+                .collect::<Vec<_>>()
+        };
+        let warnings = jerklim_warnings("BRISK JERKLIM[X]=75\nFOO P3\nX1\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("Warning [line 3]: "), "{warnings:?}");
+        assert!(jerklim_warnings("BRISK JERKLIM[X]=75\nFOO P3\n").is_empty());
+        // The feed check asks the same question: a call with a repeat count needs no feed.
+        nc_to_table("G1\nFOO P3\n", None, None, None, 10000, false, None, false, None).unwrap();
+        let error = nc_to_table("G1\nFOO P3 X1\n", None, None, None, 10000, false, None, false, None).unwrap_err();
+        assert_eq!(error.kind(), "feed_not_programmed");
+    }
+
+    #[test]
+    fn dynamics_overrides_check_their_range() {
+        for ok in [
+            "ACC[X]=1",
+            "ACC[X]=200",
+            "JERKLIM[X]=1",
+            "JERKLIM[X]=200",
+            "VELOLIM[X]=1",
+            "VELOLIM[X]=100",
+        ] {
+            run_plain(ok).unwrap_or_else(|err| panic!("{ok}: {err}"));
+        }
+        for (bad, max) in [
+            ("ACC[X]=0", 200),
+            ("ACC[X]=201", 200),
+            ("JERKLIM[X]=0.5", 200),
+            ("JERKLIM[X]=R1+201", 200),
+            ("VELOLIM[X]=0", 100),
+            ("VELOLIM[X]=101", 100),
+            ("ACC[X]=-50", 200),
+            // A fraction is refused, not rounded: the manual does not settle the conversion.
+            ("ACC[X]=50.5", 200),
+            ("JERKLIM[X]=99.9", 200),
+            ("VELOLIM[X]=R1+10.25", 100),
+            ("ACC[X]=100/3", 200),
+        ] {
+            let err = run_plain(&format!("X1\n{bad}\n")).expect_err(bad);
+            let expected = format!("the percentage must be a whole number from 1 to {max}");
+            assert!(
+                matches!(&err, ParsingError::ValueOutOfRange { expected: rule, .. } if *rule == expected),
+                "{bad}: {err:?}"
+            );
+            assert_eq!(err.kind(), "value_out_of_range");
+            assert_eq!(err.location().unwrap().line, 2, "{bad}");
+        }
+        // A whole number written or computed as a REAL is accepted.
+        let (table, _) = run_plain("ACC[X]=50.0 JERKLIM[X]=0.5*100\nX1").unwrap();
+        assert_eq!(floats(&table, "ACC[X]"), &[Some(50.0), Some(50.0)]);
+        assert_eq!(floats(&table, "JERKLIM[X]"), &[Some(50.0), Some(50.0)]);
+        // Rounding noise of the computation is not a fraction; the whole number is stored.
+        let (table, state) = run_plain("R1=0.07\nACC[X]=1.1*100 VELOLIM[X]=0.29*100 JERKLIM[X]=R1*100\nX1").unwrap();
+        for (column, value) in [("ACC[X]", 110.0), ("VELOLIM[X]", 29.0), ("JERKLIM[X]", 7.0)] {
+            assert_eq!(floats(&table, column).last(), Some(&Some(value)), "{column}");
+        }
+        assert_eq!(state.axis_settings[AxisSetting::Jerklim], vec![("X".to_string(), 7.0)]);
+        // FGREF takes any radius of 0 or more.
+        run_plain("FGREF[A]=1000 FGREF[B]=0 FGREF[C]=0.001").unwrap();
+        let err = run_plain("X1\nFGREF[A]=-0.5").unwrap_err();
+        assert_eq!((err.kind(), err.location().unwrap().line), ("value_out_of_range", 2));
+    }
+
+    #[test]
+    fn dynamics_overrides_reject_other_forms() {
+        let kind_of = |src: &str| {
+            let err = run_plain(src).expect_err(src);
+            assert_eq!(err.location().map(|at| at.line), Some(1), "{src}: {err}");
+            err.kind()
+        };
+        for src in [
+            "ACC[Q7]=50",
+            "JERKLIM[F]=50",
+            "VELOLIM[N]=50",
+            "ACC[1]=50",
+            "ACC[X,Y]=50",
+            "FGREF[T]=5",
+        ] {
+            assert_eq!(kind_of(src), "unexpected_axis", "{src}");
+        }
+        // The message lists the channel axes only, not the addresses N, F, S, D and T.
+        let message = run_plain("ACC[Q7]=50").unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "Unexpected axis 'Q7'. Valid axes are: X, Y, Z, A, B, C, E, U, V, RA1, RA2, RA3, RA4, RA5, RA6"
+        );
+        for src in [
+            // Coupling variants (manual 4.14.2.2).
+            "ACCLIMA[X]=50",
+            "JERKLIMA[X]=50",
+            "velolima[X]=50",
+            "R1=ACCLIMA[X]",
+            // Spindles, for the commands with a spindle form and for those without.
+            "ACC[SPI(1)]=50",
+            "ACC[S1]=50",
+            "ACC[S]=50",
+            "VELOLIM[S]=50",
+            "VELOLIM[SPI(2)]=50",
+            "JERKLIM[S]=50",
+            "JERKLIM[S1]=50",
+            "JERKLIM[SPI(1)]=50",
+            "FGREF[S1]=5",
+            // A command without its axis index is no variable, written or read.
+            "R1=ACC",
+            "X=JERKLIM+1",
+            "IF VELOLIMA==1 GOTOF END",
+            "R1=FGREF",
+            "ACC=50",
+            "JERKLIM=IC(5)",
+            "VELOLIMA=50",
+            "FGREF=\"A\"",
+            // Reads.
+            "R1=JERKLIM[X]",
+            "R1=ACC[X]+1",
+            "X=VELOLIM[X]",
+            // Array forms.
+            "ACC[X]=SET(50,60)",
+            "JERKLIM[X]=REP(50)",
+        ] {
+            assert_eq!(kind_of(src), "unsupported_statement", "{src}");
+        }
+        // The spindle form with parentheses is no statement of the grammar.
+        assert_eq!(kind_of("ACC(S1)=50"), "parse_context");
+        let message = run_plain("JERKLIM[S1]=50").unwrap_err().to_string();
+        assert!(message.contains("JERKLIM has no spindle form"), "{message}");
+        let message = run_plain("ACC[S]=50").unwrap_err().to_string();
+        assert!(
+            message.contains("Spindles are not modelled. Only ACC[<axis>]"),
+            "{message}"
+        );
+    }
+
+    /// A configured channel axis wins over the spindle reading of its name.
+    #[test]
+    fn dynamics_overrides_take_a_configured_axis_named_like_a_spindle() {
+        let axes = ["X", "Q", "S1", "F", "N"].map(String::from).to_vec();
+        let run = |src: &str| nc_to_table(src, None, Some(axes.clone()), None, 10000, false, None, true, None);
+        let (table, state) = run("ACC[S1]=5 JERKLIM[S1]=6 VELOLIM[s1]=7 FGREF[S1]=8\nX1").unwrap();
+        for (column, value) in [
+            ("ACC[S1]", 5.0),
+            ("JERKLIM[S1]", 6.0),
+            ("VELOLIM[S1]", 7.0),
+            ("FGREF[S1]", 8.0),
+        ] {
+            assert_eq!(floats(&table, column), &[Some(value), Some(value)], "{column}");
+        }
+        assert_eq!(state.axis_settings[AxisSetting::Acc], vec![("S1".to_string(), 5.0)]);
+        // S2 and S are not configured, so they stay spindles; F and N are addresses.
+        for (src, kind) in [
+            ("ACC[S2]=5", "unsupported_statement"),
+            ("ACC[S]=5", "unsupported_statement"),
+            ("JERKLIM[SPI(1)]=5", "unsupported_statement"),
+            ("ACC[F]=5", "unexpected_axis"),
+            ("ACC[Y]=5", "unexpected_axis"),
+        ] {
+            assert_eq!(run(src).unwrap_err().kind(), kind, "{src}");
+        }
+        assert_eq!(
+            run("ACC[Y]=5").unwrap_err().to_string(),
+            "Unexpected axis 'Y'. Valid axes are: X, Q, S1"
+        );
+    }
+
+    /// A setting is no variable: DEF cannot declare its name and FOR cannot count with it.
+    #[test]
+    fn dynamics_overrides_are_no_variables() {
+        for src in [
+            "DEF REAL ACC[X]=50",
+            "DEF REAL FGREF[A]=50",
+            "DEF REAL ACC[5]",
+            "DEF INT JERKLIM",
+            "DEF REAL VELOLIM=5",
+            "DEF REAL ACCLIMA[2]=SET(1,2)",
+            "DEF REAL OK=1, JERKLIMA",
+        ] {
+            let err = nc_to_table(src, None, None, None, 10000, false, None, true, None).expect_err(src);
+            assert_eq!(err.kind(), "reserved_name_used_as_variable", "{src}: {err}");
+            assert_eq!(err.location().map(|at| at.line), Some(1), "{src}");
+            assert!(err.to_string().contains("names the per-axis setting"), "{err}");
+        }
+        // A block address keeps its own reason.
+        let err = run_plain("DEF REAL PW").unwrap_err();
+        assert!(err.to_string().contains("is a reserved block address"), "{err}");
+        for (src, what) in [
+            ("X0\nFOR ACC[X]=1 TO 3\nX1\nENDFOR", "ACC[X] is a per-axis setting"),
+            ("X0\nFOR FGREF[A]=1 TO 3\nX1\nENDFOR", "FGREF[A] is a per-axis setting"),
+            ("X0\nFOR Y=1 TO 3\nX1\nENDFOR", "Y is an axis"),
+            ("X0\nFOR CR=1 TO 3\nX1\nENDFOR", "CR is a block address"),
+        ] {
+            let err = run_plain(src).expect_err(src);
+            assert_eq!(err.kind(), "unsupported_statement", "{src}: {err}");
+            assert_eq!(err.location().map(|at| at.line), Some(2), "{src}");
+            assert!(err.to_string().contains(what), "{src}: {err}");
+        }
+        // An ordinary counter still counts, and a setting may follow it.
+        let (table, _) = run_plain("FOR R1=1 TO 3\nACC[X]=R1*10\nX=R1\nENDFOR").unwrap();
+        assert_eq!(floats(&table, "ACC[X]").last(), Some(&Some(30.0)));
+    }
+
+    /// A synchronized action is refused whole; none of its words runs.
+    #[test]
+    fn synchronized_actions_are_refused() {
+        for src in [
+            "DO ACC[X]=50",
+            "ID=1 DO JERKLIM[X]=50",
+            "IDS=2 DO FGREF[A]=5",
+            "ID=1 DO R1=5",
+            "do R1=5",
+            "N10 DO $R1=$AC_TIME",
+            "WHEN $AA_IM[X]>5 DO M3",
+            "ID=1 WHENEVER $AA_IW[X]>5 DO R1=1",
+            "ID=2 EVERY R1==1 DO POS[X]=10",
+            "FROM $AA_IW[X]>=5 DO M8",
+            "X1 DO R1=5",
+        ] {
+            let err = run_plain(&format!("R1=1\n{src}\nX2")).expect_err(src);
+            assert_eq!(err.kind(), "unsupported_statement", "{src}: {err}");
+            assert_eq!(err.location().map(|at| at.line), Some(2), "{src}");
+            let message = err.to_string();
+            assert!(
+                message.contains("synchronized action (NC programming manual 4.18)"),
+                "{message}"
+            );
+            assert!(message.contains("are not executed by this interpreter"), "{message}");
+        }
+        // The keywords stay usable as variable names, and a block the program never reaches is not refused.
+        let (_, state) = run_plain("FROM=3 EVERY=FROM+1\nM30\nDO R1=5").unwrap();
+        assert_eq!(state.symbol_table.get("EVERY"), Some(&4.0));
+        // A name that only starts like a keyword is an ordinary call.
+        run_plain("DOSOMETHING\nWHENCE(1)").unwrap();
     }
 
     /// $AA_IW[<axis>] / $AA_IM[<axis>] read the interpreted actual position

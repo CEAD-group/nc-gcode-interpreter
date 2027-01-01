@@ -267,7 +267,7 @@ current state, probed with representative mistakes:
 | --- | --- | --- |
 | `G1 X10 Y=` (incomplete expression) | right line, caret, "expected expression or axis_increment" | good — pest at its best |
 | missing `ENDIF` | error at EOF ("expected comment, control, …"), nothing points at the unclosed `IF` | bad — PEG reports the farthest position, not the cause |
-| `G1 X10 Y2O` (letter-O typo) | **no error** — `Y2O` silently becomes a subprogram-call column, the Y move is dropped | worst case |
+| `G1 X10 Y2O` (letter-O typo) | refused since #140: `Y2O` is neither a registered subprogram nor a valid name (it was a silent subprogram-call column, and the Y move was dropped) | good |
 | `G999` (unknown G code) | **no error** — silently a subprogram call | bad (real control: alarm 12470) |
 | `GOTOF LAB1`, label typo'd elsewhere | precise runtime error with search direction and alarm reference | good, could add did-you-mean |
 

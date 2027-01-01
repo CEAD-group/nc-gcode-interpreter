@@ -8,6 +8,7 @@
 //! * an [`ExternalVariables`] provider that answers reads and receives writes
 //!   of the variable names it serves (I/O, PLC data, actual positions, ...).
 
+use crate::errors::ParsingError;
 use crate::interpreter::SourceText;
 use crate::output::BatchStreamSink;
 use crate::types::{Pair, Rule};
@@ -207,9 +208,52 @@ impl std::fmt::Debug for ExtState {
 }
 
 impl Extensions {
+    /// Check the inputs that name subprograms and served variables. Every
+    /// entry point that takes extensions calls this before the run starts,
+    /// and before the provider is called.
+    pub fn check(&self) -> Result<(), ParsingError> {
+        let invalid = |field: &str, message: String| ParsingError::InvalidInput {
+            field: field.to_string(),
+            message,
+        };
+        if let Some(name) = self.duplicate_subprogram() {
+            return Err(invalid(
+                "subprograms",
+                format!("more than one entry for {name} (names are not case-sensitive)"),
+            ));
+        }
+        let required = self.required_subprograms.iter();
+        let named = self
+            .subprograms
+            .keys()
+            .map(|name| ("subprograms", name))
+            .chain(required.map(|name| ("required_subprograms", name)))
+            .chain(self.m_functions.values().map(|name| ("m_function_subprograms", name)));
+        for (field, name) in named {
+            // The grammar reads such a word as the start of a synchronized action: no call could reach it.
+            let keywords = crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS;
+            if keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(name)) {
+                return Err(invalid(
+                    field,
+                    format!(
+                        "{} is a keyword of synchronized actions (manual 4.18) and cannot name a subprogram",
+                        name.to_uppercase()
+                    ),
+                ));
+            }
+        }
+        // A served name is a variable name, so the reservation of `variables` and `start` holds for it.
+        for name in self.external.iter().flat_map(|(names, _)| names) {
+            if let Some(reserved) = crate::axis_settings::reserved_name(base_name(name)) {
+                return Err(invalid("external_variables", format!("{name} {reserved}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Names are case-insensitive: two `subprograms` keys for one name would
     /// shadow each other.
-    pub fn duplicate_subprogram(&self) -> Option<String> {
+    fn duplicate_subprogram(&self) -> Option<String> {
         let mut seen = HashSet::new();
         self.subprograms
             .keys()
