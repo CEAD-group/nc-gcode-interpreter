@@ -525,9 +525,21 @@ def test_subprogram_cannot_be_named_like_a_synchronized_action_keyword(keyword):
         error = error_of("X0\n", **inputs)
         assert error.kind == "invalid_input", str(error)
         assert f"{keyword.upper()} is a keyword of synchronized actions" in str(error)
+        # No next(): the stream raises from the call itself, as it does for a name given twice.
         with pytest.raises(NcError) as exc:
-            list(nc_to_batches("X0\n", **inputs))
+            nc_to_batches("X0\n", **inputs)
         assert exc.value.kind == "invalid_input"
+
+
+def test_the_subprogram_inputs_are_checked_as_one_at_the_call():
+    twice = {"subprograms": {"foo": "X1\nM17\n", "FOO": "X2\nM17\n"}}
+    for call in (nc_to_dataframe, nc_to_batches):
+        with pytest.raises(NcError) as exc:
+            call("FOO\n", **twice)
+        assert exc.value.kind == "invalid_input"
+        assert str(exc.value) == (
+            "Invalid subprograms: more than one entry for FOO (names are not case-sensitive)"
+        )
     df, _ = nc_to_dataframe("X0\nDOIT\n", subprograms={"DOIT": "X1\nM17\n"})
     assert df["X"].to_list()[-1] == 1.0
 
@@ -626,3 +638,45 @@ def test_documented_state_keys_follow_the_table():
             assert key in text, f"{where} does not mention {key}"
     _, state = nc_to_dataframe("X1\n")
     assert [key for key in state if key in keys] == keys
+
+
+@pytest.mark.parametrize("name", ["ACC", "acc", "JERKLIM", "VELOLIM", "FGREF", "ACCLIMA", "ACC[X]"])
+def test_a_provider_cannot_serve_a_per_axis_setting(name):
+    class Provider:
+        names = (name, "$A_IN")
+
+        def __init__(self):
+            self.calls: list[tuple] = []
+
+        def read(self, name, indices):
+            self.calls.append(("read", name, indices))
+            return 1.0
+
+        def write(self, name, indices, value):
+            self.calls.append(("write", name, indices, value))
+
+    provider = Provider()
+    for call in (nc_to_dataframe, nc_to_batches):
+        # Refused at setup: served, ACC[X]=0 would skip the range check and leave no column.
+        with pytest.raises(NcError) as exc:
+            call("G0 X0\nACC[X]=0\nR1=ACC[X]\nX1\n", external_variables=provider)
+        assert exc.value.kind == "invalid_input"
+        assert str(exc.value).startswith(f"Invalid external_variables: {name} is a reserved NC command")
+    assert provider.calls == []
+
+
+def test_a_provider_may_serve_a_synchronized_action_keyword_as_a_variable():
+    class Provider:
+        names = ("FROM",)
+
+        def __init__(self):
+            self.values: dict[str, float] = {}
+
+        def read(self, name, indices):
+            return self.values[name]
+
+        def write(self, name, indices, value):
+            self.values[name] = value
+
+    df, _ = nc_to_dataframe("FROM=4\nG0 X=FROM\n", external_variables=Provider())
+    assert df["X"].to_list() == [4.0]

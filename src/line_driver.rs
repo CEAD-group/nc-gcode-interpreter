@@ -26,6 +26,7 @@ use crate::interpret_rules::{
     canonical_block_number, insert_m_key, interpret_block, is_end_of_program_m_code, resolve_jump, scan_jump_targets,
     BlockFlow,
 };
+use crate::keyword_list::KeywordList;
 use crate::modal_groups::{classify_g_command, normalize_g_command};
 use crate::state::{ColKind, State};
 use crate::types::{NCParser, Pair, Rule, Value};
@@ -412,25 +413,44 @@ fn interpret_streaming(input: &str, output: &mut Output, state: &mut State) -> R
         }
         return Ok(BlockFlow::Continue);
     }
-    // Decode on a second thread, a few chunks ahead, so execution does not pay
-    // for the decode the indexed driver runs in parallel.
+    execute_decoded_ahead(input, output, state, decode_chunks)
+}
+
+/// Execute `input` while `decode` runs on a second thread, a few chunks
+/// ahead, so execution does not pay for the decode the indexed driver runs in
+/// parallel. `decode` is a parameter so a test can make that thread panic.
+fn execute_decoded_ahead<'a>(
+    input: &'a str,
+    output: &mut Output,
+    state: &mut State,
+    decode: impl FnOnce(&'a str, std::sync::mpsc::SyncSender<DecodedChunk<'a>>, std::sync::mpsc::Receiver<DecodedChunk<'a>>)
+        + Send,
+) -> Result<BlockFlow, ParsingError> {
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodedChunk>(2);
         // Executed chunks go back to the decode thread, which refills their
         // buffers instead of allocating and freeing three per chunk.
         let (spent_sender, spent) = std::sync::mpsc::channel::<DecodedChunk>();
-        scope.spawn(move || decode_chunks(input, sender, spent));
-        // Returning early drops `receiver`, which stops the decode thread.
-        for chunk in receiver {
-            for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
-                let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
-                if !matches!(flow, BlockFlow::Continue) {
-                    return Ok(flow);
+        let decoder = scope.spawn(move || decode(input, sender, spent));
+        let flow = (|| {
+            // Returning early drops `receiver`, which stops the decode thread.
+            for chunk in receiver {
+                for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
+                    let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
+                    if !matches!(flow, BlockFlow::Continue) {
+                        return Ok(flow);
+                    }
                 }
+                let _ = spent_sender.send(chunk);
             }
-            let _ = spent_sender.send(chunk);
+            Ok(BlockFlow::Continue)
+        })();
+        // Joined here because the scope's own join replaces the panic message
+        // of the decode thread with "a scoped thread panicked".
+        match decoder.join() {
+            Ok(()) => flow,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
-        Ok(BlockFlow::Continue)
     })
 }
 
@@ -504,21 +524,8 @@ fn execute_streamed(
 
 fn parse_single_line<'i>(line: &'i str, offset: usize, state: &State) -> Result<Pair<'i, Rule>, ParsingError> {
     let mut parsed = NCParser::parse(Rule::single_line, line).map_err(|e| {
-        let (local_line, column) = match e.line_col {
-            pest::error::LineColLocation::Pos(pos) => pos,
-            pest::error::LineColLocation::Span(start, _) => start,
-        };
-        let line_no = offset + local_line;
-        ParsingError::ParsingContext {
-            line_no,
-            column: Some(column),
-            preview: state
-                .get_line(line_no)
-                .unwrap_or("(could not retrieve line)")
-                .to_string(),
-            context: "line parsing".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
-        }
+        let line_no = offset + crate::interpreter::error_position(&e).0;
+        crate::interpreter::syntax_error(&e, line_no, state.get_line(line_no), "line parsing")
     })?;
     let block = parsed
         .next()
@@ -862,21 +869,8 @@ fn sparse_source(lines: &[&str], decode_results: &[Vec<DecodeResult>], input_byt
 /// column, with the original line as preview.
 fn parse_grammar_lines<'i>(sparse: &'i str, state: &State) -> Result<pest::iterators::Pairs<'i, Rule>, ParsingError> {
     let mut parsed = NCParser::parse(Rule::sparse_lines, sparse).map_err(|e| {
-        let (line_no, col) = match &e.line_col {
-            pest::error::LineColLocation::Pos(pos) => *pos,
-            pest::error::LineColLocation::Span(start, _) => *start,
-        };
-        let preview = state
-            .get_line(line_no)
-            .unwrap_or("(could not retrieve line)")
-            .to_string();
-        ParsingError::ParsingContext {
-            line_no,
-            column: Some(col),
-            preview,
-            context: "line parsing".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
-        }
+        let line_no = crate::interpreter::error_position(&e).0;
+        crate::interpreter::syntax_error(&e, line_no, state.get_line(line_no), "line parsing")
     })?;
     Ok(parsed
         .next()
@@ -942,14 +936,24 @@ const WORD_OPERATORS: &[&str] = &["DIV", "MOD", "AND", "OR", "XOR", "B_AND", "B_
 
 /// Frame words the grammar path interprets or rejects, never the fast path.
 fn is_frame_keyword(word: &str) -> bool {
-    crate::interpret_rules::FRAME_KEYWORDS
-        .iter()
-        .chain(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS)
-        .any(|kw| kw.eq_ignore_ascii_case(word))
+    const FRAME: KeywordList = KeywordList::new(crate::interpret_rules::FRAME_KEYWORDS);
+    const ORIENTATION: KeywordList = KeywordList::new(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS);
+    FRAME.contains(word) || ORIENTATION.contains(word)
 }
 
 fn is_reserved_word(word: &str) -> bool {
-    RESERVED_WORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
+    const RESERVED: KeywordList = KeywordList::new(RESERVED_WORDS);
+    RESERVED.contains(word)
+}
+
+fn is_word_operator(word: &str) -> bool {
+    const OPERATORS: KeywordList = KeywordList::new(WORD_OPERATORS);
+    OPERATORS.contains(word)
+}
+
+fn is_synchronized_action_keyword(word: &str) -> bool {
+    const KEYWORDS: KeywordList = KeywordList::new(crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS);
+    KEYWORDS.contains(word)
 }
 
 /// First byte of the grammar's `identifier` rule (ASCII_ALPHA or `_`,
@@ -1351,10 +1355,8 @@ fn decode_line_inner<'a>(
                             || word.eq_ignore_ascii_case("FGROUP")
                             || word.eq_ignore_ascii_case("PRESETON")
                             || word.eq_ignore_ascii_case("PRESETONS")
-                            || WORD_OPERATORS.iter().any(|op| op.eq_ignore_ascii_case(word))
-                            || crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS
-                                .iter()
-                                .any(|kw| kw.eq_ignore_ascii_case(word))
+                            || is_word_operator(word)
+                            || is_synchronized_action_keyword(word)
                         {
                             return DecodeResult::NeedsGrammar;
                         }
@@ -1889,6 +1891,27 @@ M30
         std::env::remove_var("NC_STREAM_MIN_BYTES");
         let expected = body[..mid].lines().count() + 1;
         assert_eq!(error.location().map(|l| l.line), Some(expected), "{error}");
+    }
+
+    /// #170: the scope's own join would replace the message with "a scoped
+    /// thread panicked".
+    #[test]
+    fn a_decode_thread_panic_keeps_its_message() {
+        let program = "X1\nX2\n";
+        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        state.set_input(program);
+        let mut output = crate::output::OutputRows::collect();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::execute_decoded_ahead(program, &mut output, &mut state, |input, sender, spent| {
+                super::decode_chunks(input, sender, spent);
+                panic!("decode failed after {} lines", input.lines().count());
+            })
+        }))
+        .expect_err("the panic of the decode thread resumes on the executing thread");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("decode failed after 2 lines")
+        );
     }
 
     #[test]

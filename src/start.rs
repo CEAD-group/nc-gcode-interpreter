@@ -144,6 +144,7 @@ enum DefinitionLine {
 /// are interpreted; line numbers in errors are those of the file. Returns
 /// whether the file switches the transformation off (TRAFOOF).
 fn read_definition_file(text: &str, state: &mut State) -> Result<bool, ParsingError> {
+    let text = crate::interpreter::without_byte_order_mark(text);
     let mut transformation_off = false;
     let mut kept = String::with_capacity(text.len());
     let mut declared = HashSet::new();
@@ -196,18 +197,8 @@ fn classify_definition_line(
     if trimmed.starts_with('%') || trimmed.to_uppercase().starts_with("$PATH") {
         return Ok(DefinitionLine::Skip);
     }
-    let parsed = NCParser::parse(Rule::single_line, line).map_err(|e| {
-        let column = match &e.line_col {
-            pest::error::LineColLocation::Pos((_, col)) | pest::error::LineColLocation::Span((_, col), _) => *col,
-        };
-        ParsingError::ParsingContext {
-            line_no,
-            column: Some(column),
-            preview: line.to_string(),
-            context: "definition file".to_string(),
-            message: crate::interpreter::describe_parse_error(&e),
-        }
-    })?;
+    let parsed = NCParser::parse(Rule::single_line, line)
+        .map_err(|e| crate::interpreter::syntax_error(&e, line_no, Some(line), "definition file"))?;
     let block = parsed
         .into_iter()
         .next()
@@ -429,11 +420,8 @@ fn set_variable(state: &mut State, key: &str, value: &VariableValue, snapshot: b
     if key.is_empty() {
         return Err("the name is empty".to_string());
     }
-    if let Some(setting) = AxisSetting::reserving(crate::subprogram::base_name(key)) {
-        return Err(format!(
-            "{key} is a reserved NC command (the per-axis setting {}), not a variable",
-            setting.spec().command
-        ));
+    if let Some(reserved) = crate::axis_settings::reserved_name(crate::subprogram::base_name(key)) {
+        return Err(format!("{key} {reserved}"));
     }
     if state.is_axis(key) {
         return Err(format!("{key} is an axis; set axis positions in start['axes']"));
@@ -489,18 +477,15 @@ fn set_variable(state: &mut State, key: &str, value: &VariableValue, snapshot: b
 }
 
 fn axis_key(state: &State, field: &str, axis: &str) -> Result<String, ParsingError> {
-    let key = axis.trim().to_uppercase();
-    if state.is_axis(&key) {
-        Ok(key)
-    } else {
-        Err(invalid(
+    state.canonical_axis(axis).ok_or_else(|| {
+        invalid(
             field,
             &format!(
                 "{axis} is not a configured axis ({})",
                 state.axis_identifiers.join(", ")
             ),
-        ))
-    }
+        )
+    })
 }
 
 fn check_rotation(rotation: &Matrix3) -> Result<(), String> {
@@ -628,14 +613,11 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
     }
     if let Some(axes) = &start.fgroup {
         let mut names = Vec::new();
-        for axis in axes
-            .split(',')
-            .map(|axis| axis.trim().to_uppercase())
-            .filter(|axis| !axis.is_empty())
-        {
-            if !state.is_channel_axis(&axis) {
-                return Err(invalid("start['fgroup']", &format!("{axis} is not a channel axis")));
-            }
+        // The blanks around a comma belong to the list, not to an axis name.
+        for name in axes.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+            let axis = state
+                .canonical_channel_axis(name)
+                .ok_or_else(|| invalid("start['fgroup']", &format!("{name} is not a channel axis")))?;
             names.push(axis);
         }
         seed.push((
@@ -647,10 +629,9 @@ fn apply_start(start: &StartState, state: &mut State) -> Result<Seed, ParsingErr
         let mut seen: Vec<(String, &str)> = Vec::new();
         for (key, value) in &start.axis_settings[setting] {
             let field = format!("start['{}']['{key}']", setting.spec().state_key);
-            let axis = key.trim().to_uppercase();
-            if !state.is_channel_axis(&axis) {
-                return Err(invalid(&field, &format!("{axis} is not a channel axis")));
-            }
+            let axis = state
+                .canonical_channel_axis(key)
+                .ok_or_else(|| invalid(&field, &format!("{key} is not a channel axis")))?;
             // Two spellings of one axis would give the rows one value and the final state the other.
             if let Some((_, first)) = seen.iter().find(|(seen_axis, _)| *seen_axis == axis) {
                 return Err(invalid(
@@ -1104,6 +1085,42 @@ mod tests {
             settings(&[(AxisSetting::Velolim, "S", 50.0)]),
         ] {
             assert_eq!(run("X1", start(bad)).unwrap_err().kind(), "invalid_input");
+        }
+    }
+
+    /// A start key names an axis by the rule of the configured names (#170):
+    /// ASCII case is ignored, nothing is trimmed and nothing else is folded.
+    #[test]
+    fn start_axis_keys_follow_the_canonical_axis_name() {
+        let axes = |key: &str| StartState {
+            axes: vec![(key.to_string(), 5.0)],
+            ..StartState::default()
+        };
+        let fgroup = |axes: &str| StartState {
+            fgroup: Some(axes.to_string()),
+            ..StartState::default()
+        };
+        let (table, _) = run("G0 X=IC(1)", start(axes("x"))).unwrap();
+        assert_eq!(floats(&table, "X"), vec![Some(6.0)]);
+        let state = StartState {
+            fgroup: Some("x, y".to_string()),
+            ..settings(&[(AxisSetting::Acc, "y", 50.0)])
+        };
+        let (table, end) = run("G0 X1", start(state)).unwrap();
+        assert_eq!(floats(&table, "ACC[Y]"), vec![Some(50.0)]);
+        assert_eq!(end.fgroup.as_deref(), Some("X,Y"));
+        // U+017F upper-cases to S and U+212A lower-cases to k: neither is the axis.
+        for bad in [
+            axes(" x "),
+            axes("\u{17f}"),
+            fgroup("x y"),
+            fgroup("\u{17f}"),
+            settings(&[(AxisSetting::Acc, " x ", 50.0)]),
+            settings(&[(AxisSetting::Fgref, "x\n", 5.0)]),
+            settings(&[(AxisSetting::Velolim, "ra\u{b9}", 50.0)]),
+        ] {
+            let error = run("X1", start(bad.clone())).expect_err("the key names no axis");
+            assert_eq!(error.kind(), "invalid_input", "{bad:?}");
         }
     }
 

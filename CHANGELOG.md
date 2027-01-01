@@ -48,7 +48,9 @@ released to PyPI.
     read (`R1=ACC`), which used to be a variable.
   - None of the commands, `FGREF` included, is a variable name. A
     `variables` entry or a `start["symbol_table"]` or `start["string_table"]`
-    entry of such a name is an `invalid_input` error. `DEF REAL
+    entry of such a name is an `invalid_input` error, and so is such a name
+    among the `names` of an `external_variables` provider, refused before the
+    provider is called. `DEF REAL
     ACC[X]=50`, `DEF REAL FGREF[A]=50`, `DEF REAL ACC[5]` and `DEF INT
     JERKLIM` are `reserved_name_used_as_variable` errors; they used to be
     accepted, and a value given with an axis index was dropped.
@@ -75,6 +77,12 @@ released to PyPI.
   `EVERY` are no subprogram names any more: one of them as a name in
   `subprograms`, `required_subprograms` or `m_function_subprograms` is an
   `invalid_input` error. They stay usable as variable names.
+- The inputs that name subprograms are checked as one, by the call itself,
+  before the run starts. Two `subprograms` keys that differ only in case
+  were a plain `ValueError` there and are now an `NcError` of kind
+  `invalid_input` with the text `Invalid subprograms: more than one entry
+  for FOO (names are not case-sensitive)`. `NcError` is a `ValueError`, so
+  `except ValueError` still catches it.
 - `FOR` takes a numeric variable of the program as its counter. A per-axis
   setting, an axis or a block address as counter (`FOR ACC[X]=1 TO 3`, `FOR
   Y=1 TO 3`) is an `unsupported_statement` error; before, the loop body was
@@ -93,6 +101,71 @@ released to PyPI.
   value columns in the order `FGREF`, `ACC`, `JERKLIM`, `VELOLIM`, as
   `nc_to_dataframe` does; it used to sort them alphabetically among the
   other columns.
+- A key of `start` that names an axis (under `axes`, `translation`,
+  `fine_translation`, `axis_scale`, `fgref`, `acc`, `jerklim` and `velolim`,
+  and the names in `fgroup`) is resolved by the rule of the configured axis
+  names (#170): ASCII case is ignored and the key is otherwise taken as
+  written. A key with blanks around it (`" x "`), or one that only Unicode
+  case folding maps onto an axis, was accepted and is now an `invalid_input`
+  error, as it is in `axis_index_map`. The names of an `fgroup` list may
+  still have blanks around the commas.
+
+### Fixed
+
+- A call with a repeat count and no axis word (`FOO P3`) is no motion block.
+  Its count was taken for an axis value, so the block raised
+  `feed_not_programmed` under `G1` without a feed, and it used up the
+  once-per-axis `JERKLIM` warning (#168) before the first real motion. A
+  block now moves when it holds a value for a channel axis.
+- A program, subprogram or definition file that starts with a UTF-8 byte
+  order mark (U+FEFF) is read as if the mark were absent (#141). It was
+  refused with a parse error on line 1. Only one leading mark is skipped. A
+  mark anywhere else outside a comment or a string is still refused, and the
+  parse error now names it with its column, because the mark has zero width
+  and the line shown looks valid.
+- A definition file given as a path is read as UTF-8, like the program path,
+  and so are the JSON files of the Python CLI's `--variables` and `--start`.
+  They were read with the locale encoding, so the same file could read
+  differently on Windows.
+- A run whose interpreter thread fails now raises instead of returning an
+  empty result (#170). An `axis_index_map` key that is not an axis made the
+  thread panic, after which `nc_to_dataframe` returned an empty frame and
+  `nc_to_batches` and `nc_to_rows` yielded nothing, with no exception. That
+  key is now an `NcError` (kind `invalid_input`) naming the key and the
+  axes, raised by the call itself, before the run starts. A panic in the
+  thread raises a `RuntimeError` with the panic message from the `next()`
+  that follows the rows already produced, and a thread that ends with neither
+  a final state nor an error raises a `RuntimeError` as well. A panic on the
+  decode thread of a large streamed program keeps its message.
+- `axis_index_map` keys match axis names without regard to case, as axis
+  names in a program do: `{"x": 1}` gives `FL[X]` and `FL[x]` the index 1.
+  Before, a key was only found when the program wrote the axis exactly as
+  the key. Two keys that name the same axis, such as `x` and `X`, are an
+  `NcError` (kind `invalid_input`).
+- Configured axis names (`axis_identifiers`, `extra_axes`) are not
+  case-sensitive either (#170). Each is brought to its canonical upper-case
+  name once, so `extra_axes=["elx"]` is the axis `ELX` in every role. Before,
+  such an axis was an output column, but `TRANS ELX=2` failed with
+  "Unexpected axis", `FL[elx]` failed with "Undefined variable 'ELX'" and an
+  `axis_index_map` key for it was refused. What changes for a caller:
+  - the `translation` dict of the final state is keyed `ELX`, no longer `elx`
+    (`axes` and the output columns already were upper case);
+  - error texts that list the axes show the canonical names;
+  - an axis named again counts once, whatever its spelling: `extra_axes=["e"]`
+    next to the default `E` is the one axis `E`, as before;
+  - a name that a program could not write as an axis is an `NcError` (kind
+    `invalid_input`) naming the value: it must be ASCII letters, digits and
+    underscores and not start with a digit, so `""`, `" ELX"`, `"E 1"`,
+    `"X-1"` and non-ASCII names are refused. Before, such a name was
+    accepted and never matched. `axis_index_map` keys fold ASCII case only.
+  Such a name is refused by the call itself, before the run starts.
+- An exception raised while `nc_to_batches` or `nc_to_rows` converts a batch,
+  a row or an external-variable access for Python ends the run. Before, a
+  later `next()` could continue past the lost item or raise a second error
+  that hid the first.
+- The CLI's `--axis-index-map` refuses a malformed pair (`X:abc`, `X`,
+  `:1`, or an axis given twice) with a usage error. Before, such a pair was
+  dropped without a message.
 
 ## [v0.4.5] - 2026-12-08
 

@@ -238,12 +238,18 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
+/// The name an axis is known by. Axis names are not case-sensitive and the
+/// grammar reads only ASCII names, so it is the ASCII upper case.
+pub(crate) fn canonical_axis_name(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
 impl State {
     /// Creates a new State with the given axis identifiers and configuration.
     ///
     /// # Arguments
     ///
-    /// * `axis_identifiers` - List of valid axis names (e.g., ["X", "Y", "Z", "E"])
+    /// * `axis_identifiers` - The axes by canonical name, as `resolve_axis_identifiers` gives them (e.g., ["X", "Y", "Z", "E"])
     /// * `iteration_limit` - Maximum number of iterations for loops
     /// * `axis_index_map` - Optional mapping of axis names to array indices (e.g., {"E": 4})
     pub fn new(
@@ -252,6 +258,7 @@ impl State {
         axis_index_map: Option<HashMap<String, usize>>,
         allow_undefined_variables: bool,
     ) -> Self {
+        debug_assert!(axis_identifiers.iter().all(|axis| *axis == canonical_axis_name(axis)));
         let mut symbols: HashMap<String, f64> = HashMap::new();
         symbols.insert("TRUE".to_string(), 1.0);
         symbols.insert("FALSE".to_string(), 0.0);
@@ -261,23 +268,13 @@ impl State {
             translation.insert(axis.clone(), 0.0);
         }
 
-        // Validate axis_index_map if provided
-        if let Some(map) = &axis_index_map {
-            for axis in map.keys() {
-                if !axis_identifiers.contains(&axis.to_uppercase()) {
-                    panic!("Axis '{}' in axis_index_map is not a valid axis", axis);
-                }
-            }
-        }
-
         // Pre-resolve every output-column key to its interned &'static str
         // once, up front. Axis identifiers are case-insensitive on lookup, so
-        // the registry is keyed by the uppercased name.
+        // the registry is keyed by the canonical name the identifiers have.
         let mut output_keys: FxMap<String, (ColKind, &'static str)> = FxMap::default();
         for axis in &axis_identifiers {
-            let upper = axis.to_uppercase();
-            let interned = crate::output::intern_column(&upper);
-            output_keys.insert(upper, (ColKind::Axis, interned));
+            let interned = crate::output::intern_column(axis);
+            output_keys.insert(axis.clone(), (ColKind::Axis, interned));
         }
         for &block in BLOCK_ADDRESSES {
             // Block addresses are constants; a direct static lookup is enough,
@@ -536,14 +533,38 @@ impl State {
 
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
-        self.axis_identifiers.contains(&key.to_uppercase())
+        self.canonical_axis(key).is_some()
     }
 
-    /// Whether `axis` (upper case) names a channel axis. The configured axis
-    /// list also holds the addresses N, F, S, D and T, which FGROUP and the
-    /// per-axis settings reject.
-    pub fn is_channel_axis(&self, axis: &str) -> bool {
-        self.is_axis(axis) && !NON_AXIS_ADDRESSES.contains(&axis)
+    /// The canonical name of the configured axis that `name` names, `None`
+    /// when it names none. This is the one resolver for an axis name that
+    /// comes from outside the program, such as a key of `start`: the name is
+    /// taken as written, without regard to ASCII case (#170).
+    pub fn canonical_axis(&self, name: &str) -> Option<String> {
+        let axis = canonical_axis_name(name);
+        self.axis_identifiers.contains(&axis).then_some(axis)
+    }
+
+    /// The canonical name of the channel axis that `name` names. The
+    /// configured axis list also holds the addresses N, F, S, D and T, which
+    /// FGROUP and the per-axis settings reject.
+    pub fn canonical_channel_axis(&self, name: &str) -> Option<String> {
+        self.canonical_axis(name)
+            .filter(|axis| !NON_AXIS_ADDRESSES.contains(&axis.as_str()))
+    }
+
+    /// Whether `name`, written in any case, names a channel axis.
+    pub fn is_channel_axis(&self, name: &str) -> bool {
+        self.canonical_channel_axis(name).is_some()
+    }
+
+    /// The output columns of the channel axes.
+    pub fn channel_axis_columns(&self) -> Vec<&'static str> {
+        self.axis_identifiers
+            .iter()
+            .filter(|axis| self.is_channel_axis(axis))
+            .map(|axis| crate::output::intern_column(axis))
+            .collect()
     }
 
     /// The channel axes, comma-separated, for error messages.
@@ -1212,21 +1233,17 @@ impl State {
         Some(self.other_machine(key, local))
     }
 
-    /// Gets the array index for an axis, if a mapping exists
+    /// The array index `axis_index_map` gives an axis, written in any case.
     pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, ParsingError> {
-        if let Some(map) = &self.axis_index_map {
-            map.get(axis).copied().ok_or_else(|| ParsingError::MissingAxisMapping {
+        // The map is keyed by canonical name (`canonical_axis_index_map`).
+        self.axis_index_map
+            .as_ref()
+            .and_then(|map| map.get(&canonical_axis_name(axis)).copied())
+            .ok_or_else(|| ParsingError::MissingAxisMapping {
                 line_no,
                 preview: preview.to_string(),
                 axis: axis.to_string(),
             })
-        } else {
-            Err(ParsingError::MissingAxisMapping {
-                line_no,
-                preview: preview.to_string(),
-                axis: axis.to_string(),
-            })
-        }
     }
 
     /// Snapshot the end-of-run state for the Python-facing `.state` dict. The

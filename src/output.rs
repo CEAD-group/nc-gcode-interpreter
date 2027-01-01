@@ -498,6 +498,8 @@ struct ModalTracker {
     unknown_group_warned: Vec<&'static str>,
     /// Off when F is not a configured axis: the feed is then not modelled.
     check_feed: bool,
+    /// The columns of the channel axes: a value in one of them is a motion.
+    motion_axes: Vec<&'static str>,
 }
 
 /// A per-axis setting that does not act, or may not act, in the current block.
@@ -553,16 +555,15 @@ fn uses_path_feed(motion: &str) -> bool {
     !matches!(motion, "G0" | "G33" | "G331" | "G332" | "G34" | "G35" | "G335" | "G336")
 }
 
-/// Value cells that are not a traversing axis.
-fn is_non_motion_value(key: &str) -> bool {
-    matches!(
-        key,
-        "N" | "F" | "FZ" | "FB" | "S" | "D" | FLATTENED_COLUMN | DWELL_COLUMN | SUBPROGRAM_LINE_COLUMN
-    ) || BLOCK_ADDRESSES.contains(&key)
-        || AxisSetting::of_column(key).is_some()
-}
-
 impl ModalTracker {
+    /// Whether a block moves: it holds a value for a channel axis. No other
+    /// numeric cell (a repeat count, a block address, a setting) counts.
+    fn moves(&self, cells: &CellMap) -> bool {
+        cells
+            .iter()
+            .any(|(key, value)| matches!(value, Value::Float(_)) && self.motion_axes.contains(key))
+    }
+
     /// Set a modal group; returns true when the code changed. Runs per row,
     /// so an unchanged group costs one lookup and one compare.
     fn set_group(&mut self, group: &'static str, code: &str) -> bool {
@@ -739,15 +740,10 @@ impl ModalTracker {
             self.feed_deleted_by = None;
         }
         // Axis cells are only looked at when they can matter.
-        let moves = |cells: &CellMap| {
-            cells
-                .iter()
-                .any(|(key, value)| matches!(value, Value::Float(_)) && !is_non_motion_value(key))
-        };
-        if dwell && moves(cells) {
+        if dwell && self.moves(cells) {
             return Err(TrackError::DwellNotAlone);
         }
-        if self.inactive_setting && moves(cells) {
+        if self.inactive_setting && self.moves(cells) {
             self.warn_inactive_settings(line_no);
         }
         // FZ is a feed per tooth, so it only stands in for F under a revolutional feed.
@@ -760,7 +756,7 @@ impl ModalTracker {
             && !no_feed_motion
             && !dwell
             && !preset
-            && moves(cells);
+            && self.moves(cells);
         if missing {
             return Err(TrackError::MissingFeed(MissingFeed {
                 motion: if tapping {
@@ -1199,10 +1195,13 @@ impl OutputRows {
     }
 
     /// The program text, for the line shown in errors raised at flush time,
-    /// and whether to check the feed (only when F is a configured axis).
-    pub(crate) fn set_source(&mut self, source: crate::interpreter::SourceText, check_feed: bool) {
+    /// and what the modal checks take from the configured axes: the columns
+    /// of the channel axes, and whether F is an axis (only then is the feed
+    /// checked).
+    pub(crate) fn set_source(&mut self, source: crate::interpreter::SourceText, state: &crate::state::State) {
         self.source = Some(source);
-        self.modal.check_feed = check_feed;
+        self.modal.check_feed = state.is_axis("F");
+        self.modal.motion_axes = state.channel_axis_columns();
     }
 
     fn track_error(&self, row: &Row, error: TrackError) -> ParsingError {

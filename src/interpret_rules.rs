@@ -1629,11 +1629,7 @@ fn reject_mixed_preset(block: &Pair<Rule>, state: &State) -> Result<(), ParsingE
 /// Refuse a block that holds a synchronized action before any of its words
 /// runs: its actions belong to the main run (manual 4.18), not to the program.
 fn reject_synchronized_action(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
-    let Some(action) = block
-        .clone()
-        .into_inner()
-        .find(|item| item.as_rule() == Rule::synchronized_action)
-    else {
+    let Some(action) = synchronized_action_of(block) else {
         return Ok(());
     };
     let (line_no, preview) = get_error_context(&action, state);
@@ -1643,6 +1639,17 @@ fn reject_synchronized_action(block: &Pair<Rule>, state: &State) -> Result<(), P
         statement: "A synchronized action (NC programming manual 4.18)".to_string(),
         hint: "Synchronized actions are not executed by this interpreter, so the block is refused, not run as ordinary statements.".to_string(),
     })
+}
+
+/// The synchronized action of a block. The grammar puts it last, before the
+/// comment, so only the end of the block is read.
+fn synchronized_action_of<'i>(block: &Pair<'i, Rule>) -> Option<Pair<'i, Rule>> {
+    let mut items = block.clone().into_inner();
+    let last = match items.next_back() {
+        Some(comment) if comment.as_rule() == Rule::comment => items.next_back(),
+        last => last,
+    };
+    last.filter(|item| item.as_rule() == Rule::synchronized_action)
 }
 
 /// The checks every block passes before it starts its output row, on both execution paths.
@@ -4749,6 +4756,59 @@ fn run_blocks(
 /// `evaluate_arithmetic_function` validates its argument count via
 /// `check_args` before indexing `args[..]`, so a wrong-arity call returns
 /// `ParsingError::InvalidFunctionArity` instead of panicking.
+#[cfg(test)]
+mod block_check_tests {
+    use super::{synchronized_action_of, Rule};
+    use crate::types::NCParser;
+    use pest::Parser;
+
+    /// Reading the end of a block finds the action that a search of every item finds.
+    #[test]
+    fn the_synchronized_action_is_read_from_the_end_of_the_block() {
+        let mut blocks = 0;
+        let mut actions = 0;
+        for line in [
+            "",
+            "; only a comment",
+            "X1",
+            "N10 X1 Y2 ; c",
+            "N10 LBL: G1 X1 M3 FOO(1) ; c",
+            "MSG(\"DO it\") ; WHEN",
+            "TRANS X1",
+            "DEF REAL DO_IT=1",
+            "DO R1=5",
+            "DO R1=5 ; c",
+            "N10 DO",
+            "ID=1 DO R1=5",
+            "ID=1 WHENEVER $AA_IW[X]>5 DO R1=1 ; c",
+            "N20 X2 Y3 M3 DO R1=5",
+            "X1 FROM R1==1 DO M3;c",
+            "TRANS X1 EVERY R1==1 DO M3",
+            "IF R1==1 GOTOF END",
+            "WHILE R1<3\nDO R1=5 ; c\nX1\nENDWHILE",
+            "IF R1==1 ; c\nWHEN R1==1 DO M3\nELSE\nX1 ; c\nENDIF",
+        ] {
+            let file = NCParser::parse(Rule::file, line).unwrap_or_else(|error| panic!("{line}: {error}"));
+            for block in file.flatten().filter(|pair| pair.as_rule() == Rule::block) {
+                let block = super::Pair::from(block);
+                let found = block
+                    .clone()
+                    .into_inner()
+                    .find(|item| item.as_rule() == Rule::synchronized_action);
+                let read = synchronized_action_of(&block);
+                assert_eq!(
+                    read.as_ref().map(|action| action.as_span()),
+                    found.as_ref().map(|action| action.as_span()),
+                    "{line}"
+                );
+                blocks += 1;
+                actions += usize::from(found.is_some());
+            }
+        }
+        assert!(blocks >= 25 && actions >= 10, "{blocks} blocks, {actions} actions");
+    }
+}
+
 #[cfg(test)]
 mod arity_tests {
     use crate::interpreter::nc_to_table;

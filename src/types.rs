@@ -31,7 +31,7 @@ impl<'i, R: pest::RuleType> Pair<'i, R> {
         (line + self.line_offset, column)
     }
 
-    pub fn into_inner(self) -> impl Iterator<Item = Self> + Clone {
+    pub fn into_inner(self) -> impl DoubleEndedIterator<Item = Self> + Clone {
         let offset = self.line_offset;
         self.inner
             .into_inner()

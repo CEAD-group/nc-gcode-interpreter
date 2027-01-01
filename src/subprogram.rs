@@ -8,6 +8,7 @@
 //! * an [`ExternalVariables`] provider that answers reads and receives writes
 //!   of the variable names it serves (I/O, PLC data, actual positions, ...).
 
+use crate::errors::ParsingError;
 use crate::interpreter::SourceText;
 use crate::output::BatchStreamSink;
 use crate::types::{Pair, Rule};
@@ -132,13 +133,10 @@ impl ParsedBody {
             crate::structure_scan::check_structures(text).map_err(|e| e.to_string())?;
             crate::types::NCParser::parse(Rule::file, text)
                 .map_err(|e| {
-                    let line = match &e.line_col {
-                        pest::error::LineColLocation::Pos(pos) => pos.0,
-                        pest::error::LineColLocation::Span(start, _) => start.0,
-                    };
+                    let line = crate::interpreter::error_position(&e).0;
                     format!(
                         "line {line} of the subprogram does not parse: {}",
-                        crate::interpreter::describe_parse_error(&e)
+                        crate::interpreter::syntax_message(&e, text.lines().nth(line - 1))
                     )
                 })?
                 .next()
@@ -210,9 +208,52 @@ impl std::fmt::Debug for ExtState {
 }
 
 impl Extensions {
+    /// Check the inputs that name subprograms and served variables. Every
+    /// entry point that takes extensions calls this before the run starts,
+    /// and before the provider is called.
+    pub fn check(&self) -> Result<(), ParsingError> {
+        let invalid = |field: &str, message: String| ParsingError::InvalidInput {
+            field: field.to_string(),
+            message,
+        };
+        if let Some(name) = self.duplicate_subprogram() {
+            return Err(invalid(
+                "subprograms",
+                format!("more than one entry for {name} (names are not case-sensitive)"),
+            ));
+        }
+        let required = self.required_subprograms.iter();
+        let named = self
+            .subprograms
+            .keys()
+            .map(|name| ("subprograms", name))
+            .chain(required.map(|name| ("required_subprograms", name)))
+            .chain(self.m_functions.values().map(|name| ("m_function_subprograms", name)));
+        for (field, name) in named {
+            // The grammar reads such a word as the start of a synchronized action: no call could reach it.
+            let keywords = crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS;
+            if keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(name)) {
+                return Err(invalid(
+                    field,
+                    format!(
+                        "{} is a keyword of synchronized actions (manual 4.18) and cannot name a subprogram",
+                        name.to_uppercase()
+                    ),
+                ));
+            }
+        }
+        // A served name is a variable name, so the reservation of `variables` and `start` holds for it.
+        for name in self.external.iter().flat_map(|(names, _)| names) {
+            if let Some(reserved) = crate::axis_settings::reserved_name(base_name(name)) {
+                return Err(invalid("external_variables", format!("{name} {reserved}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Names are case-insensitive: two `subprograms` keys for one name would
     /// shadow each other.
-    pub fn duplicate_subprogram(&self) -> Option<String> {
+    fn duplicate_subprogram(&self) -> Option<String> {
         let mut seen = HashSet::new();
         self.subprograms
             .keys()
@@ -222,34 +263,18 @@ impl Extensions {
 }
 
 impl ExtState {
-    /// Refuse a subprogram name the grammar reads as the start of a synchronized action: no call could reach it.
-    pub fn check_subprogram_names(&self) -> Result<(), crate::errors::ParsingError> {
-        let named = self
-            .subprograms
-            .keys()
-            .map(|name| ("subprograms", name))
-            .chain(self.required.iter().map(|name| ("required_subprograms", name)))
-            .chain(self.m_functions.values().map(|name| ("m_function_subprograms", name)));
-        for (field, name) in named {
-            if crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS.contains(&name.as_str()) {
-                return Err(crate::errors::ParsingError::InvalidInput {
-                    field: field.to_string(),
-                    message: format!(
-                        "{name} is a keyword of synchronized actions (manual 4.18) and cannot name a subprogram"
-                    ),
-                });
-            }
-        }
-        Ok(())
-    }
-
     pub fn new(extensions: Extensions) -> Self {
         let subprograms = extensions
             .subprograms
             .into_iter()
             .map(|(name, text)| {
-                let line_offsets: Arc<[usize]> = text.match_indices('\n').map(|(i, _)| i).collect::<Vec<_>>().into();
                 let source = SourceText::from(text);
+                let line_offsets: Arc<[usize]> = source
+                    .as_str()
+                    .match_indices('\n')
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>()
+                    .into();
                 (name.to_uppercase(), Subprogram { source, line_offsets })
             })
             .collect();

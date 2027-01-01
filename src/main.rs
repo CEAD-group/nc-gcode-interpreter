@@ -12,6 +12,7 @@ mod flatten;
 mod frame;
 mod interpret_rules;
 mod interpreter;
+mod keyword_list;
 mod line_driver;
 mod modal_groups;
 mod output;
@@ -27,6 +28,28 @@ use interpreter::nc_to_table;
 use serde_json::Value as Json;
 use start::{StartInputs, StartState, VariableValue};
 use std::path::PathBuf;
+
+/// Parses `--axis-index-map`; a malformed pair is a usage error, never dropped.
+fn parse_axis_index_map(text: &str) -> Result<HashMap<String, usize>, String> {
+    let mut map = HashMap::new();
+    for pair in text.split(',') {
+        let (key, index) = pair
+            .split_once(':')
+            .ok_or_else(|| format!("'{pair}' is not AXIS:INDEX"))?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("'{pair}' has no axis name"));
+        }
+        let index = index
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("'{pair}': the index must be a whole number of 0 or more"))?;
+        if map.insert(key.to_string(), index).is_some() {
+            return Err(format!("'{key}' is given more than once"));
+        }
+    }
+    Ok(map)
+}
 
 fn main() -> io::Result<()> {
     // Define and interpret the command-line arguments using `clap`
@@ -104,7 +127,7 @@ fn main() -> io::Result<()> {
                 .value_name("AXIS_INDEX_MAP")
                 .help("Axis index mapping, e.g. 'E:4,X:0' (comma-separated)")
                 .num_args(1)
-                .value_parser(clap::value_parser!(String)),
+                .value_parser(parse_axis_index_map),
         )
         .arg(
             Arg::new("flatten_tolerance")
@@ -135,17 +158,8 @@ fn main() -> io::Result<()> {
         .get_one::<String>("extra_axes")
         .map(|s| s.split(',').map(|axis| axis.trim().to_string()).collect());
 
-    // Parse axis_index_map argument if provided
-    let axis_index_map: Option<HashMap<String, usize>> = matches.get_one::<String>("axis_index_map").map(|s| {
-        s.split(',')
-            .filter_map(|pair| {
-                let mut parts = pair.split(':');
-                let key = parts.next()?.trim().to_string();
-                let value = parts.next()?.trim().parse::<usize>().ok()?;
-                Some((key, value))
-            })
-            .collect::<HashMap<_, _>>()
-    });
+    let axis_index_map: Option<HashMap<String, usize>> =
+        matches.get_one::<HashMap<String, usize>>("axis_index_map").cloned();
 
     let iteration_limit = matches.get_one::<usize>("iteration_limit").unwrap();
 
