@@ -1151,6 +1151,12 @@ fn run_subprogram(
                 ))
             })?;
         }
+        if let Some(value) = crate::constants::value(&param.name) {
+            return Err(call_error(format!(
+                "parameter {} of the PROC header has the name of a constant ({value})",
+                param.name
+            )));
+        }
         if state.is_axis(&param.name) || state.is_block_address(&param.name) {
             return Err(call_error(format!(
                 "parameter {} of the PROC header has the name of an axis or address",
@@ -1408,6 +1414,13 @@ fn bind_reference(
     };
 
     let key: String = argument.as_str().split_whitespace().collect::<String>().to_uppercase();
+    // The subprogram could write to it.
+    if let Some(value) = crate::constants::value(&key) {
+        return Err(call_error(format!(
+            "'{key}' passed for VAR parameter {} is a constant ({value}), not a variable",
+            param.name
+        )));
+    }
     // A VAR parameter and its argument are of precisely the same type (alarm 12330).
     // An argument whose type the run does not know is not refused.
     if let Some(passed) = state.declared_type(&key) {

@@ -1,4 +1,4 @@
-"""`$PI` is a constant of the control (list manual System variables): read in every expression, never written."""
+"""`$PI`, `TRUE` and `FALSE` are constants of the control: read in every expression, never written."""
 
 import json
 import math
@@ -95,6 +95,49 @@ def test_no_input_sets_pi():
         with pytest.raises(NcError, match="is a constant") as error:
             nc_to_dataframe("X=$PI", **inputs)
         assert error.value.kind == "invalid_input", inputs
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "TRUE=5",
+        "true = R1",
+        "FALSE=IC(1)",
+        "FALSE=(R1*2)",
+        'TRUE="a"',
+        "TRUE[1]=3",
+        "FALSE[0]=SET(1,2)",
+        "FOR TRUE=1 TO 3\nENDFOR",
+    ],
+)
+def test_the_logical_constants_cannot_be_assigned(statement):
+    program = f"R1=1\n{statement}\nX=TRUE"
+    with pytest.raises(NcError, match=r"(TRUE is a constant \(1\)|FALSE is a constant \(0\)); it cannot") as error:
+        nc_to_dataframe(program, allow_undefined_variables=True)
+    assert (error.value.kind, error.value.line) == ("parse_context", 2)
+    assert len(nc_source_map(program).blocks["diagnostic"].drop_nulls()) == 1
+
+
+def test_the_logical_constants_are_no_names_of_variables():
+    for program in ("DEF BOOL TRUE", "DEF REAL FALSE=1", "DEF INT TRUE[2]"):
+        with pytest.raises(NcError, match="is a constant") as error:
+            nc_to_dataframe(program)
+        assert error.value.kind == "reserved_name_used_as_variable", program
+    subprograms = {"SETS": "PROC SETS(VAR BOOL FLAG)\nFLAG=FALSE\n", "NAMED": "PROC NAMED(BOOL TRUE)\nX=1\n"}
+    for call in ("SETS(TRUE)", "NAMED(1)"):
+        with pytest.raises(NcError, match=r"a constant \(1\)"):
+            nc_to_dataframe(call, subprograms=subprograms)
+    with pytest.raises(NcError, match="is a constant"):
+        nc_to_dataframe("X=1", variables={"TRUE": 1.0})
+    with pytest.raises(NcError, match="is a constant"):
+        nc_to_dataframe("X=1", start={"symbol_table": {"FALSE": 1.0}})
+
+
+def test_a_returned_state_with_the_logical_constants_starts_the_next_run():
+    _, state = nc_to_dataframe("DEF BOOL FLAG=TRUE\nIF FLAG AND NOT FALSE\nR1=TRUE+1\nENDIF")
+    rows, after = nc_to_dataframe("G1 F100 X=R1", start={"symbol_table": state["symbol_table"]})
+    assert rows["X"].to_list() == [2.0]
+    assert (after["symbol_table"]["TRUE"], after["symbol_table"]["FALSE"]) == (1.0, 0.0)
 
 
 @pytest.mark.parametrize(("stage1", "vm"), [("0", "0"), ("0", "1"), ("1", "0")])

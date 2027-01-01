@@ -288,6 +288,11 @@ released to PyPI.
   `external_variables` provider cannot give it (`invalid_input`). It is not
   in the returned state.
 
+- `TRUE` and `FALSE` are constants by the same rule. `TRUE=5` was accepted
+  and changed `TRUE` for the rest of the run, and a subprogram could change
+  it through a `VAR` parameter. The returned state still holds both, and
+  `start` accepts them with their own values.
+
 - An arithmetic fault stops the run on the line that computes it, as the
   control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
   type conversion) (#184). Before, `R3=100/R1` with `R1=0` stored `inf`, which then

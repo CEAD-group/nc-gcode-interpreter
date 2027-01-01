@@ -493,7 +493,7 @@ fn setting_target(target: &Pair<Rule>, value: &Pair<Rule>, locate: Locate) -> Re
 
 /// `SET` and `REP` fill an array. A per-axis setting and a constant are none: the values would be stored as variables.
 fn array_write_word(word: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
-    if may_skip(!may_name_setting(word.as_str()) && !word.as_str().starts_with('$')) {
+    if may_skip(!may_name_setting(word.as_str()) && !starts_with_constant(word.as_str())) {
         return Ok(());
     }
     let Some(target) = word.clone().into_inner().next() else {
@@ -513,7 +513,7 @@ fn array_write_word(word: &Pair<Rule>, locate: Locate) -> Result<(), ParsingErro
     })
 }
 
-/// The constant (`$PI`) that the assignment target or operand `pair` names, uppercased, and its value.
+/// The constant (`$PI`, `TRUE`) that the assignment target or operand `pair` names, uppercased, and its value.
 fn constant_name(pair: &Pair<Rule>) -> Option<(String, f64)> {
     let name_pair = pair.clone().into_inner().next()?;
     let name = uppercase(name_pair.as_str());
@@ -521,12 +521,24 @@ fn constant_name(pair: &Pair<Rule>) -> Option<(String, f64)> {
     Some((name.into_owned(), value))
 }
 
+/// Whether `text` starts with the name of a constant.
+fn starts_with_constant(text: &str) -> bool {
+    if !matches!(text.as_bytes().first(), Some(b'$' | b'T' | b't' | b'F' | b'f')) {
+        return false;
+    }
+    let length = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+        .count();
+    crate::constants::value(&text[..length]).is_some()
+}
+
 /// Refuse the assignment target `target` when it is a constant.
 fn constant_target(target: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
     match constant_name(target) {
         Some((name, value)) => Err(context_error(
             target,
-            "system variable",
+            "constant",
             format!("{name} is a constant ({value}); it cannot be assigned"),
             locate,
         )),
@@ -547,7 +559,8 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         .bytes()
         .any(|byte| matches!(byte, b'(' | b'$' | b'"' | b'<'));
     let setting = !may_skip(!may_name_setting(assignment.as_str()));
-    if may_skip(!marked) && !setting {
+    let constant = !may_skip(!starts_with_constant(assignment.as_str()));
+    if may_skip(!marked) && !setting && !constant {
         return Ok(());
     }
     let mut parts = assignment.clone().into_inner();
@@ -555,8 +568,12 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         return Ok(());
     };
     let served = served_name(&target, registry);
-    // Every rule below is about a served variable, a system variable, a frame value or a per-axis setting.
-    let named = served.is_some() || target.as_str().starts_with('$') || value.as_rule() == Rule::frame_chain || setting;
+    // Every rule below is about a served variable, a system variable, a constant, a frame value or a per-axis setting.
+    let named = served.is_some()
+        || target.as_str().starts_with('$')
+        || value.as_rule() == Rule::frame_chain
+        || setting
+        || constant;
     if may_skip(!named) {
         return Ok(());
     }
@@ -1617,8 +1634,8 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
     // More than `MAX_INDICES` indices have that many commas between them.
     let long_arrays = !may_skip(!(brackets && commas >= MAX_INDICES));
     let settings = !may_skip(!(letters && holds_setting_command(text)));
-    // A constant is a system variable, and its index stands in brackets.
-    let constants = !may_skip(!(dollars && brackets));
+    // The index of a constant stands in brackets.
+    let constants = !may_skip(!(brackets && (dollars || holds_logical_constant(text))));
     if !(strings || calls || long_arrays || settings || constants) {
         return Ok(());
     }
@@ -1651,7 +1668,7 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                 if let Some((name, _)) = constant_name(&operand) {
                     return Err(context_error(
                         &operand,
-                        "system variable",
+                        "constant",
                         format!("{name} is a constant; it takes no index"),
                         locate,
                     ));
@@ -1741,6 +1758,14 @@ fn holds_setting_command(text: &[u8]) -> bool {
         let command = setting.spec().command.as_bytes();
         text.windows(command.len())
             .any(|name| name.eq_ignore_ascii_case(command))
+    })
+}
+
+/// Whether `text` holds the letters of TRUE or FALSE.
+fn holds_logical_constant(text: &[u8]) -> bool {
+    ["TRUE", "FALSE"].iter().any(|constant| {
+        text.windows(constant.len())
+            .any(|name| name.eq_ignore_ascii_case(constant.as_bytes()))
     })
 }
 

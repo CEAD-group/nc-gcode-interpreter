@@ -1300,10 +1300,11 @@ fn decode_line_inner<'a>(
                 // A reserved word is not an `identifier` (`IF=5`) and a frame
                 // keyword takes frame_op at block start (`TRANS=5`), so both
                 // are parse errors in the full grammar, not assignments.
-                // A per-axis setting command without an index is refused by the grammar path.
+                // A per-axis setting command without an index and a constant are refused by the grammar path.
                 if is_reserved_word(word)
                     || is_frame_keyword(word)
                     || crate::axis_settings::AxisSetting::reserving(word).is_some()
+                    || crate::constants::value(word).is_some()
                 {
                     return DecodeResult::NeedsGrammar;
                 }
