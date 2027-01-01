@@ -156,8 +156,8 @@ def main(argv: list[str] | None = None) -> int:
     from . import nc_to_dataframe
 
     tolerance = None if args.no_flatten else args.flatten_tolerance
-    variables = json.loads(args.variables.read_text()) if args.variables else None
-    start = json.loads(args.start.read_text()) if args.start else None
+    variables = json.loads(args.variables.read_text(encoding="utf-8")) if args.variables else None
+    start = json.loads(args.start.read_text(encoding="utf-8")) if args.start else None
     df, _state = nc_to_dataframe(
         args.input,
         definitions=args.definitions,

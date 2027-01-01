@@ -1,7 +1,8 @@
 DEF INT MY_VAR=3
-ACC[E]=50; Reduce the acceleration of the E axis to 50% of the programmed value
-ACC[MY_VAR]=123
-G1 F1000 X=ACC[E]
-ACC[4]=4
-X=ACC[E]
-X=ACC[3]
+DEF REAL LIMIT[8]
+LIMIT[E]=50; The axis name E is the array index 4 through axis_index_map
+LIMIT[MY_VAR]=123
+G1 F1000 X=LIMIT[E]
+LIMIT[4]=4
+X=LIMIT[E]
+X=LIMIT[3]

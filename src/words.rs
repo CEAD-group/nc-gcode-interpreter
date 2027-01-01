@@ -154,4 +154,121 @@ mod tests {
         assert!(looks_like_mistyped_axis_word("Y2O"));
         assert!(!looks_like_mistyped_axis_word("R10"));
     }
+
+    /// The grammar's `statement` looks at its first character before it
+    /// tries its alternatives. No alternative matches a text that starts
+    /// with another character, so the lookahead rejects nothing they accept.
+    /// A call alone would skip blanks in front of its name; a block has
+    /// skipped them before it asks for a statement.
+    #[test]
+    fn every_statement_starts_with_a_letter_an_underscore_or_a_dollar() {
+        use crate::types::{NCParser, Rule};
+        use pest::Parser;
+        // The alternatives of `statement`, in the grammar's order.
+        let alternatives = [
+            Rule::axis_word,
+            Rule::g_command_numbered,
+            Rule::m_command,
+            Rule::tool_selection,
+            Rule::assignment_multi,
+            Rule::assignment,
+            Rule::g_command,
+            Rule::unseparated_words,
+            Rule::non_returning_function_call,
+        ];
+        let tails = [
+            "",
+            "1",
+            "X1",
+            "X=1",
+            "=1",
+            "G1",
+            "G54",
+            "M3",
+            "T=\"A\"",
+            "A[1]=SET(1,2)",
+            "A[1]=2",
+            "R1=R1+1",
+            "FOO",
+            "FOO(1)",
+            "X1Y2",
+            "X=1Y=2",
+            "PCALL FOO",
+            "$P_UIFR[1]=1",
+            "_A=1",
+            " X1",
+            "\tX1",
+            "\nX1",
+        ];
+        let starts = |first: char| first.is_ascii_alphabetic() || first == '_' || first == '$';
+        let mut refused = 0;
+        for first in (0u8..128)
+            .map(char::from)
+            .chain(['\u{e9}', '\u{3a9}'])
+            .filter(|c| !starts(*c))
+        {
+            for tail in tails {
+                let text = format!("{first}{tail}");
+                for rule in alternatives {
+                    let skips_blanks = rule == Rule::non_returning_function_call && matches!(first, ' ' | '\t');
+                    assert!(
+                        skips_blanks || NCParser::parse(rule, &text).is_err(),
+                        "{rule:?} matches {text:?}"
+                    );
+                }
+                assert!(
+                    NCParser::parse(Rule::statement, &text).is_err(),
+                    "statement matches {text:?}"
+                );
+                refused += 1;
+            }
+        }
+        assert!(refused > 1500, "{refused}");
+        // No statement of a block starts at a blank, whatever blanks the line holds.
+        for line in [
+            "  FOO",
+            "\tFOO(1) ",
+            " N10  FOO  X1\t Y2 ;c",
+            "X1   BAR",
+            "\t \tL100 P3",
+            " LBL:  FOO",
+        ] {
+            let block = NCParser::parse(Rule::single_line, line)
+                .unwrap_or_else(|error| panic!("{line}: {error}"))
+                .flatten()
+                .find(|pair| pair.as_rule() == Rule::block)
+                .unwrap();
+            let statements: Vec<&str> = block
+                .into_inner()
+                .filter(|item| item.as_rule() == Rule::statement)
+                .map(|statement| statement.as_str())
+                .collect();
+            assert!(!statements.is_empty(), "{line}");
+            for statement in statements {
+                assert!(statement.starts_with(starts), "{line}: {statement:?}");
+            }
+        }
+        // The lookahead lets every kind of statement through.
+        for (text, rule) in [
+            ("X1", Rule::axis_word),
+            ("G1", Rule::g_command_numbered),
+            ("M3", Rule::m_command),
+            ("T=\"A\"", Rule::tool_selection),
+            ("A[1]=SET(1,2)", Rule::assignment_multi),
+            ("_A=1", Rule::assignment),
+            ("$P_UIFR[1]=1", Rule::assignment),
+            ("r1=R1+1", Rule::assignment),
+            ("GFRAME[1]", Rule::g_command),
+            ("X1Y2=3Z", Rule::unseparated_words),
+            ("_FOO(1)", Rule::non_returning_function_call),
+            ("pcall FOO", Rule::non_returning_function_call),
+        ] {
+            let statement = NCParser::parse(Rule::statement, text)
+                .unwrap_or_else(|error| panic!("{text}: {error}"))
+                .next()
+                .unwrap();
+            assert_eq!(statement.as_str(), text);
+            assert_eq!(statement.into_inner().next().unwrap().as_rule(), rule, "{text}");
+        }
+    }
 }

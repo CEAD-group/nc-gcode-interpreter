@@ -252,3 +252,34 @@ def test_refused_inside_a_loop_and_a_subprogram():
 def test_a_block_that_does_not_run_is_not_refused(stage1, words):
     df, _ = nc_to_dataframe(f"G1 X0 F100\nGOTOF END\n{words}\nEND:\nX2\n")
     assert df["X"].to_list() == [0.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    "program",
+    ["G0 X0\nR1=M30B\nM30B=-2\nX9\n", "G0 X0\nM30B=M30B+1\nX9\n"],
+)
+def test_an_undefined_read_does_not_declare_the_name(stage1, program):
+    with pytest.raises(NcError) as excinfo:
+        nc_to_dataframe(program, allow_undefined_variables=True)
+    assert excinfo.value.kind == "unsupported_statement"
+    assert "The word 'M30B' is not supported" in str(excinfo.value)
+
+
+def test_a_declared_or_supplied_name_stays_assignable(stage1, tmp_path):
+    program = "G0 X0\nR1=M30B\nM30B=M30B-2\nX=M30B\n"
+    kwargs = {"allow_undefined_variables": True}
+    df, _ = nc_to_dataframe("DEF REAL M30B=1\n" + program, **kwargs)
+    assert df["X"].to_list() == [0.0, -1.0]
+    definitions = tmp_path / "names.def"
+    definitions.write_text("DEF REAL M30B=1\n", encoding="utf-8")
+    df, _ = nc_to_dataframe(program, definitions=[definitions], variables={"M30B": 4}, **kwargs)
+    assert df["X"].to_list() == [0.0, 2.0]
+    df, _ = nc_to_dataframe(program, start={"symbol_table": {"M30B": 3}}, **kwargs)
+    assert df["X"].to_list() == [0.0, 1.0]
+    # A PROC parameter is declared, also when the caller read the name undefined.
+    df, _ = nc_to_dataframe(
+        "G0 X0\nR1=M30B\nSTEP(5)\n",
+        subprograms={"STEP": "PROC STEP(REAL M30B)\nM30B=M30B+1\nX=M30B\nM17\n"},
+        **kwargs,
+    )
+    assert df["X"].to_list()[-1] == 6.0
