@@ -724,3 +724,76 @@ def test_dataframe_with_a_provider_equals_the_batch_stream():
     # The stream hands rows over before each access; the whole table need not.
     assert len(batches) > 1
     assert whole.equals(pl.concat(batches, how="diagonal_relaxed"), null_equal=True)
+
+
+ROBOT = "MODEL_R100_3_0"
+# statement after "DEF STRING[64] TXT" -> what it leaves in R1 or TXT
+TEXT_READS = {
+    'R1=MATCH($MN_RMR_ID_INFO[0],"R100")': 6.0,
+    'R1=MATCH("xR100",$ID)': 1.0,
+    "IF ((MATCH($MN_RMR_ID_INFO[0], <<100)) == -1)\nR1=1\nELSE\nR1=2\nENDIF": 2.0,
+    'R1=INDEX($MN_RMR_ID_INFO[0],"R")': 6.0,
+    'R1=RINDEX($MN_RMR_ID_INFO[0],"0")': 13.0,
+    'R1=MINDEX($MN_RMR_ID_INFO[0],"1,7")': 7.0,
+    "R1=STRLEN($MN_RMR_ID_INFO[0])": 14.0,
+    "R1=STRLEN(($ID))": 4.0,
+    "R1=ISNUMBER($ID)": 0.0,
+    "R1=NUMBER(SUBSTR($MN_RMR_ID_INFO[0],7,3))": 100.0,
+    'TXT=SPRINT("%s|%c",$ID,$ID)': "R100|R",
+    'TXT="id "<<$ID<<"/"<<$LEVEL': "id R100/12.5",
+    "TXT=$MN_RMR_ID_INFO[0]": ROBOT,
+    'DEF STRING[32] TXT=$ID\nTXT=TXT<<"!"': "R100!",
+    "LENGTH($ID)": 4.0,
+    f'IF $MN_RMR_ID_INFO[0]=="{ROBOT}"\nR1=1\nENDIF': 1.0,
+    # A number stays one.
+    "R1=$LEVEL*2": 25.0,
+    "R1=STRLEN($LEVEL)": 4.0,
+}
+
+
+class Texts:
+    names = ("$MN_RMR_ID_INFO", "$ID", "$LEVEL")
+
+    def __init__(self):
+        self.reads = 0
+
+    def read(self, name, indices):
+        self.reads += 1
+        return {"$MN_RMR_ID_INFO": ROBOT, "$ID": "R100", "$LEVEL": 12.5}[name]
+
+    def write(self, name, indices, value):
+        raise AssertionError(name)
+
+
+@pytest.mark.parametrize("statement", TEXT_READS)
+def test_a_string_from_outside_is_text_to_every_string_function(statement):
+    program = statement if "DEF" in statement else f"DEF STRING[64] TXT\n{statement}"
+    texts = Texts()
+    inputs = [
+        {"external_variables": texts},
+        {"variables": {"$MN_RMR_ID_INFO[0]": ROBOT, "$ID": "R100", "$LEVEL": 12.5}},
+        {"start": {"string_table": {"$MN_RMR_ID_INFO[0]": ROBOT, "$ID": "R100"}, "symbol_table": {"$LEVEL": 12.5}}},
+    ]
+    for given in inputs:
+        body = "PROC LENGTH(STRING[64] NAME)\nR1=STRLEN(NAME)\n"
+        _, state = nc_to_dataframe(program, subprograms={"LENGTH": body}, **given)
+        expected = TEXT_READS[statement]
+        table, name = ("string_table", "TXT") if isinstance(expected, str) else ("symbol_table", "R1")
+        assert state[table][name] == expected, given
+    # The provider is asked once for each name the statement reads.
+    assert texts.reads == statement.count("$")
+
+
+def test_a_string_from_outside_is_no_number():
+    texts = {"$MN_RMR_ID_INFO[0]": ROBOT}
+    for program in ("DEF REAL LEN\nLEN=$MN_RMR_ID_INFO[0]", "R1=$MN_RMR_ID_INFO[0]+1", "X=$MN_RMR_ID_INFO[0]"):
+        with pytest.raises(NcError, match=r"STRING variable|cannot be assigned a string|cannot assign a string"):
+            nc_to_dataframe(program, variables=texts)
+        with pytest.raises(TypeError, match="must be real number, not str"):
+            nc_to_dataframe(program, external_variables=Texts())
+    with pytest.raises(NcError, match="STRING variable; it cannot be assigned a number"):
+        nc_to_dataframe("DEF STRING[9] TXT\nTXT=$LEVEL", external_variables=Texts())
+    with pytest.raises(NcError, match=r"Undefined array element '\$MN_RMR_ID_INFO\[1\]'"):
+        nc_to_dataframe("R1=STRLEN($MN_RMR_ID_INFO[1])", variables=texts)
+    _, state = nc_to_dataframe("R1=STRLEN($MN_RMR_ID_INFO[1])", variables=texts, allow_undefined_variables=True)
+    assert state["symbol_table"]["R1"] == 0

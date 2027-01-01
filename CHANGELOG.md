@@ -80,7 +80,8 @@ released to PyPI.
   top-level word. A per-axis setting (`ACC[X]=50`) is an `axis_setting`
   word, words written without a blank between them (#140) are one
   `unseparated_words` word, and a synchronized action is one
-  `synchronized_action` word from its first keyword to the end of the block.
+  `synchronized_action` word, from `ID=`, `IDS=` or its first keyword to the
+  end of the block, with the number as `index`.
   - `kind` is what the grammar reads the line as. `unparsed` is a line the
     grammar cannot read; it has no words.
   - `diagnostic` is the error the interpreter raises for the block before
@@ -90,7 +91,8 @@ released to PyPI.
     frame instruction after another statement or with words it does not
     take, a sixth M code, `RET` with arguments, an unknown function or a
     wrong number of arguments, a word that is no valid name and no supplied
-    subprogram, a synchronized action, a per-axis setting that is read,
+    subprogram, a synchronized action beside other words or without `DO`,
+    a per-axis setting that is read,
     written without its axis index, filled with `SET` or `REP`, written as
     a coupling variant or for the spindle `S` or `SPI(<n>)`). A refused
     block keeps its kind and its words. The names given to the map are
@@ -122,13 +124,19 @@ released to PyPI.
 
 ### Changed
 
-- A synchronized action is an `unsupported_statement` error (manual 4.18,
-  #138 asks to parse and skip them). A block that holds `DO`, with or
-  without `ID=<n>` or `IDS=<n>` and a `WHEN`, `WHENEVER`, `FROM` or `EVERY`
-  condition before it, is refused whole and none of its words runs. Before,
-  `DO` was taken as a call of an unknown subprogram and the actions after it
-  ran as statements of the program (`ID=1 DO R1=5` set `R1`), and the forms
-  with a condition were parse errors. `DO`, `WHEN`, `WHENEVER`, `FROM` and
+- A synchronized action (manual 4.18), `[ID=<n> | IDS=<n>] [WHEN | WHENEVER |
+  FROM | EVERY <condition>] DO <actions> [ELSE <actions>]`, is skipped whole:
+  none of its words runs (#138). Its row holds the text of the block in
+  `non_returning_function_call`. A run that skips any gives one warning at
+  its end, with the first line and the number of blocks, and names the
+  actions that move an axis (`POS`, `POSA`, `MOV`, `$AA_OFF` or an axis
+  word), because the simulated path can then differ from the machine's.
+  Before, `DO` was taken as a call of an unknown subprogram and the actions
+  after it ran as statements of the program (`ID=1 DO R1=5` set `R1`), and
+  the forms with a condition were parse errors. An action beside other words
+  in its block, which the manual does not allow, and one without `DO`, its
+  condition or an action are `unsupported_statement` errors.
+  `DO`, `WHEN`, `WHENEVER`, `FROM` and
   `EVERY` are no subprogram names any more: one of them as a name in
   `subprograms`, `required_subprograms` or `m_function_subprograms` is an
   `invalid_input` error. They stay usable as variable names.
@@ -227,7 +235,7 @@ released to PyPI.
   such a block now reports that error and not an undefined variable in the
   same block. A block that is never reached is not checked.
   The closing line of a control structure (the condition of `UNTIL`, a
-  synchronized action after `ENDWHILE` or `ENDIF`) is checked when the run
+  synchronized action after `ENDWHILE` or `ENDIF`, which is refused) is checked when the run
   reaches it, after the body.
   The same holds for what the text of a block and the served names decide
   about types: a quoted string beside an arithmetic operator or as an
@@ -237,7 +245,7 @@ released to PyPI.
   the value of a served variable or as a character of a system variable.
   The refusals of #140 and #168 that the text decides are checked at the
   same point: words without a blank, a word that is no valid name, a
-  synchronized action, a per-axis setting without its axis index, read
+  synchronized action beside other words, a per-axis setting without its axis index, read
   back, filled with `SET` or `REP`, written as a coupling variant or for
   the spindle `S` or `SPI(<n>)`, a `DEF` of a setting command, and a
   per-axis setting or a block address as a `FOR` counter. A block with one
@@ -264,7 +272,42 @@ released to PyPI.
 
 - A subprogram with an empty name is refused; it could not be called.
 
+- An ordinary axis line no longer pays for the checks that this version adds
+  for unusual lines, and a subprogram that is called again is not checked
+  again. The results are the same. Counted in instructions over 14 programs,
+  a run takes 1 to 12 % fewer than in 0.4.5.
+
 ### Fixed
+
+- `$PI` is the constant 3.1415927 in every expression, as the list manual
+  "System variables" gives it. It was an unknown variable: an error, or 0
+  with `allow_undefined_variables`, so `FGREF[RA1]=360/(2*$PI)` divided by
+  zero. The program cannot assign, declare, index or count with it
+  (`parse_context`, for a `DEF` `reserved_name_used_as_variable`), and
+  `variables`, `start["symbol_table"]` and the `names` of an
+  `external_variables` provider cannot give it (`invalid_input`). It is not
+  in the returned state.
+
+- `TRUE` and `FALSE` are constants by the same rule. `TRUE=5` was accepted
+  and changed `TRUE` for the rest of the run, and a subprogram could change
+  it through a `VAR` parameter. The returned state still holds both, and
+  `start` accepts them with their own values.
+
+- Hexadecimal and binary constants (`R1='H7F'`, `R1='B10000001'`, manual
+  3.15.6) are read wherever a number of an expression can stand, and as the
+  constant of a `CASE` branch. They were refused with a message about missing
+  spaces. A value above 2147483647 is refused (`value_out_of_range`), because
+  the manual limits them to INT.
+
+- A string from outside is text to every string function: `read` of an
+  `external_variables` provider may return a `str` for the argument of
+  `MATCH`, `INDEX`, `RINDEX`, `MINDEX`, `STRLEN`, `NUMBER`, `ISNUMBER`,
+  `SUBSTR` and `SPRINT`, for an operand of `<<`, for a STRING parameter and in
+  an assignment to a STRING variable, and not only in a comparison with a
+  string. `MATCH($MN_RMR_ID_INFO[0], "R100")` failed with "must be real number,
+  not str". The same holds for an array element given as text in `variables`
+  or `start` (`{"$MN_RMR_ID_INFO[0]": "..."}`), which was accepted and then
+  reported as undefined.
 
 - An arithmetic fault stops the run on the line that computes it, as the
   control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
@@ -389,9 +432,9 @@ released to PyPI.
   ran before and now raises as well; raise the limit for such a program.
 - A `loop_limit` error names its line (#179): `NcError.line` and `line_text`
   hold the line of the `FOR`, `WHILE`, `LOOP` or `REPEAT` statement, or of the
-  backward jump. They were `None` before. The message names them and the
-  parameter to raise: `Loop limit of 10000 reached on line 1: FOR R1=1 TO
-  10000 (raise iteration_limit to allow more passes)`.
+  backward jump. They were `None` before. The message names them: `Loop did
+  not end after 10000 passes on line 1: FOR R1=1 TO 10000. Check its end
+  condition (iteration_limit sets how many passes may run)`.
 
 - A repeat count after a G keyword (`BSPLINE P=2`) is refused on every path.
   The fast path ran it as an assignment to `P`.

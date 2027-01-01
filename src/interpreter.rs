@@ -621,6 +621,15 @@ fn interpret_file(input: &str, state: &mut State, output: &mut OutputRows) -> Re
 
 /// As [`interpret_file`], sharing `source` with the state's diagnostics.
 pub(crate) fn interpret_source(source: SourceText, state: &mut State, output: &mut OutputRows) -> Result<(), RunError> {
+    let result = run_source(source, state, output);
+    // Only the end of the run knows how many were skipped; a run that stops says it too.
+    if let Some(warning) = state.skipped_actions.warning() {
+        state::emit_warning(format_args!("{warning}"));
+    }
+    result
+}
+
+fn run_source(source: SourceText, state: &mut State, output: &mut OutputRows) -> Result<(), RunError> {
     state.set_source(source.clone());
     let input = source.as_str();
 
@@ -789,11 +798,11 @@ fn describe_error(error: &pest::error::Error<Rule>, end: &'static str) -> String
     }
     match &error.variant {
         ErrorVariant::ParsingError { positives, .. } if !positives.is_empty() => {
-            // Every block may end in a synchronized action, which is refused: not worth offering.
+            // Every block may hold a synchronized action, which is skipped: not worth offering.
             let positives: Vec<Rule> = positives
                 .iter()
                 .copied()
-                .filter(|rule| !matches!(rule, Rule::synchronized_action | Rule::sync_action_kw))
+                .filter(|rule| !matches!(rule, Rule::synchronized_action | Rule::sync_action_kw | Rule::sync_id))
                 .collect();
             let positives = &positives[..];
             if let Some(message) = describe_structure_head_text(error, positives) {
@@ -921,6 +930,7 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::axis_increment => "an incremental value IC(...)",
         Rule::expression | Rule::primary => "an expression",
         Rule::value | Rule::number | Rule::integer => "a number",
+        Rule::based_integer => "a hexadecimal ('H7F') or binary ('B1001') constant",
         Rule::identifier | Rule::variable | Rule::reserved => "a name",
         Rule::variable_array => "an array element",
         Rule::indices => "array indices",
@@ -976,7 +986,7 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::frame_op | Rule::frame_kw | Rule::frame_g_code => "a frame instruction (TRANS/ROT/...)",
         Rule::frame_chain | Rule::frame_term | Rule::frame_fun => "a frame value (CTRANS/CROT/...)",
         Rule::m_command => "an M code",
-        Rule::synchronized_action | Rule::sync_action_kw => "a synchronized action",
+        Rule::synchronized_action | Rule::sync_action_kw | Rule::sync_id => "a synchronized action",
         Rule::unseparated_words | Rule::call_shaped | Rule::din_word => "a word",
         Rule::g_command | Rule::g_command_numbered => "a G code",
         Rule::op
@@ -1770,9 +1780,9 @@ X2
         assert_eq!(floats(&table, "ACC[X]").last(), Some(&Some(30.0)));
     }
 
-    /// A synchronized action is refused whole; none of its words runs.
+    /// A synchronized action is skipped whole; none of its words runs.
     #[test]
-    fn synchronized_actions_are_refused() {
+    fn synchronized_actions_are_skipped() {
         for src in [
             "DO ACC[X]=50",
             "ID=1 DO JERKLIM[X]=50",
@@ -1784,18 +1794,17 @@ X2
             "ID=1 WHENEVER $AA_IW[X]>5 DO R1=1",
             "ID=2 EVERY R1==1 DO POS[X]=10",
             "FROM $AA_IW[X]>=5 DO M8",
-            "X1 DO R1=5",
         ] {
-            let err = run_plain(&format!("R1=1\n{src}\nX2")).expect_err(src);
-            assert_eq!(err.kind(), "unsupported_statement", "{src}: {err}");
-            assert_eq!(err.location().map(|at| at.line), Some(2), "{src}");
-            let message = err.to_string();
-            assert!(
-                message.contains("synchronized action (NC programming manual 4.18)"),
-                "{message}"
-            );
-            assert!(message.contains("are not executed by this interpreter"), "{message}");
+            let (table, state) = run_plain(&format!("R1=1\n{src}\nX2")).expect(src);
+            assert_eq!(state.symbol_table.get("R1"), Some(&1.0), "{src}");
+            assert!(!column_names(&table).contains(&"M"), "{src}");
+            assert_eq!(floats(&table, "X"), [None, Some(2.0)], "{src}");
         }
+        let err = run_plain("R1=1\nX1 DO R1=5").expect_err("a word before the action");
+        assert_eq!(
+            (err.kind(), err.location().map(|at| at.line)),
+            ("unsupported_statement", Some(2))
+        );
         // The keywords stay usable as variable names, and a block the program never reaches is not refused.
         let (_, state) = run_plain("FROM=3 EVERY=FROM+1\nM30\nDO R1=5").unwrap();
         assert_eq!(state.symbol_table.get("EVERY"), Some(&4.0));

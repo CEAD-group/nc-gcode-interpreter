@@ -1148,14 +1148,20 @@ impl Walker<'_> {
         self.words[word as usize].group = g_group(text);
     }
 
-    /// A synchronized action: its first keyword and the rest of the block.
+    /// A synchronized action: the number of its `ID=` or `IDS=`, its first keyword and the rest of the block.
     fn synchronized_action(&mut self, pair: Pair<Rule>) {
         let span = pair_range(&pair);
-        let keyword = pair.into_inner().next().map(|p| pair_range(&p));
+        let (mut number, mut keyword) = (None, None);
+        for part in pair.into_inner() {
+            match part.as_rule() {
+                Rule::sync_id => number = part.into_inner().next().map(|p| pair_range(&p)),
+                _ => keyword = Some(pair_range(&part)),
+            }
+        }
         let value = keyword
             .as_ref()
             .and_then(|keyword| self.rest_after(keyword.end, span.end));
-        self.push(None, WordKind::SynchronizedAction, span, keyword, None, value);
+        self.push(None, WordKind::SynchronizedAction, span, keyword, number, value);
     }
 
     /// Words written without a blank between them, which the grammar spans as one.
@@ -1351,7 +1357,7 @@ impl Walker<'_> {
                                 match inner.as_rule() {
                                     Rule::goto_statement => self.jump(inner, Some(word)),
                                     // The constant and DEFAULT lie inside the CASE word.
-                                    Rule::value | Rule::default_kw => {}
+                                    Rule::value | Rule::based_integer | Rule::default_kw => {}
                                     rule => unreachable!("a CASE arm holds no {rule:?}"),
                                 }
                             }
@@ -1709,8 +1715,11 @@ pub(crate) mod tests {
             ("CALL FOO", "FOO follows the call CALL"),
             ("DEFINE XX AS Y", "XX follows the call DEFINE"),
             ("DEFINE X AS Y", "The word 'X' is not supported"),
-            ("WHEN TRUE DO M3", "A synchronized action"),
-            ("ID=1 EVERY $AA_IM[X]>5 DO M8", "A synchronized action"),
+            (
+                "X1 WHEN TRUE DO M3",
+                "A synchronized action in a block with other words",
+            ),
+            ("ID=1 EVERY $AA_IM[X]>5", "A synchronized action without DO"),
             ("N10G55", "The words of a block must be separated by a space"),
             ("TRANS X1Y2", "The word 'X1Y2' is not supported"),
             ("ACC=50", "ACC without an axis index"),
@@ -2037,6 +2046,13 @@ pub(crate) mod tests {
             "A[1,2,3,4]",
             "CTRANS(X,1)",
             "$AA_IW[X]",
+            "$PI",
+            "$PI[1]",
+            "$PI=3",
+            "TRUE=5",
+            "R1='H7F'",
+            "'B1'",
+            "false[1]",
             "M6",
             "M07",
             "COOL",
@@ -2218,6 +2234,10 @@ pub(crate) mod tests {
             "a frame value can only be assigned",
             "single-character write is only allowed",
             "is a read-only actual position",
+            "$PI is a constant (3.1415927); it cannot be assigned",
+            "$PI is a constant; it takes no index",
+            "TRUE is a constant (1); it cannot be assigned",
+            "FALSE is a constant; it takes no index",
             "FGREF can be set but not read back",
             "without an axis index",
             "couplings are not modelled",

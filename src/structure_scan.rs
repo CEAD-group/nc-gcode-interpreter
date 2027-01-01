@@ -129,10 +129,11 @@ fn scan_structures(input: &str) -> Result<ProgramShape, ParsingError> {
 
     for (index, raw_line) in input.lines().enumerate() {
         let line_no = index + 1;
-        let line = strip_comment(raw_line);
-        let Some(word) = first_structure_word(line) else {
+        // No comment starts inside the first word or before it, so an ordinary line leaves before the search for one.
+        let Some(word) = first_structure_word(raw_line) else {
             continue;
         };
+        let line = strip_comment(raw_line);
         if let Some((label, keyword, column)) = labelled_structure_keyword(raw_line) {
             return Err(ParsingError::ParsingContext {
                 line_no,
@@ -231,7 +232,9 @@ fn skip_block_prefix(line: &str) -> &str {
 /// line after the block number and label (see skip_block_prefix).
 fn split_block_prefix(line: &str) -> (Option<(usize, usize)>, &str) {
     let mut rest = line.trim_start();
-    rest = rest[skip_marker_len(rest)..].trim_start();
+    if rest.starts_with('/') {
+        rest = rest[skip_marker_len(rest)..].trim_start();
+    }
 
     // optional block number; the grammar's block_number_set is non-atomic,
     // so whitespace may separate the N from its digits ("N 123 IF ...")
@@ -548,5 +551,22 @@ mod tests {
         assert_eq!(first_structure_word("UNTIL_X: X1").as_deref(), None);
         assert_eq!(first_structure_word("LB:").as_deref(), None);
         assert_eq!(first_structure_word("X1 ELSE").as_deref(), None);
+        // The scan looks for the word before it cuts off the comment.
+        for line in [
+            "IF;X",
+            "N10;IF",
+            "N ;1 IF",
+            "/;IF",
+            "LB;:IF",
+            "LB:;IF",
+            ";IF",
+            "N1 IF R1>0 ; ENDIF",
+        ] {
+            assert_eq!(
+                first_structure_word(line),
+                first_structure_word(super::strip_comment(line)),
+                "{line}"
+            );
+        }
     }
 }

@@ -7,6 +7,7 @@ mod arith;
 mod axis_settings;
 mod block_check;
 pub mod block_ids;
+mod constants;
 mod errors;
 pub mod flatten;
 mod frame;
@@ -21,6 +22,7 @@ pub mod start;
 mod state;
 mod structure_scan;
 pub mod subprogram;
+mod synchronized_action;
 pub mod undeclared;
 mod words;
 // Only the Python bindings interpret on a worker thread.
@@ -83,7 +85,9 @@ mod python_bindings {
     use crate::output::{is_forward_filled_column, is_string_column, Column, Row, Table, VariableEvents};
     use crate::start::{StartInputs, StartState, VariableValue};
     use crate::state::FinalState;
-    use crate::subprogram::{Extensions, ExternalError, ExternalIndex, ExternalVariables, FrameArgument, FrameTerm};
+    use crate::subprogram::{
+        Extensions, ExternalError, ExternalIndex, ExternalValue, ExternalVariables, FrameArgument, FrameTerm,
+    };
     use crate::types::Value;
     use crate::worker::{Worker, WorkerFailure};
 
@@ -670,6 +674,11 @@ mod python_bindings {
             indices: Vec<ExternalIndex>,
             reply: mpsc::SyncSender<Result<String, String>>,
         },
+        ReadValue {
+            name: String,
+            indices: Vec<ExternalIndex>,
+            reply: mpsc::SyncSender<Result<ExternalValue, String>>,
+        },
         Write {
             name: String,
             indices: Vec<ExternalIndex>,
@@ -731,6 +740,18 @@ mod python_bindings {
             let (reply, answer) = mpsc::sync_channel(1);
             self.ask(
                 WorkerMessage::ReadText {
+                    name: name.to_string(),
+                    indices: indices.to_vec(),
+                    reply,
+                },
+                answer,
+            )
+        }
+
+        fn read_value(&mut self, name: &str, indices: &[ExternalIndex]) -> Result<ExternalValue, ExternalError> {
+            let (reply, answer) = mpsc::sync_channel(1);
+            self.ask(
+                WorkerMessage::ReadValue {
                     name: name.to_string(),
                     indices: indices.to_vec(),
                     reply,
@@ -1171,6 +1192,16 @@ mod python_bindings {
                             .provider(py)
                             .and_then(|provider| provider.call_method1("read", (name, indices_to_py(py, &indices)?)))
                             .and_then(|value| value.extract::<String>());
+                        self.reply(py, reply, answer)?;
+                    }
+                    WorkerMessage::ReadValue { name, indices, reply } => {
+                        let answer = self
+                            .provider(py)
+                            .and_then(|provider| provider.call_method1("read", (name, indices_to_py(py, &indices)?)))
+                            .and_then(|value| match value.extract::<String>() {
+                                Ok(text) => Ok(ExternalValue::Text(text)),
+                                Err(_) => value.extract::<f64>().map(ExternalValue::Number),
+                            });
                         self.reply(py, reply, answer)?;
                     }
                     WorkerMessage::WriteFrame {

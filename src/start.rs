@@ -323,6 +323,7 @@ fn check_assignment_target(assignment: &Pair<Rule>, state: &State) -> Result<Str
         || state.is_axis(name)
         || state.is_block_address(name)
         || AxisSetting::reserving(name).is_some()
+        || crate::constants::value(name).is_some()
     {
         return Err(());
     }
@@ -420,6 +421,13 @@ fn set_variable(state: &mut State, key: &str, value: &VariableValue, snapshot: b
     if key.is_empty() {
         return Err("the name is empty".to_string());
     }
+    // Every returned state holds TRUE and FALSE.
+    if snapshot
+        && crate::constants::value(key)
+            .is_some_and(|constant| numeric_value(VarType::Real, value).is_ok_and(|given| given == constant))
+    {
+        return Ok(());
+    }
     if let Some(reserved) = crate::axis_settings::reserved_name(crate::subprogram::base_name(key)) {
         return Err(format!("{key} {reserved}"));
     }
@@ -434,13 +442,6 @@ fn set_variable(state: &mut State, key: &str, value: &VariableValue, snapshot: b
             "{key} is an R parameter, which is REAL; {} is a string",
             describe(value)
         ));
-    }
-    if key == "TRUE" || key == "FALSE" {
-        let constant = if key == "TRUE" { 1.0 } else { 0.0 };
-        return match (snapshot, numeric_value(VarType::Real, value)) {
-            (true, Ok(number)) if number == constant => Ok(()),
-            _ => Err(format!("{key} is a constant")),
-        };
     }
     let declared = state.var_types.get(crate::subprogram::base_name(key)).copied();
     let is_number = state.symbol_table.contains_key(key);

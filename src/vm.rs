@@ -27,6 +27,7 @@ use crate::output::OutputRows as Output;
 use crate::state::{PassCounter, State};
 use crate::types::Pair;
 use crate::types::{Rule, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// True when `NC_VM=1` selects the experimental cursor VM over the recursive
@@ -279,7 +280,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
     }
     let line_no = block.line_col().0;
     output.close_row()?;
-    let mut checked = check_block(&block, &mut None, state)?;
+    let mut checked = check_block(&block, &Cell::new(None), state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
     let omit_comment = state.ext.omit_comment_rows && super::is_comment_line(&block);
@@ -315,7 +316,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
                 }
                 ControlOutcome::Flow(f) => flow = f,
             },
-            Rule::synchronized_action => super::closer_action(&item, &mut checked, &flow, state)?,
+            Rule::synchronized_action => super::synchronized_action(&item, &mut checked, &flow, output, state)?,
             other => {
                 let (line_no, preview) = get_error_context(&item, state);
                 return Err(ParsingError::UnexpectedRule {

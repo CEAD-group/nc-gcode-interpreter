@@ -83,7 +83,7 @@ Details: {message}
     InvalidCondition,
     #[error("Unexpected operator: {operator}")]
     UnexpectedOperator { operator: String },
-    #[error("Loop limit of {limit} reached on line {line_no}: {preview} (raise iteration_limit to allow more passes)")]
+    #[error("Loop did not end after {limit} passes on line {line_no}: {preview}. Check its end condition (iteration_limit sets how many passes may run)")]
     LoopLimit {
         limit: String,
         line_no: usize,
@@ -544,25 +544,30 @@ pub enum Origin {
 
 /// An error of the interpreter with its origin. The public functions return
 /// the [`ParsingError`]; the origin is for the differential test.
+///
+/// The error is boxed, so that a `Result` fits in registers: nearly every
+/// function of a run returns one, and a run has at most one error.
 #[derive(Debug)]
 pub struct RunError {
-    pub error: ParsingError,
+    pub error: Box<ParsingError>,
     pub origin: Origin,
 }
 
 impl ParsingError {
     /// This error as one of the parser, the structure scan or the block check.
+    #[cold]
     pub(crate) fn in_text(self) -> RunError {
         RunError {
-            error: self,
+            error: Box::new(self),
             origin: Origin::Text,
         }
     }
 
     /// This error as one the run found, for the reason `cause`.
+    #[cold]
     pub(crate) fn at_run(self, cause: Cause) -> RunError {
         RunError {
-            error: self,
+            error: Box::new(self),
             origin: Origin::Run(cause),
         }
     }
@@ -570,7 +575,7 @@ impl ParsingError {
 
 impl From<RunError> for ParsingError {
     fn from(error: RunError) -> ParsingError {
-        error.error
+        *error.error
     }
 }
 

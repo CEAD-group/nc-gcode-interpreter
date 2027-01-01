@@ -165,7 +165,13 @@ pub(crate) fn check_block<'i>(
     let mut order = CallOrder::default();
     let mut action = None;
     let mut structure = false;
+    // Whether the block holds nothing but a number, a label, a synchronized action and a comment.
+    let mut alone = true;
     for item in items {
+        alone &= matches!(
+            item.as_rule(),
+            Rule::block_number | Rule::label_def | Rule::synchronized_action | Rule::comment
+        );
         structure |= item.as_rule() == Rule::control && item.clone().into_inner().next().is_some_and(is_structure);
         let word = match item.as_rule() {
             Rule::statement => item.clone().into_inner().next(),
@@ -207,7 +213,10 @@ pub(crate) fn check_block<'i>(
     // The rules about a whole block come before the rules about its words.
     // An action after a control structure stands on its closer line, which the run reaches later.
     if let Some(action) = action.as_ref().filter(|_| !structure) {
-        return Err(synchronized_action_error(action, locate));
+        if !alone {
+            return Err(synchronized_action_error(action, locate));
+        }
+        synchronized_action_form(action, locate)?;
     }
     preset.verdict(&calls, locate)?;
     order.verdict()?;
@@ -215,7 +224,7 @@ pub(crate) fn check_block<'i>(
     Ok(CheckedBlock {
         witness: Checked(()),
         calls: calls.into_iter(),
-        closer_action: action,
+        closer_action: action.filter(|_| structure),
     })
 }
 
@@ -482,14 +491,15 @@ fn setting_target(target: &Pair<Rule>, value: &Pair<Rule>, locate: Locate) -> Re
     }
 }
 
-/// `SET` and `REP` fill an array, and a per-axis setting is none: the values would be stored as variables.
+/// `SET` and `REP` fill an array. A per-axis setting and a constant are none: the values would be stored as variables.
 fn array_write_word(word: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
-    if may_skip(!may_name_setting(word.as_str())) {
+    if may_skip(!may_name_setting(word.as_str()) && !starts_with_constant(word.as_str())) {
         return Ok(());
     }
     let Some(target) = word.clone().into_inner().next() else {
         return Ok(());
     };
+    constant_target(&target, locate)?;
     let Some(setting) = array_setting(&target, locate)? else {
         return Ok(());
     };
@@ -501,6 +511,39 @@ fn array_write_word(word: &Pair<Rule>, locate: Locate) -> Result<(), ParsingErro
         statement: format!("SET or REP on {command}"),
         hint: format!("{command} takes one value per axis: {command}[<axis>]=<value>."),
     })
+}
+
+/// The constant (`$PI`, `TRUE`) that the assignment target or operand `pair` names, uppercased, and its value.
+fn constant_name(pair: &Pair<Rule>) -> Option<(String, f64)> {
+    let name_pair = pair.clone().into_inner().next()?;
+    let name = uppercase(name_pair.as_str());
+    let value = crate::constants::value(&name)?;
+    Some((name.into_owned(), value))
+}
+
+/// Whether `text` starts with the name of a constant.
+fn starts_with_constant(text: &str) -> bool {
+    if !matches!(text.as_bytes().first(), Some(b'$' | b'T' | b't' | b'F' | b'f')) {
+        return false;
+    }
+    let length = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+        .count();
+    crate::constants::value(&text[..length]).is_some()
+}
+
+/// Refuse the assignment target `target` when it is a constant.
+fn constant_target(target: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    match constant_name(target) {
+        Some((name, value)) => Err(context_error(
+            target,
+            "constant",
+            format!("{name} is a constant ({value}); it cannot be assigned"),
+            locate,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What an assignment may put where, as far as the names decide: a frame
@@ -516,7 +559,8 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         .bytes()
         .any(|byte| matches!(byte, b'(' | b'$' | b'"' | b'<'));
     let setting = !may_skip(!may_name_setting(assignment.as_str()));
-    if may_skip(!marked) && !setting {
+    let constant = !may_skip(!starts_with_constant(assignment.as_str()));
+    if may_skip(!marked) && !setting && !constant {
         return Ok(());
     }
     let mut parts = assignment.clone().into_inner();
@@ -524,8 +568,12 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
         return Ok(());
     };
     let served = served_name(&target, registry);
-    // Every rule below is about a served variable, a system variable, a frame value or a per-axis setting.
-    let named = served.is_some() || target.as_str().starts_with('$') || value.as_rule() == Rule::frame_chain || setting;
+    // Every rule below is about a served variable, a system variable, a constant, a frame value or a per-axis setting.
+    let named = served.is_some()
+        || target.as_str().starts_with('$')
+        || value.as_rule() == Rule::frame_chain
+        || setting
+        || constant;
     if may_skip(!named) {
         return Ok(());
     }
@@ -553,6 +601,7 @@ fn assignment_word(assignment: &Pair<Rule>, registry: &Registry, locate: Locate)
             if setting {
                 setting_target(&target, &value, locate)?;
             }
+            constant_target(&target, locate)?;
             let system_variable = (target.as_rule() == Rule::variable_array)
                 .then(|| target.clone().into_inner().next())
                 .flatten()
@@ -647,16 +696,54 @@ fn context_error(pair: &Pair<Rule>, context: &str, message: String, locate: Loca
     ParsingError::with_context(line_no, preview, context.to_string(), message)
 }
 
-/// The actions of a synchronized action belong to the main run (manual 4.18),
-/// so no word of its block runs as an ordinary statement.
+/// A synchronized action with other words in its block, which the control does not allow either.
 pub(crate) fn synchronized_action_error(action: &Pair<Rule>, locate: Locate) -> ParsingError {
     let (line_no, preview) = locate(action);
     ParsingError::UnsupportedStatement {
         line_no,
         preview,
-        statement: "A synchronized action (NC programming manual 4.18)".to_string(),
-        hint: "Synchronized actions are not executed by this interpreter, so the block is refused, not run as ordinary statements.".to_string(),
+        statement: "A synchronized action in a block with other words".to_string(),
+        hint: "It must be alone in its block (NC programming manual 4.18.1): write it on a line of its own."
+            .to_string(),
     }
+}
+
+/// The keyword of a synchronized action and the text after it.
+fn synchronized_action_parts<'i>(action: &Pair<'i, Rule>) -> (&'i str, &'i str) {
+    let keyword = action
+        .clone()
+        .into_inner()
+        .find(|part| part.as_rule() == Rule::sync_action_kw)
+        .expect("a synchronized action has a keyword");
+    let text = action.as_str();
+    (
+        keyword.as_str(),
+        &text[keyword.as_span().end() - action.as_span().start()..],
+    )
+}
+
+/// The actions of a synchronized action the check accepted.
+pub(crate) fn synchronized_actions<'i>(action: &Pair<'i, Rule>) -> &'i str {
+    let (keyword, rest) = synchronized_action_parts(action);
+    crate::synchronized_action::actions_of(keyword, rest).unwrap_or_default()
+}
+
+/// Refuse a synchronized action without a condition, `DO` or an action.
+fn synchronized_action_form(action: &Pair<Rule>, locate: Locate) -> Result<(), ParsingError> {
+    let (keyword, rest) = synchronized_action_parts(action);
+    crate::synchronized_action::actions_of(keyword, rest)
+        .map(|_| ())
+        .map_err(|missing| {
+            let (line_no, preview) = locate(action);
+            ParsingError::UnsupportedStatement {
+                line_no,
+                preview,
+                statement: format!("A synchronized action {missing}"),
+                hint: "Its form is [ID=<n> | IDS=<n>] [WHEN | WHENEVER | FROM | EVERY <condition>] DO <actions> \
+                       (NC programming manual 4.18.1)."
+                    .to_string(),
+            }
+        })
 }
 
 /// The words of a block are separated by blanks (#140); the grammar spans words written together as one pair.
@@ -1277,7 +1364,7 @@ pub(crate) fn written(value: &Pair<Rule>) -> Option<Written> {
 pub(crate) fn written_operand(operand: &Pair<Rule>) -> Option<Written> {
     match operand.as_rule() {
         Rule::string_value => Some(Written::Text),
-        Rule::value => Some(Written::Number),
+        Rule::value | Rule::based_integer => Some(Written::Number),
         Rule::arith_fun => {
             let name = operand.clone().into_inner().next()?.as_str().to_uppercase();
             let function = FUNCTIONS.iter().find(|function| function.name == name)?;
@@ -1476,6 +1563,15 @@ fn definition_items(definition: &Pair<Rule>, registry: &Registry, locate: Locate
                 preview,
             });
         }
+        if let Some((name, value)) = constant_name(&target) {
+            let (line_no, preview) = locate(&item);
+            return Err(ParsingError::ReservedNameUsedAsVariable {
+                name,
+                reason: format!("is a constant ({value})"),
+                line_no,
+                preview,
+            });
+        }
         let declared = match target.as_rule() {
             Rule::variable_single_char => Some(target.as_str().to_uppercase()),
             _ => plain_variable(&target),
@@ -1513,17 +1609,19 @@ pub(crate) const MAX_INDICES: usize = 3;
 
 /// Refuse the operands under `pair` that no run can evaluate: a function the
 /// evaluator does not have or with the wrong number of arguments, a read of
-/// a per-axis setting, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
+/// a per-axis setting, an index on a constant, and an array reference with more than `MAX_INDICES` indices. Also run on the defaults of a PROC header when a call binds them.
 pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Locate) -> Result<(), ParsingError> {
     // Each rule needs its own characters in the text; most words have none.
     let text = pair.as_str().as_bytes();
     let (mut quotes, mut parentheses, mut brackets, mut commas, mut letters) = (false, false, false, 0, false);
+    let mut dollars = false;
     for byte in text {
         match byte {
             b'"' => quotes = true,
             b'(' => parentheses = true,
             b'[' => brackets = true,
             b',' => commas += 1,
+            b'$' => dollars = true,
             // Every command of a per-axis setting holds a C or an E.
             b'C' | b'c' | b'E' | b'e' => letters = true,
             _ => {}
@@ -1536,7 +1634,9 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
     // More than `MAX_INDICES` indices have that many commas between them.
     let long_arrays = !may_skip(!(brackets && commas >= MAX_INDICES));
     let settings = !may_skip(!(letters && holds_setting_command(text)));
-    if !(strings || calls || long_arrays || settings) {
+    // The index of a constant stands in brackets.
+    let constants = !may_skip(!(brackets && (dollars || holds_logical_constant(text))));
+    if !(strings || calls || long_arrays || settings || constants) {
         return Ok(());
     }
     // The walk below starts under `pair`.
@@ -1564,7 +1664,15 @@ pub(crate) fn check_operands(pair: &Pair<Rule>, registry: &Registry, locate: Loc
                 }
             }
             Rule::variable if settings && read => bare_setting(&operand, locate)?,
-            Rule::variable_array if settings || long_arrays => {
+            Rule::variable_array if settings || long_arrays || constants => {
+                if let Some((name, _)) = constant_name(&operand) {
+                    return Err(context_error(
+                        &operand,
+                        "constant",
+                        format!("{name} is a constant; it takes no index"),
+                        locate,
+                    ));
+                }
                 if let Some(setting) = (settings && read)
                     .then(|| array_setting(&operand, locate))
                     .transpose()?
@@ -1650,6 +1758,14 @@ fn holds_setting_command(text: &[u8]) -> bool {
         let command = setting.spec().command.as_bytes();
         text.windows(command.len())
             .any(|name| name.eq_ignore_ascii_case(command))
+    })
+}
+
+/// Whether `text` holds the letters of TRUE or FALSE.
+fn holds_logical_constant(text: &[u8]) -> bool {
+    ["TRUE", "FALSE"].iter().any(|constant| {
+        text.windows(constant.len())
+            .any(|name| name.eq_ignore_ascii_case(constant.as_bytes()))
     })
 }
 

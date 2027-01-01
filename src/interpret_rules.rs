@@ -6,10 +6,12 @@ use crate::block_check::{
 use crate::errors::{Cause, Origin, ParsingError, RunError};
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
-use crate::state::{ColKind, PassCounter, State};
+use crate::state::{ColKind, PassCounter, State, VarType};
+use crate::subprogram::ExternalValue;
 use crate::types::Pair;
 use crate::types::Rule;
 use crate::types::Value;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 type Output = crate::output::OutputRows;
@@ -234,6 +236,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
     let inner_pair = primary.into_inner().next().expect("Error");
     match inner_pair.as_rule() {
         Rule::value => literal_value(&inner_pair, state),
+        Rule::based_integer => based_integer(&inner_pair, state),
         Rule::variable => {
             let (line_no, preview) = get_error_context(&inner_pair, state);
             if let Some((name, indices)) = external_target(&inner_pair, state)? {
@@ -243,18 +246,18 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
             interpret_variable(inner_pair, state).and_then(|key| {
                 // Checked before the lookup, so no input can make a setting command readable.
                 no_bare_axis_setting(&variable, &key, state)?;
-                if let Some(value) = state.symbol_table.get(&key).cloned() {
+                if let Some(value) = crate::constants::value(&key) {
+                    Ok(value)
+                } else if let Some(value) = state.symbol_table.get(&key).cloned() {
                     state.note_read(&key);
                     Ok(value)
                 } else if state.string_table.contains_key(&key) {
-                    Err(ParsingError::with_context(
-                        line_no,
-                        preview.clone(),
-                        "expression evaluation".to_string(),
-                        format!("'{key}' is a STRING variable; string values cannot be used in numeric expressions (string expressions are not supported)"),
-                    ).at_run(Cause::Type))
+                    Err(string_in_numeric_expression(&key, line_no, preview))
                 } else if state.allow_undefined_variables {
-                    crate::state::emit_warning(format_args!("Warning: Variable '{}' is undefined, initializing to 0.0", key));
+                    crate::state::emit_warning(format_args!(
+                        "Warning: Variable '{}' is undefined, initializing to 0.0",
+                        key
+                    ));
                     state.initialize_undefined(&key, line_no);
                     Ok(0.0)
                 } else {
@@ -262,7 +265,8 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
                         line_no,
                         preview,
                         name: key,
-                    }.at_run(Cause::Value))
+                    }
+                    .at_run(Cause::Value))
                 }
             })
         }
@@ -283,6 +287,8 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
                 if let Some(value) = state.symbol_table.get(key).cloned() {
                     state.note_read(key);
                     Ok(value)
+                } else if state.string_table.contains_key(key) {
+                    Err(string_in_numeric_expression(key, line_no, preview))
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!(
                         "Warning: Variable array element '{}' is undefined, initializing to 0.0",
@@ -322,6 +328,19 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
         }
     }
 }
+
+fn string_in_numeric_expression(key: &str, line_no: usize, preview: String) -> RunError {
+    ParsingError::with_context(
+        line_no,
+        preview,
+        "expression evaluation".to_string(),
+        format!(
+            "'{key}' is a STRING variable; string values cannot be used in numeric expressions (string expressions are not supported)"
+        ),
+    )
+    .at_run(Cause::Type)
+}
+
 fn evaluate_arithmetic_function(pair: Pair<Rule>, state: &mut State) -> Result<f64, RunError> {
     let (line_no, preview) = get_error_context(&pair, state);
     // String functions consume some arguments as text, so they are
@@ -541,12 +560,79 @@ fn primary_is_string(operand: &Pair<Rule>, state: &State) -> bool {
         {
             false
         }
+        Rule::variable_array => is_text_array(operand, state),
         Rule::variable => interpret_variable(operand.clone(), state)
             .map(|k| state.string_table.contains_key(&normalize_reserved_case(k, state)))
             .unwrap_or(false),
         Rule::expression => expression_is_string(operand, state),
         _ => false,
     }
+}
+
+/// Whether the indexed name `operand` is an array of strings that the caller
+/// supplied (`$MN_RMR_ID_INFO[0]`). Only an input stores a string under an index.
+fn is_text_array(operand: &Pair<Rule>, state: &State) -> bool {
+    if state.string_table.is_empty() {
+        return false;
+    }
+    let Some(name) = operand.clone().into_inner().next().map(|name| name.as_str().trim()) else {
+        return false;
+    };
+    let is_element = |key: &String| {
+        key.as_bytes().get(name.len()) == Some(&b'[')
+            && key
+                .get(..name.len())
+                .is_some_and(|base| base.eq_ignore_ascii_case(name))
+    };
+    state.string_table.keys().any(is_element) && !state.ext.is_external(&name.to_uppercase())
+}
+
+/// The text of an element of an array of strings ([`is_text_array`]).
+fn text_element(element: Pair<Rule>, state: &mut State) -> Result<String, RunError> {
+    let (line_no, preview) = get_error_context(&element, state);
+    let key = interpret_variable_array(element, state)?.pop().unwrap_or_default();
+    match state.string_table.get(&key).cloned() {
+        Some(text) => {
+            state.note_read(&key);
+            Ok(text)
+        }
+        None if state.allow_undefined_variables => {
+            crate::state::emit_warning(format_args!(
+                "Warning: Variable array element '{key}' is undefined, read as an empty string"
+            ));
+            state.note_undefined_read(&key, line_no);
+            Ok(String::new())
+        }
+        None => Err(ParsingError::UnknownVariable {
+            line_no,
+            preview,
+            variable: key,
+        }
+        .at_run(Cause::Value)),
+    }
+}
+
+/// The value of the served variable that alone makes up `expression`, in
+/// parentheses or not. Only the provider knows whether it holds a string.
+fn lone_served_value(expression: &Pair<Rule>, state: &mut State) -> Result<Option<ExternalValue>, RunError> {
+    if !state.ext.has_external() || expression.as_rule() != Rule::expression {
+        return Ok(None);
+    }
+    let mut parts = expression.clone().into_inner();
+    let (Some(primary), None) = (parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let Some(operand) = primary.into_inner().next() else {
+        return Ok(None);
+    };
+    if operand.as_rule() == Rule::expression {
+        return lone_served_value(&operand, state);
+    }
+    let Some((name, indices)) = external_target(&operand, state)? else {
+        return Ok(None);
+    };
+    let (line_no, preview) = get_error_context(&operand, state);
+    external_result(state.ext.read_value(&name, &indices), &name, line_no, preview).map(Some)
 }
 
 /// Evaluate one side of a comparison. A served variable is read as text when
@@ -1148,6 +1234,12 @@ fn run_subprogram(
                 ))
             })?;
         }
+        if let Some(value) = crate::constants::value(&param.name) {
+            return Err(call_error(format!(
+                "parameter {} of the PROC header has the name of a constant ({value})",
+                param.name
+            )));
+        }
         if state.is_axis(&param.name) || state.is_block_address(&param.name) {
             return Err(call_error(format!(
                 "parameter {} of the PROC header has the name of an axis or address",
@@ -1207,7 +1299,7 @@ fn run_subprogram(
         run_subprogram_pass(
             name,
             &subprogram,
-            blocks.clone(),
+            &parsed,
             &params,
             &bound,
             call_line,
@@ -1230,7 +1322,7 @@ fn run_subprogram(
 fn run_subprogram_pass(
     name: &str,
     subprogram: &crate::subprogram::Subprogram,
-    blocks: Pair<Rule>,
+    parsed: &crate::subprogram::ParsedBody,
     params: &[ProcParam],
     bound: &[BoundValue],
     call_line: usize,
@@ -1269,7 +1361,8 @@ fn run_subprogram_pass(
         first_block: subprogram.first_block,
     }));
 
-    let result = match interpret_blocks(blocks, output, state) {
+    let accepted = parsed.accepted(state.ext.in_m_function_replacement());
+    let result = match run_kept_scope(parsed.scope(), accepted, output, state) {
         Ok(BlockFlow::Jump(request)) => Err(request.into_not_found_error(state)),
         Ok(BlockFlow::Continue | BlockFlow::EndProgram) => Ok(()),
         Err(error) => Err(error),
@@ -1404,6 +1497,13 @@ fn bind_reference(
     };
 
     let key: String = argument.as_str().split_whitespace().collect::<String>().to_uppercase();
+    // The subprogram could write to it.
+    if let Some(value) = crate::constants::value(&key) {
+        return Err(call_error(format!(
+            "'{key}' passed for VAR parameter {} is a constant ({value}), not a variable",
+            param.name
+        )));
+    }
     // A VAR parameter and its argument are of precisely the same type (alarm 12330).
     // An argument whose type the run does not know is not refused.
     if let Some(passed) = state.declared_type(&key) {
@@ -1518,7 +1618,7 @@ fn call_repetition_count(pair: Pair<Rule>, state: &mut State) -> Result<u32, Run
 /// no M function is replaced (Basic Functions 3.17.2.1).
 fn replacing_subprogram(number: u32, state: &State) -> Option<&String> {
     let name = state.ext.m_functions.get(&number)?;
-    (!state.ext.frames.iter().any(|frame| frame.replaces_m_function)).then_some(name)
+    (!state.ext.in_m_function_replacement()).then_some(name)
 }
 
 /// Call `check` with the names of the run, as the block check reads them.
@@ -1541,7 +1641,7 @@ fn with_registry<T>(state: &State, check: impl FnOnce(&crate::block_check::Regis
 /// `accepted` is the acceptance the block's scope keeps for it, which a later pass reads.
 pub(crate) fn check_block<'i>(
     block: &Pair<'i, Rule>,
-    accepted: &mut Option<Accepted>,
+    accepted: &Cell<Option<Accepted>>,
     state: &State,
 ) -> Result<CheckedBlock<'i>, RunError> {
     let check = || {
@@ -1549,12 +1649,12 @@ pub(crate) fn check_block<'i>(
             crate::block_check::check_block(block, registry, &|pair| get_error_context(pair, state))
         })
     };
-    if let Some(accepted) = crate::block_check::kept(*accepted) {
+    if let Some(accepted) = crate::block_check::kept(accepted.get()) {
         debug_assert!(check().is_ok_and(|checked| checked.accepted().is_some()));
         return Ok(CheckedBlock::again(accepted));
     }
     let checked = check().map_err(ParsingError::in_text)?;
-    *accepted = checked.accepted();
+    accepted.set(checked.accepted());
     Ok(checked)
 }
 
@@ -1807,7 +1907,18 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     // string-returning function such as SPRINT/SUBSTR). All are stored as text.
     let rhs_is_string = matches!(expression_pair.as_rule(), Rule::string_value | Rule::string_expression)
         || (expression_pair.as_rule() == Rule::expression && expression_is_string(&expression_pair, state));
-    if rhs_is_string {
+    let mut served_text = None;
+    if !rhs_is_string && is_string_target(&variable_pair, state) {
+        match lone_served_value(&expression_pair, state)? {
+            Some(ExternalValue::Text(text)) => served_text = Some(text),
+            Some(ExternalValue::Number(_)) => {
+                let key = variable_pair.as_str().trim().to_uppercase();
+                return Err(number_to_string_error(&key, element_line_no, element_preview));
+            }
+            None => {}
+        }
+    }
+    if rhs_is_string || served_text.is_some() {
         // The block check refuses text as written; a STRING variable is known only here.
         if let Some((name, _)) = external_target(&variable_pair, state)? {
             return Err(
@@ -1817,7 +1928,10 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
                 .at_run(Cause::Type),
             );
         }
-        let text = evaluate_string(expression_pair.clone(), state)?;
+        let text = match served_text {
+            Some(text) => text,
+            None => evaluate_string(expression_pair.clone(), state)?,
+        };
         // STRING[<index>] = <one char>: write a single character into a string
         // variable (manual 4.1.4.8), as opposed to reassigning the whole string.
         if variable_pair.as_rule() == Rule::variable_array {
@@ -1945,13 +2059,7 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     } else if state.string_table.contains_key(&key) {
         // Keep every name in exactly one type: a STRING variable must not
         // silently become numeric (a real control raises a type error).
-        return Err(ParsingError::with_context(
-            element_line_no,
-            element_preview,
-            "assignment".to_string(),
-            format!("'{key}' is a STRING variable; it cannot be assigned a number"),
-        )
-        .at_run(Cause::Type));
+        return Err(number_to_string_error(&key, element_line_no, element_preview));
     } else {
         state.note_assignment(&key, written, element_line_no, element_column)?;
         let stored = state.store_number(key.clone(), local_value, element_line_no)?;
@@ -1959,6 +2067,27 @@ pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Re
     };
 
     Ok(Assigned::new(target, key, Some(local_value)))
+}
+
+/// Whether an assignment to `target` stores a string. Asked only when a
+/// provider serves variables: the type of every other value is known.
+fn is_string_target(target: &Pair<Rule>, state: &State) -> bool {
+    if !state.ext.has_external() || target.as_rule() != Rule::variable {
+        return false;
+    }
+    let key = target.as_str().trim().to_uppercase();
+    state.string_table.contains_key(&key)
+        || state.declaring && matches!(state.var_types.get(&key), Some(VarType::Str(_)))
+}
+
+fn number_to_string_error(key: &str, line_no: usize, preview: String) -> RunError {
+    ParsingError::with_context(
+        line_no,
+        preview,
+        "assignment".to_string(),
+        format!("'{key}' is a STRING variable; it cannot be assigned a number"),
+    )
+    .at_run(Cause::Type)
 }
 
 /// Write a single character into a STRING variable: `STRING[<index>] = "<char>"`
@@ -2128,6 +2257,7 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunErr
         }
         Rule::concat_operand => evaluate_string(pair.into_inner().next().expect("concat_operand has one child"), state),
         Rule::arith_fun => evaluate_string_function(pair, state),
+        Rule::variable_array => text_element(pair, state),
         Rule::expression => {
             if expression_is_string(&pair, state) {
                 let prim = pair
@@ -2142,7 +2272,7 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunErr
                         Ok(state.string_table.get(&key).cloned().unwrap_or_default())
                     }
                     Rule::arith_fun => evaluate_string_function(prim, state),
-                    Rule::string_value => evaluate_string(prim, state),
+                    Rule::string_value | Rule::variable_array => evaluate_string(prim, state),
                     // Parenthesized: recurse into the wrapped expression (mirrors
                     // the recursive case in expression_is_string above).
                     Rule::expression => evaluate_string(prim, state),
@@ -2151,9 +2281,14 @@ fn evaluate_string(pair: Pair<Rule>, state: &mut State) -> Result<String, RunErr
                     ),
                 }
             } else {
+                let number = match lone_served_value(&pair, state)? {
+                    Some(ExternalValue::Text(text)) => return Ok(text),
+                    Some(ExternalValue::Number(number)) => number,
+                    None => evaluate_expression(pair, state)?,
+                };
                 // A number joined by << (manual 4.1.4.1): plain integer, or a
                 // real with up to 10 decimals, trailing zeros trimmed.
-                Ok(format_nc_concat_number(evaluate_expression(pair, state)?))
+                Ok(format_nc_concat_number(number))
             }
         }
         other => {
@@ -2189,6 +2324,34 @@ fn literal_value(literal: &Pair<Rule>, state: &State) -> Result<f64, RunError> {
     let text = literal.as_str().trim();
     let value = parse_value_literal(text).ok_or_else(|| invalid_literal(literal, state).at_run(Cause::Internal))?;
     arith::real(value).ok_or_else(|| arithmetic_error(literal, arith::literal_fault(text), state))
+}
+
+/// The number of a hexadecimal or binary constant such as `'H7F'` (manual
+/// 3.15.6, which limits it to the value range of INT).
+fn based_integer(literal: &Pair<Rule>, state: &State) -> Result<f64, RunError> {
+    let mut characters = literal.as_str().trim_matches('\'').chars();
+    let base = match characters.next() {
+        Some('B' | 'b') => 2,
+        _ => 16,
+    };
+    let value = characters
+        .filter_map(|digit| digit.to_digit(base))
+        .fold(0.0, |value, digit| value * f64::from(base) + f64::from(digit));
+    if value > f64::from(i32::MAX) {
+        let (line_no, preview) = get_error_context(literal, state);
+        return Err(ParsingError::ValueOutOfRange {
+            line_no,
+            preview,
+            name: literal.as_str().to_string(),
+            value,
+            expected: format!(
+                "a constant in single quotes is an INT, at most {} ('H7FFFFFFF')",
+                i32::MAX
+            ),
+        }
+        .at_run(Cause::Value));
+    }
+    Ok(value)
 }
 
 fn parse_value_literal(lexeme: &str) -> Option<f64> {
@@ -2428,22 +2591,16 @@ fn format_sprint_spec(
             }
         }
         'B' => {
-            let truthy = if arg_is_string(arg, state) {
-                !evaluate_string(arg.clone(), state)?.is_empty()
-            } else {
-                eval_number_arg(arg, state, line_no, preview)? != 0.0
+            let truthy = match evaluate_either_arg(arg, state, line_no, preview)? {
+                ExternalValue::Text(text) => !text.is_empty(),
+                ExternalValue::Number(number) => number != 0.0,
             };
             (if truthy { "TRUE" } else { "FALSE" }).to_string()
         }
-        'C' => {
-            if arg_is_string(arg, state) {
-                evaluate_string(arg.clone(), state)?
-                    .chars()
-                    .next()
-                    .map(String::from)
-                    .unwrap_or_default()
-            } else {
-                let code = eval_number_arg(arg, state, line_no, preview)?.round();
+        'C' => match evaluate_either_arg(arg, state, line_no, preview)? {
+            ExternalValue::Text(text) => text.chars().next().map(String::from).unwrap_or_default(),
+            ExternalValue::Number(number) => {
+                let code = number.round();
                 if !(0.0..=255.0).contains(&code) {
                     return Err(
                         sprint_err(line_no, preview, format!("%c character code {code} is outside 0..255"))
@@ -2452,7 +2609,7 @@ fn format_sprint_spec(
                 }
                 ((code as u8) as char).to_string()
             }
-        }
+        },
         other => {
             return Err(sprint_err(
                 line_no,
@@ -2479,6 +2636,22 @@ fn arg_is_string(arg: &Pair<Rule>, state: &State) -> bool {
         Rule::string | Rule::string_value | Rule::string_expression => true,
         Rule::expression => expression_is_string(arg, state),
         _ => false,
+    }
+}
+
+/// Evaluate a function argument that takes a number or a string.
+fn evaluate_either_arg(
+    arg: &Pair<Rule>,
+    state: &mut State,
+    line_no: usize,
+    preview: &str,
+) -> Result<ExternalValue, RunError> {
+    if arg_is_string(arg, state) {
+        return evaluate_string(arg.clone(), state).map(ExternalValue::Text);
+    }
+    match lone_served_value(arg, state)? {
+        Some(value) => Ok(value),
+        None => eval_number_arg(arg, state, line_no, preview).map(ExternalValue::Number),
     }
 }
 
@@ -3512,7 +3685,10 @@ fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, RunE
             Rule::case_arm => {
                 let mut arm_pairs = arm.clone().into_inner();
                 let constant_pair = arm_pairs.next().expect("case_arm starts with a value");
-                let constant = literal_value(&constant_pair, state)?;
+                let constant = match constant_pair.as_rule() {
+                    Rule::based_integer => based_integer(&constant_pair, state)?,
+                    _ => literal_value(&constant_pair, state)?,
+                };
                 if reals_equal(value, constant) {
                     let goto = arm_pairs.next().expect("case_arm contains a goto_statement");
                     return interpret_goto(goto, state);
@@ -4239,27 +4415,43 @@ fn closer_reached(checked: &mut CheckedBlock, state: &State) -> Result<(), RunEr
     }
 }
 
-/// The synchronized action `item` of a checked block stands after the
-/// closer of its control structure. Refuse it when the structure ended
-/// there without a pass (an IF, a loop that ran no pass), and not when a
-/// jump or the end of the program left it.
-pub(crate) fn closer_action<'i>(
+/// The synchronized action `item` of a checked block. Alone in its block it
+/// is skipped: none of its words runs, and its text stands in the row as that
+/// of a call the interpreter does not run. After the closer of a control
+/// structure it is refused when the structure ended there without a pass (an
+/// IF, a loop that ran no pass), and not when a jump or the end of the
+/// program left it.
+pub(crate) fn synchronized_action<'i>(
     item: &Pair<'i, Rule>,
     checked: &mut CheckedBlock<'i>,
     flow: &BlockFlow,
-    state: &State,
+    output: &mut Output,
+    state: &mut State,
 ) -> Result<(), RunError> {
     match (checked.take_closer_action(), flow) {
-        (Some(action), BlockFlow::Continue) => Err(closer_action_error(&action, state)),
-        (Some(_), _) => Ok(()),
-        (None, _) => Err(unchecked(item, "a synchronized action", state).at_run(Cause::Internal)),
+        (Some(action), BlockFlow::Continue) => return Err(closer_action_error(&action, state)),
+        (Some(_), _) => return Ok(()),
+        (None, _) => {}
     }
+    let mut skipped = std::mem::take(&mut state.skipped_actions);
+    let call = output.call_context().map(|call| (call.path.as_str(), call.call_line));
+    skipped.add(call, item.line_col().0, || {
+        let actions = crate::block_check::synchronized_actions(item);
+        crate::synchronized_action::axis_moves(actions, |name| state.is_channel_axis(name))
+    });
+    state.skipped_actions = skipped;
+    let last = output.last_mut().expect("Output vector should not be empty");
+    last.insert(
+        "non_returning_function_call",
+        Value::Str(item.as_str().trim_end().to_string()),
+    );
+    Ok(())
 }
 
 /// Run one block. `accepted` is what the block's scope keeps of the block check, `None` at first.
 pub(crate) fn interpret_block(
     element: Pair<Rule>,
-    accepted: &mut Option<Accepted>,
+    accepted: &Cell<Option<Accepted>>,
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, RunError> {
@@ -4288,7 +4480,7 @@ pub(crate) fn interpret_block(
                     // execution; at execution time they are inert.
                     Rule::label_def => {}
                     Rule::control => flow = interpret_control(item, &mut checked, output, state)?,
-                    Rule::synchronized_action => closer_action(&item, &mut checked, &flow, state)?,
+                    Rule::synchronized_action => synchronized_action(&item, &mut checked, &flow, output, state)?,
                     Rule::definition => interpret_definition(item, output, state)?,
                     Rule::frame_op => interpret_frame_op(item, checked.witness(), state)?,
                     // A call binds the header's parameters before the body
@@ -4338,20 +4530,37 @@ pub fn interpret_blocks(blocks: Pair<Rule>, output: &mut Output, state: &mut Sta
     run_scope(&mut None, &blocks, output, state)
 }
 
-/// The blocks of one scope, the labels and block numbers its jumps resolve
-/// against, and the acceptances of the block check. The check reads the
-/// block and the names of the run, which a call level does not change, so a
-/// scope asks it once for a block that every pass of a loop runs.
-struct Scope<'i> {
+/// The blocks of one scope, and the labels and block numbers its jumps
+/// resolve against.
+pub(crate) struct Scope<'i> {
     blocks: Vec<Pair<'i, Rule>>,
     targets: HashMap<String, Vec<usize>>,
-    accepted: Vec<Option<Accepted>>,
+}
+
+/// The acceptances of the block check for the blocks of a scope. The check
+/// reads the block and the names of the run, so it is asked once for a block
+/// that every pass of a loop or every call of a subprogram runs.
+pub(crate) type Acceptances = Vec<Cell<Option<Accepted>>>;
+
+impl<'i> Scope<'i> {
+    pub(crate) fn new(blocks: &Pair<'i, Rule>) -> Self {
+        let blocks: Vec<Pair<Rule>> = blocks.clone().into_inner().collect();
+        Scope {
+            targets: scan_jump_targets(&blocks),
+            blocks,
+        }
+    }
+
+    /// The acceptances before the first pass.
+    pub(crate) fn no_acceptances(&self) -> Acceptances {
+        vec![Cell::new(None); self.blocks.len()]
+    }
 }
 
 /// Run the blocks of `blocks` once. A loop hands every pass the same
 /// `scope`, which the first pass fills.
 fn run_scope<'i>(
-    scope: &mut Option<Scope<'i>>,
+    scope: &mut Option<(Scope<'i>, Acceptances)>,
     blocks: &Pair<'i, Rule>,
     output: &mut Output,
     state: &mut State,
@@ -4365,17 +4574,24 @@ fn run_scope<'i>(
         )
         .at_run(Cause::Internal));
     }
-    let scope = scope.get_or_insert_with(|| {
-        let blocks: Vec<Pair<Rule>> = blocks.clone().into_inner().collect();
-        Scope {
-            targets: scan_jump_targets(&blocks),
-            accepted: vec![None; blocks.len()],
-            blocks,
-        }
+    let (scope, accepted) = scope.get_or_insert_with(|| {
+        let scope = Scope::new(blocks);
+        let accepted = scope.no_acceptances();
+        (scope, accepted)
     });
+    run_kept_scope(scope, accepted, output, state)
+}
+
+/// Run the blocks of a scope its owner keeps.
+fn run_kept_scope(
+    scope: &Scope,
+    accepted: &Acceptances,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     state.seen_jump_targets.extend(scope.targets.keys().cloned());
     state.jump_scopes.push(scope.targets.keys().cloned().collect());
-    let result = run_blocks(scope, output, state);
+    let result = run_blocks(scope, accepted, output, state);
     state.jump_scopes.pop();
     result
 }
@@ -4384,11 +4600,16 @@ fn run_scope<'i>(
 /// scope's own labels and block numbers. A jump that cannot be resolved here
 /// is handed to the enclosing scope (that is how a jump leaves an IF body or
 /// a LOOP); the outermost caller turns an unresolved jump into an error.
-fn run_blocks(scope: &mut Scope, output: &mut Output, state: &mut State) -> Result<BlockFlow, RunError> {
+fn run_blocks(
+    scope: &Scope,
+    accepted: &Acceptances,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, RunError> {
     let mut index = 0;
     let mut backward_jumps = PassCounter::default();
     while index < scope.blocks.len() {
-        match interpret_block(scope.blocks[index].clone(), &mut scope.accepted[index], output, state)? {
+        match interpret_block(scope.blocks[index].clone(), &accepted[index], output, state)? {
             BlockFlow::Continue => index += 1,
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(&scope.targets, index, &request) {

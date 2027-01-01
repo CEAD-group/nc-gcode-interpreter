@@ -188,7 +188,8 @@ REFUSED_AS_WRITTEN = [
     "G0 X1 TRANS X5",
     "CALL FOO",
     "DEFINE X AS Y",
-    "WHEN TRUE DO M3",
+    "X1 WHEN TRUE DO M3",
+    "WHEN TRUE",
     "REPEATB LBL1",
     "P3 FOO",
     "P=3 FOO",
@@ -473,6 +474,7 @@ def test_names_the_run_refuses_are_refused_with_its_message(names, message):
         ("X1 Y2Z3", "unseparated_words", ("Y2Z3", None, None, "Y2Z3")),
         ("X1Y2 P2", "unseparated_words", ("X1Y2 P2", None, None, "X1Y2 P2")),
         ("WHEN $AA_IM[X]>5 DO M8", "synchronized_action", ("WHEN $AA_IM[X]>5 DO M8", "WHEN", None, "$AA_IM[X]>5 DO M8")),
+        ("IDS = 12 DO M8", "synchronized_action", ("IDS = 12 DO M8", "DO", "12", "M8")),
     ],
 )
 def test_the_words_of_the_merged_rules_have_their_kinds(line, kind, word):
@@ -499,6 +501,8 @@ def test_a_synchronized_action_follows_the_words_of_its_block():
     assert kinds[-2:] == ["control", "synchronized_action"]
     diagnostics = smap.blocks["diagnostic"].to_list()
     assert diagnostics[0].startswith("A synchronized action") and diagnostics[4].startswith("A synchronized action")
+    # Alone in its block the action is skipped, so the map has nothing to report.
+    assert nc_source_map("N10 AA: ID=1 DO M8 ; note").blocks["diagnostic"].to_list() == [None]
     with pytest.raises(NcError) as excinfo:
         nc_to_dataframe(program.split("\n", 1)[1])
     assert excinfo.value.line == 4

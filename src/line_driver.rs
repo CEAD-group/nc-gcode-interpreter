@@ -33,6 +33,7 @@ use crate::state::{ColKind, PassCounter, State};
 use crate::types::{NCParser, Pair, Rule, Value};
 use pest::Parser;
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -522,7 +523,7 @@ fn execute_streamed(
             execute_decoded(decoded, arena, output, state)
         }
         DecodeResult::Trivial(..) | DecodeResult::NeedsGrammar => {
-            interpret_block(parse_single_line(line, index, state)?, &mut None, output, state)
+            interpret_block(parse_single_line(line, index, state)?, &Cell::new(None), output, state)
         }
     }
 }
@@ -596,10 +597,15 @@ fn run_lines(
         let flow = match &execs[index] {
             LineExec::Blank => BlockFlow::Continue,
             LineExec::Decoded(line, chunk_idx) if needs_extension(line, &chunk_arenas[*chunk_idx], state) => {
-                interpret_block(parse_single_line(lines[index], index, state)?, &mut None, output, state)?
+                interpret_block(
+                    parse_single_line(lines[index], index, state)?,
+                    &Cell::new(None),
+                    output,
+                    state,
+                )?
             }
             LineExec::Decoded(line, chunk_idx) => execute_decoded(line, &chunk_arenas[*chunk_idx], output, state)?,
-            LineExec::Parsed(block) => interpret_block(block.clone(), &mut None, output, state)?,
+            LineExec::Parsed(block) => interpret_block(block.clone(), &Cell::new(None), output, state)?,
         };
         match flow {
             BlockFlow::Continue => index += 1,
@@ -870,6 +876,19 @@ enum DecodeResult<'a> {
 /// past it. Rejects exponents, a second dot, or letter/underscore tails;
 /// those need the real grammar.
 fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
+    let value = scan_number(line, i)?;
+    // Exponents, a second dot, or letter tails need the real grammar.
+    if matches!(line.as_bytes().get(*i), Some(b) if b.is_ascii_alphabetic() || matches!(b, b'_' | b'.')) {
+        return None;
+    }
+    Some(value)
+}
+
+/// The longest integer part every REAL holds; a longer one may be no finite number.
+const FINITE_INTEGER_DIGITS: usize = f64::MAX_10_EXP as usize;
+
+/// [`parse_number`] for a caller that checks itself what follows the number.
+fn scan_number(line: &str, i: &mut usize) -> Option<f64> {
     let bytes = line.as_bytes();
     let start = *i;
     if *i < bytes.len() && matches!(bytes[*i], b'+' | b'-') {
@@ -889,14 +908,10 @@ fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
         }
         fraction_digits = *i - fraction_start;
     }
-    if integer_digits + fraction_digits == 0 {
+    if integer_digits + fraction_digits == 0 || integer_digits > FINITE_INTEGER_DIGITS {
         return None;
     }
-    // Exponents, a second dot, or letter tails need the real grammar.
-    if *i < bytes.len() && (bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_' || bytes[*i] == b'.') {
-        return None;
-    }
-    line[start..*i].parse::<f64>().ok().and_then(arith::real)
+    line[start..*i].parse::<f64>().ok()
 }
 
 /// Control-flow keywords the grammar's `reserved` rule forbids as an
@@ -1104,12 +1119,18 @@ fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
     }
 }
 
-/// Whether a DIN word (a block number, an address with a number) that ends
-/// before byte `i` is separated from what follows: by a blank, a comment or
-/// the end of the block (#140). The decoder claims no line in which such a
-/// word runs on; the grammar decides it (`unseparated_words`, `m_command`).
-fn ends_word(bytes: &[u8], i: usize) -> bool {
-    matches!(bytes.get(i), None | Some(b' ' | b'\t' | b';'))
+/// Move `i` from the end of a DIN word (a block number, an address with a
+/// number) over the blanks after it, and report whether the word is separated
+/// from what follows: by a blank, a comment or the end of the block (#140).
+/// The decoder claims no line in which such a word runs on; the grammar
+/// decides it (`unseparated_words`, `m_command`).
+#[inline]
+fn ends_word(bytes: &[u8], i: &mut usize) -> bool {
+    let end = *i;
+    while matches!(bytes.get(*i), Some(b' ' | b'\t')) {
+        *i += 1;
+    }
+    *i > end || matches!(bytes.get(end), None | Some(b';'))
 }
 
 /// Byte-level scanner for trivially decodable lines. Conservative: any
@@ -1159,11 +1180,10 @@ fn decode_line_inner<'a>(
         }
         // The grammar's integer needs a non-letter after the digits, so
         // `N10X5` is one word there, not a block number.
-        if !ends_word(bytes, i) {
+        n = Some(&line[start..i]);
+        if !ends_word(bytes, &mut i) {
             return DecodeResult::NeedsGrammar;
         }
-        n = Some(&line[start..i]);
-        skip_ws(&mut i);
     }
 
     // optional jump label NAME: (2..32 chars, first two letters/underscore)
@@ -1208,10 +1228,10 @@ fn decode_line_inner<'a>(
                 while i < n_len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i == digits_start || !ends_word(bytes, i) {
+                let code = &line[word_start..i];
+                if i == digits_start || !ends_word(bytes, &mut i) {
                     return DecodeResult::NeedsGrammar;
                 }
-                let code = &line[word_start..i];
                 if letter == b'M' {
                     // The block check refuses a sixth M code when the block runs.
                     let m_codes = arena[words_start..]
@@ -1256,15 +1276,16 @@ fn decode_line_inner<'a>(
                     b'E' => "E",
                     _ => return DecodeResult::NeedsGrammar,
                 };
-                let Some(value) = parse_number(line, &mut i) else {
+                let Some(value) = scan_number(line, &mut i) else {
                     return DecodeResult::NeedsGrammar;
                 };
-                // Also keeps arrays (`X1[2]=...`) on the grammar path.
-                if !ends_word(bytes, i) {
+                // Also keeps exponents (`X1EX3`) and arrays (`X1[2]=...`) on the grammar path.
+                if !ends_word(bytes, &mut i) {
                     return DecodeResult::NeedsGrammar;
                 }
                 arena.push(Word::Assign(key, value));
             }
+            continue;
         } else {
             // Multi-character word: keyword command, ident=<expr> or a call.
             while i < n_len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -1279,10 +1300,11 @@ fn decode_line_inner<'a>(
                 // A reserved word is not an `identifier` (`IF=5`) and a frame
                 // keyword takes frame_op at block start (`TRANS=5`), so both
                 // are parse errors in the full grammar, not assignments.
-                // A per-axis setting command without an index is refused by the grammar path.
+                // A per-axis setting command without an index and a constant are refused by the grammar path.
                 if is_reserved_word(word)
                     || is_frame_keyword(word)
                     || crate::axis_settings::AxisSetting::reserving(word).is_some()
+                    || crate::constants::value(word).is_some()
                 {
                     return DecodeResult::NeedsGrammar;
                 }
@@ -1320,10 +1342,11 @@ fn decode_line_inner<'a>(
                     let Some(value) = fold_const_expr(line, &mut i) else {
                         return DecodeResult::NeedsGrammar;
                     };
-                    if !ends_word(bytes, i) {
+                    if !ends_word(bytes, &mut i) {
                         return DecodeResult::NeedsGrammar;
                     }
                     arena.push(Word::Assign(key, value));
+                    continue;
                 }
             } else if i < n_len && !(bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b';' || bytes[i] == b'(') {
                 // '[', quotes and operators require the full grammar.
@@ -1665,6 +1688,28 @@ mod tests {
         assert_paths_agree("X1\nFOO BAR", false);
         // words without spaces, or an axis-word typo (#140): identical error on both paths
         assert_paths_agree("X1\nY2O", false);
+        // what may follow a number, and a literal no REAL holds: both paths decide alike
+        for program in [
+            "X.5;c",
+            "X1 \t;c\nY2",
+            "X1\tY2 ",
+            "X=5;c",
+            "X=5 ;c",
+            "X1\nX=5Y1",
+            "X1\nX1EX2",
+            "X1\nX1.2.3",
+            "X1\nX1[2]",
+        ] {
+            assert_paths_agree(program, false);
+        }
+        for digits in [
+            "9".repeat(308),
+            "9".repeat(309),
+            format!("{}1", "0".repeat(400)),
+            "9".repeat(400),
+        ] {
+            assert_paths_agree(&format!("X1\nX{digits} Y=-{digits}.5"), false);
+        }
         assert_paths_agree("X1\nN10G55\nX2", false);
         assert_paths_agree("N20G1X3 Y0 Z0", false);
         assert_paths_agree("x1\nn10g55", false);
@@ -1774,15 +1819,13 @@ mod tests {
             let _guard = env_lock();
             run(program, true, false).err().expect(program).to_string()
         };
-        // A synchronized action is refused whole, whatever its words look like.
-        for program in [
-            "ID=1 DO R1=5",
-            "WHEN $AA_IM[X]>5 DO M3",
-            "ID=1 DO M3S1000",
-            "X10Y20 DO R1=1",
-            "N10G55 DO R1=5",
-            "TRANS X10Y20 DO R1=1",
-        ] {
+        // A synchronized action is taken whole, whatever its words look like: alone in its block it is skipped.
+        for program in ["ID=1 DO R1=5", "WHEN $AA_IM[X]>5 DO M3", "ID=1 DO M3S1000"] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            run(program, true, false).expect(program);
+        }
+        for program in ["X10Y20 DO R1=1", "N10G55 DO R1=5", "TRANS X10Y20 DO R1=1"] {
             let message = refusal(program);
             assert!(message.contains("A synchronized action"), "{program}: {message}");
         }
@@ -2154,7 +2197,7 @@ M30
         let result = super::interpret_lines(program, &mut output, &mut state);
         std::env::remove_var("NC_STREAM_MIN_BYTES");
         let error = result.unwrap_err();
-        assert!(matches!(error.error, ParsingError::ParsingContext { line_no: 3, .. }));
+        assert!(matches!(*error.error, ParsingError::ParsingContext { line_no: 3, .. }));
         assert!(rx.try_recv().is_err(), "syntax failure must not emit earlier rows");
     }
 
@@ -2225,7 +2268,7 @@ M30
         for (program, expected) in &cases {
             state.set_input(program);
             for parts in [1, 2, 7, 64, 5000] {
-                let got = super::preflight_streaming_in(program, &state, parts).map_err(|e| match e.error {
+                let got = super::preflight_streaming_in(program, &state, parts).map_err(|e| match *e.error {
                     ParsingError::ParsingContext { line_no, .. } => line_no,
                     other => panic!("unexpected error {other:?}"),
                 });
@@ -2311,6 +2354,10 @@ M30
             "X1\nWHEN $AA_IW[X]>5 DO M3",
             "X1\nID=2 WHENEVER R1==0 DO R2=1",
             "X1\nN20 X2 DO R1=5",
+            "X1\nAA: IDS = 3 EVERY G710 R1==0 DO POS[X]=5 ELSE MOV[Y]=1 ; note\nX2",
+            "R1=0\nWHILE R1<3\nR1=R1+1\nDO $R2=\"a;b\" ELX=5\nDO $R3=1\nENDWHILE\nX9",
+            "X1\nWHEN DO M8",
+            "X1\nEVERY R1==0",
             "FROM=1 EVERY=2 WHEN=3\nX=FROM+EVERY+WHEN",
             // Loops: a setting made in a loop body carries on after it.
             "R1=0\nWHILE R1<3\nR1=R1+1\nJERKLIM[X]=R1*10\nX=R1\nENDWHILE\nX9",

@@ -53,13 +53,22 @@ const SEPARATE_HINT: &str = "The words of a block must be separated by a space (
                              Words written together are not split: how the controller reads them has not been \
                              verified on a machine.";
 
-/// The error for words written without a blank between them (#140).
+const SINGLE_QUOTES_HINT: &str = "Single quotes hold a hexadecimal constant ('H7F') or a binary constant ('B1001', \
+                                  manual 3.15.6). Text stands in double quotes.";
+
+/// The error for words written without a blank between them (#140), or for a
+/// value in single quotes that is no constant.
 pub(crate) fn unseparated_words_error(word: &str, line_no: usize, preview: String) -> ParsingError {
     ParsingError::UnsupportedStatement {
         line_no,
         preview,
         statement: format!("The word '{word}'"),
-        hint: SEPARATE_HINT.to_string(),
+        hint: if word.contains('\'') {
+            SINGLE_QUOTES_HINT
+        } else {
+            SEPARATE_HINT
+        }
+        .to_string(),
     }
 }
 
