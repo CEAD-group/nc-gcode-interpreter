@@ -1357,7 +1357,7 @@ impl Walker<'_> {
                                 match inner.as_rule() {
                                     Rule::goto_statement => self.jump(inner, Some(word)),
                                     // The constant and DEFAULT lie inside the CASE word.
-                                    Rule::value | Rule::default_kw => {}
+                                    Rule::value | Rule::based_integer | Rule::default_kw => {}
                                     rule => unreachable!("a CASE arm holds no {rule:?}"),
                                 }
                             }
@@ -2050,6 +2050,8 @@ pub(crate) mod tests {
             "$PI[1]",
             "$PI=3",
             "TRUE=5",
+            "R1='H7F'",
+            "'B1'",
             "false[1]",
             "M6",
             "M07",

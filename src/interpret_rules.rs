@@ -235,6 +235,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, RunE
     let inner_pair = primary.into_inner().next().expect("Error");
     match inner_pair.as_rule() {
         Rule::value => literal_value(&inner_pair, state),
+        Rule::based_integer => based_integer(&inner_pair, state),
         Rule::variable => {
             let (line_no, preview) = get_error_context(&inner_pair, state);
             if let Some((name, indices)) = external_target(&inner_pair, state)? {
@@ -2208,6 +2209,34 @@ fn literal_value(literal: &Pair<Rule>, state: &State) -> Result<f64, RunError> {
     arith::real(value).ok_or_else(|| arithmetic_error(literal, arith::literal_fault(text), state))
 }
 
+/// The number of a hexadecimal or binary constant such as `'H7F'` (manual
+/// 3.15.6, which limits it to the value range of INT).
+fn based_integer(literal: &Pair<Rule>, state: &State) -> Result<f64, RunError> {
+    let mut characters = literal.as_str().trim_matches('\'').chars();
+    let base = match characters.next() {
+        Some('B' | 'b') => 2,
+        _ => 16,
+    };
+    let value = characters
+        .filter_map(|digit| digit.to_digit(base))
+        .fold(0.0, |value, digit| value * f64::from(base) + f64::from(digit));
+    if value > f64::from(i32::MAX) {
+        let (line_no, preview) = get_error_context(literal, state);
+        return Err(ParsingError::ValueOutOfRange {
+            line_no,
+            preview,
+            name: literal.as_str().to_string(),
+            value,
+            expected: format!(
+                "a constant in single quotes is an INT, at most {} ('H7FFFFFFF')",
+                i32::MAX
+            ),
+        }
+        .at_run(Cause::Value));
+    }
+    Ok(value)
+}
+
 fn parse_value_literal(lexeme: &str) -> Option<f64> {
     lexeme
         .parse::<f64>()
@@ -3529,7 +3558,10 @@ fn interpret_case(pair: Pair<Rule>, state: &mut State) -> Result<BlockFlow, RunE
             Rule::case_arm => {
                 let mut arm_pairs = arm.clone().into_inner();
                 let constant_pair = arm_pairs.next().expect("case_arm starts with a value");
-                let constant = literal_value(&constant_pair, state)?;
+                let constant = match constant_pair.as_rule() {
+                    Rule::based_integer => based_integer(&constant_pair, state)?,
+                    _ => literal_value(&constant_pair, state)?,
+                };
                 if reals_equal(value, constant) {
                     let goto = arm_pairs.next().expect("case_arm contains a goto_statement");
                     return interpret_goto(goto, state);

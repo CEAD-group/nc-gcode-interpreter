@@ -152,3 +152,45 @@ def test_pi_on_every_execution_path(stage1, vm):
     env = {**os.environ, "NC_STAGE1": stage1, "NC_VM": vm}
     run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert json.loads(run.stdout) == [pytest.approx(2 * PI), PI, 3]
+
+
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [
+        ("'H7F'", 127),
+        ("'B10000001'", 129),
+        ("'h7f'", 127),
+        ("'H 7F'", 127),
+        ("'B1000 0001'", 129),
+        ("-'H10'+1", -15),
+        ("ABS('HF')", 15),
+        ("'HFF' B_AND 'H0F'", 15),
+        ("'H7FFFFFFF'", 2147483647),
+    ],
+)
+def test_a_hexadecimal_or_binary_constant_is_a_number(written, value):
+    for statement in (f"R1={written}", f"$MC_MASK={written}\nR1=$MC_MASK", f"DEF INT MASK={written}\nR1=MASK"):
+        _, state = nc_to_dataframe(statement)
+        assert state["symbol_table"]["R1"] == value, statement
+
+
+def test_such_a_constant_stands_where_a_number_stands():
+    program = (
+        "DEF INT AA1[2]\nAA1[0]=SET('H1','B11')\nR[2]=AA1['H1']\nIF R[2]=='H3'\nG1 F100 X='HA' Y=2\nENDIF\n"
+        "CASE(R[2]) OF 'H3' GOTOF DONE\nX=99\nDONE: Z='B101'"
+    )
+    rows, _ = nc_to_dataframe(program)
+    assert rows.select("X", "Y", "Z").rows()[-1] == (10.0, 2.0, 5.0)
+    assert nc_source_map(program).blocks["diagnostic"].drop_nulls().is_empty()
+
+
+def test_a_constant_in_single_quotes_is_refused_by_its_own_reason():
+    for written in ("'X1'", "'H7G'", "'B12'", "'H'", "''", "'7F'"):
+        with pytest.raises(NcError, match="Single quotes hold a hexadecimal constant") as error:
+            nc_to_dataframe(f"R1={written}")
+        assert error.value.kind == "unsupported_statement", written
+    # The manual limits the constant to the value range of INT.
+    for written in ("'H80000000'", "'HFFFFFFFF'", "'B1" + "0" * 31 + "'"):
+        with pytest.raises(NcError, match="at most 2147483647") as error:
+            nc_to_dataframe(f"R1={written}")
+        assert error.value.kind == "value_out_of_range", written

@@ -930,6 +930,7 @@ fn describe_rule(rule: Rule) -> &'static str {
         Rule::axis_increment => "an incremental value IC(...)",
         Rule::expression | Rule::primary => "an expression",
         Rule::value | Rule::number | Rule::integer => "a number",
+        Rule::based_integer => "a hexadecimal ('H7F') or binary ('B1001') constant",
         Rule::identifier | Rule::variable | Rule::reserved => "a name",
         Rule::variable_array => "an array element",
         Rule::indices => "array indices",

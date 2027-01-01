@@ -1364,7 +1364,7 @@ pub(crate) fn written(value: &Pair<Rule>) -> Option<Written> {
 pub(crate) fn written_operand(operand: &Pair<Rule>) -> Option<Written> {
     match operand.as_rule() {
         Rule::string_value => Some(Written::Text),
-        Rule::value => Some(Written::Number),
+        Rule::value | Rule::based_integer => Some(Written::Number),
         Rule::arith_fun => {
             let name = operand.clone().into_inner().next()?.as_str().to_uppercase();
             let function = FUNCTIONS.iter().find(|function| function.name == name)?;

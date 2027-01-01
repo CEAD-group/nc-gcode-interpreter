@@ -293,6 +293,12 @@ released to PyPI.
   it through a `VAR` parameter. The returned state still holds both, and
   `start` accepts them with their own values.
 
+- Hexadecimal and binary constants (`R1='H7F'`, `R1='B10000001'`, manual
+  3.15.6) are read wherever a number of an expression can stand, and as the
+  constant of a `CASE` branch. They were refused with a message about missing
+  spaces. A value above 2147483647 is refused (`value_out_of_range`), because
+  the manual limits them to INT.
+
 - An arithmetic fault stops the run on the line that computes it, as the
   control does with alarm 14051 (arithmetic error) and alarm 14096 (illegal
   type conversion) (#184). Before, `R3=100/R1` with `R1=0` stored `inf`, which then
