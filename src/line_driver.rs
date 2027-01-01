@@ -26,8 +26,9 @@ use crate::interpret_rules::{
     canonical_block_number, insert_m_key, interpret_block, is_end_of_program_m_code, resolve_jump, scan_jump_targets,
     BlockFlow,
 };
+use crate::keyword_list::KeywordList;
 use crate::modal_groups::{classify_g_command, normalize_g_command};
-use crate::state::{ColKind, State};
+use crate::state::{ColKind, PassCounter, State};
 use crate::types::{NCParser, Pair, Rule, Value};
 use pest::Parser;
 use rayon::prelude::*;
@@ -89,11 +90,10 @@ enum Word<'a> {
     /// An identifier that is neither a vocabulary command, a frame or
     /// reserved keyword, nor a word operator: a subprogram call with optional
     /// numeric arguments, stored like the grammar path's call value.
-    /// `value` preserves the trailing whitespace that pest's span includes;
-    /// `typo_warn` mirrors `looks_like_axis_word_typo` and is emitted at
-    /// execution time (like the pest path, once per execution, never for
-    /// lines that are decoded but not run).
-    Call { value: &'a str, typo_warn: bool },
+    /// `value` preserves the trailing whitespace that pest's span includes.
+    /// The name is a callable one (`words::is_callable_name`); any other
+    /// word takes the grammar, which refuses it.
+    Call { value: &'a str },
     /// A vocabulary-known keyword or `G<digits>` command: (group, as written).
     GCommand(&'static str, &'a str),
     /// An M code, as written.
@@ -412,25 +412,44 @@ fn interpret_streaming(input: &str, output: &mut Output, state: &mut State) -> R
         }
         return Ok(BlockFlow::Continue);
     }
-    // Decode on a second thread, a few chunks ahead, so execution does not pay
-    // for the decode the indexed driver runs in parallel.
+    execute_decoded_ahead(input, output, state, decode_chunks)
+}
+
+/// Execute `input` while `decode` runs on a second thread, a few chunks
+/// ahead, so execution does not pay for the decode the indexed driver runs in
+/// parallel. `decode` is a parameter so a test can make that thread panic.
+fn execute_decoded_ahead<'a>(
+    input: &'a str,
+    output: &mut Output,
+    state: &mut State,
+    decode: impl FnOnce(&'a str, std::sync::mpsc::SyncSender<DecodedChunk<'a>>, std::sync::mpsc::Receiver<DecodedChunk<'a>>)
+        + Send,
+) -> Result<BlockFlow, ParsingError> {
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodedChunk>(2);
         // Executed chunks go back to the decode thread, which refills their
         // buffers instead of allocating and freeing three per chunk.
         let (spent_sender, spent) = std::sync::mpsc::channel::<DecodedChunk>();
-        scope.spawn(move || decode_chunks(input, sender, spent));
-        // Returning early drops `receiver`, which stops the decode thread.
-        for chunk in receiver {
-            for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
-                let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
-                if !matches!(flow, BlockFlow::Continue) {
-                    return Ok(flow);
+        let decoder = scope.spawn(move || decode(input, sender, spent));
+        let flow = (|| {
+            // Returning early drops `receiver`, which stops the decode thread.
+            for chunk in receiver {
+                for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
+                    let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
+                    if !matches!(flow, BlockFlow::Continue) {
+                        return Ok(flow);
+                    }
                 }
+                let _ = spent_sender.send(chunk);
             }
-            let _ = spent_sender.send(chunk);
+            Ok(BlockFlow::Continue)
+        })();
+        // Joined here because the scope's own join replaces the panic message
+        // of the decode thread with "a scoped thread panicked".
+        match decoder.join() {
+            Ok(()) => flow,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
-        Ok(BlockFlow::Continue)
     })
 }
 
@@ -566,7 +585,7 @@ fn run_lines(
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
     let mut index = 0;
-    let mut jumps_taken = 0;
+    let mut backward_jumps = PassCounter::default();
     while index < execs.len() {
         let flow = match &execs[index] {
             LineExec::Blank => BlockFlow::Continue,
@@ -581,16 +600,10 @@ fn run_lines(
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(targets, index, &request) {
                 Some(destination) => {
-                    // Only backward jumps can form cycles; bound them like
-                    // the loop statements (same >= threshold). Forward jumps
+                    // Only backward jumps can form cycles; forward jumps
                     // strictly advance and are fine in any number.
                     if destination <= index {
-                        jumps_taken += 1;
-                        if jumps_taken >= state.iteration_limit {
-                            return Err(ParsingError::LoopLimit {
-                                limit: state.iteration_limit.to_string(),
-                            });
-                        }
+                        backward_jumps.count(state, request.line_no())?;
                     }
                     index = destination;
                 }
@@ -664,11 +677,12 @@ fn execute_decoded(
                         // the symbol key is the uppercased name (manual 3.3.2),
                         // and every name has exactly one type - a STRING
                         // variable must not silently become numeric.
+                        let written = key;
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
+                        state.note_assignment(&key, written, line.line_no, None)?;
                         output.record_variable_change(&key, *value);
                         record_tool_number(&key, *value, output);
-                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, *value);
                     }
                 }
@@ -702,15 +716,11 @@ fn execute_decoded(
                                     "Warning: Variable '{}' is undefined, initializing to 0.0",
                                     name
                                 ));
-                                state.note_undefined_read(name.as_ref(), line.line_no);
-                                state.symbol_table.insert(name.clone().into_owned(), 0.0);
+                                state.initialize_undefined(name.as_ref(), line.line_no);
                                 0.0
                             }
                             None => {
-                                let preview = state
-                                    .get_line(line.line_no)
-                                    .unwrap_or("(could not retrieve line)")
-                                    .to_string();
+                                let preview = state.line_preview(line.line_no);
                                 return Err(ParsingError::UndefinedVariable {
                                     line_no: line.line_no,
                                     preview,
@@ -761,24 +771,18 @@ fn execute_decoded(
                     }
                     None => {
                         state.warn_unsupported_address(key, line.line_no);
+                        let written = key;
                         let key = key.to_uppercase();
                         reject_string_variable(&key, state, line.line_no)?;
+                        state.note_assignment(&key, written, line.line_no, None)?;
                         let local_value = increment_local(state, &key, value);
                         output.record_variable_change(&key, local_value);
                         record_tool_number(&key, local_value, output);
-                        state.note_assignment(&key, line.line_no, None);
                         state.symbol_table.insert(key, local_value);
                     }
                 }
             }
-            Word::Call { value, typo_warn } => {
-                if *typo_warn {
-                    crate::state::emit_warning(format_args!(
-                        "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
-                        value.trim(),
-                        line.line_no
-                    ));
-                }
+            Word::Call { value } => {
                 let last = output.last_mut().expect("row was just pushed");
                 if let Some(transformation) = crate::output::transformation_value(value) {
                     last.insert(crate::output::TRANSFORMATION_COLUMN, Value::Str(transformation));
@@ -916,14 +920,24 @@ const WORD_OPERATORS: &[&str] = &["DIV", "MOD", "AND", "OR", "XOR", "B_AND", "B_
 
 /// Frame words the grammar path interprets or rejects, never the fast path.
 fn is_frame_keyword(word: &str) -> bool {
-    crate::interpret_rules::FRAME_KEYWORDS
-        .iter()
-        .chain(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS)
-        .any(|kw| kw.eq_ignore_ascii_case(word))
+    const FRAME: KeywordList = KeywordList::new(crate::interpret_rules::FRAME_KEYWORDS);
+    const ORIENTATION: KeywordList = KeywordList::new(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS);
+    FRAME.contains(word) || ORIENTATION.contains(word)
 }
 
 fn is_reserved_word(word: &str) -> bool {
-    RESERVED_WORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
+    const RESERVED: KeywordList = KeywordList::new(RESERVED_WORDS);
+    RESERVED.contains(word)
+}
+
+fn is_word_operator(word: &str) -> bool {
+    const OPERATORS: KeywordList = KeywordList::new(WORD_OPERATORS);
+    OPERATORS.contains(word)
+}
+
+fn is_synchronized_action_keyword(word: &str) -> bool {
+    const KEYWORDS: KeywordList = KeywordList::new(crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS);
+    KEYWORDS.contains(word)
 }
 
 /// First byte of the grammar's `identifier` rule (ASCII_ALPHA or `_`,
@@ -1094,6 +1108,14 @@ fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
     }
 }
 
+/// Whether a DIN word (a block number, an address with a number) that ends
+/// before byte `i` is separated from what follows: by a blank, a comment or
+/// the end of the block (#140). The decoder claims no line in which such a
+/// word runs on; the grammar decides it (`unseparated_words`, `m_command`).
+fn ends_word(bytes: &[u8], i: usize) -> bool {
+    matches!(bytes.get(i), None | Some(b' ' | b'\t' | b';'))
+}
+
 /// Byte-level scanner for trivially decodable lines. Conservative: any
 /// construct beyond `N<d>`, `LABEL:`, `LETTER<num>`, `ident=<const expr>`,
 /// `ident=IC(<product>)`, `ident=(<product>)`, `M<d>`, a vocabulary-known
@@ -1140,8 +1162,8 @@ fn decode_line_inner<'a>(
             i += 1;
         }
         // The grammar's integer needs a non-letter after the digits, so
-        // `N10X5` is a call there, not a block number.
-        if i < n_len && bytes[i].is_ascii_alphabetic() {
+        // `N10X5` is one word there, not a block number.
+        if !ends_word(bytes, i) {
             return DecodeResult::NeedsGrammar;
         }
         n = Some(&line[start..i]);
@@ -1190,9 +1212,7 @@ fn decode_line_inner<'a>(
                 while i < n_len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i == digits_start
-                    || (i < n_len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.'))
-                {
+                if i == digits_start || !ends_word(bytes, i) {
                     return DecodeResult::NeedsGrammar;
                 }
                 let code = &line[word_start..i];
@@ -1235,8 +1255,8 @@ fn decode_line_inner<'a>(
                 let Some(value) = parse_number(line, &mut i) else {
                     return DecodeResult::NeedsGrammar;
                 };
-                // The grammar's axis_word rejects a following '[' (arrays).
-                if i < n_len && bytes[i] == b'[' {
+                // Also keeps arrays (`X1[2]=...`) on the grammar path.
+                if !ends_word(bytes, i) {
                     return DecodeResult::NeedsGrammar;
                 }
                 arena.push(Word::Assign(key, value));
@@ -1255,7 +1275,11 @@ fn decode_line_inner<'a>(
                 // A reserved word is not an `identifier` (`IF=5`) and a frame
                 // keyword takes frame_op at block start (`TRANS=5`), so both
                 // are parse errors in the full grammar, not assignments.
-                if is_reserved_word(word) || is_frame_keyword(word) {
+                // A per-axis setting command without an index is refused by the grammar path.
+                if is_reserved_word(word)
+                    || is_frame_keyword(word)
+                    || crate::axis_settings::AxisSetting::reserving(word).is_some()
+                {
                     return DecodeResult::NeedsGrammar;
                 }
                 i = eq + 1;
@@ -1292,6 +1316,9 @@ fn decode_line_inner<'a>(
                     let Some(value) = fold_const_expr(line, &mut i) else {
                         return DecodeResult::NeedsGrammar;
                     };
+                    if !ends_word(bytes, i) {
+                        return DecodeResult::NeedsGrammar;
+                    }
                     arena.push(Word::Assign(key, value));
                 }
             } else if i < n_len && !(bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b';' || bytes[i] == b'(') {
@@ -1314,14 +1341,18 @@ fn decode_line_inner<'a>(
                         // definition), FGROUP (modal feed-group state, not a
                         // call), PRESETON/PRESETONS (sets an axis value), or a word operator (which would
                         // continue a preceding expression, e.g.
-                        // `X=5 DIV R1`); those take the full grammar.
+                        // `X=5 DIV R1`); those take the full grammar. So does
+                        // a word that is no callable name: the grammar path
+                        // refuses it (#140).
                         if is_reserved_word(word)
+                            || !crate::words::is_callable_name(word)
                             || is_frame_keyword(word)
                             || word.eq_ignore_ascii_case("DEF")
                             || word.eq_ignore_ascii_case("FGROUP")
                             || word.eq_ignore_ascii_case("PRESETON")
                             || word.eq_ignore_ascii_case("PRESETONS")
-                            || WORD_OPERATORS.iter().any(|op| op.eq_ignore_ascii_case(word))
+                            || is_word_operator(word)
+                            || is_synchronized_action_keyword(word)
                         {
                             return DecodeResult::NeedsGrammar;
                         }
@@ -1355,7 +1386,6 @@ fn decode_line_inner<'a>(
                         }
                         let value = &line[word_start..ws_end];
                         i = ws_end;
-                        let typo_warn = !has_args && crate::interpret_rules::looks_like_axis_word_typo(word);
                         // `P=3 FOO` is a repeat count before the name, an error the grammar reports.
                         let p_before = arena[words_start..].iter().any(|w| match w {
                             Word::Assign(key, _) | Word::AssignDynamic { key, .. } => key.eq_ignore_ascii_case("P"),
@@ -1364,7 +1394,7 @@ fn decode_line_inner<'a>(
                         if p_before {
                             return DecodeResult::NeedsGrammar;
                         }
-                        arena.push(Word::Call { value, typo_warn });
+                        arena.push(Word::Call { value });
                         // A repetition count or a second call after the call needs the grammar.
                         let mut rest = i;
                         skip_ws(&mut rest);
@@ -1467,8 +1497,9 @@ mod tests {
     }
 
     fn assert_driver_agrees(program: &str, allow_undefined: bool) {
-        let full = run(program, false, allow_undefined);
-        let fast = run(program, true, allow_undefined);
+        let (full, full_warnings) = crate::state::capture_warnings(|| run(program, false, allow_undefined));
+        let (fast, fast_warnings) = crate::state::capture_warnings(|| run(program, true, allow_undefined));
+        assert_eq!(full_warnings, fast_warnings, "warnings for:\n{program}");
         match (full, fast) {
             (Ok((full_table, full_state)), Ok((fast_table, fast_state))) => {
                 assert_eq!(
@@ -1486,6 +1517,10 @@ mod tests {
                     "translation for:\n{program}"
                 );
                 assert_eq!(full_state.rotation, fast_state.rotation, "rotation for:\n{program}");
+                assert_eq!(
+                    full_state.axis_settings, fast_state.axis_settings,
+                    "axis settings for:\n{program}"
+                );
             }
             (Err(full_err), Err(fast_err)) => {
                 // Both error. Interpretation errors (undefined variable,
@@ -1587,8 +1622,6 @@ mod tests {
             "N53 MATERIAL_UPDATE\nN37 EXTRUDER_ON ;(heaters)\nX1 LAYER_CHANGE M3\nRESET_LAYERS\t;tab",
             // lowercase word is a call, uppercase single letter too
             "x100\nX100",
-            // axis-word-typo warning path (stderr only; rows must agree)
-            "Y2O\nX10Y20",
             // calls that collide with special words are not claimed
             "DEF REAL DEPTH=2.5\nX=DEPTH\nTRANS X10\nX1\nTRANS\nX2",
             // repetition counts and PCALL take the grammar
@@ -1598,10 +1631,287 @@ mod tests {
         }
         // a second call in a block: identical error on both paths
         assert_paths_agree("X1\nFOO BAR", false);
+        // a word that is no callable name (#140): identical error on both paths
+        for program in ["X1 Y", "X1\n_1", "X1\n_2(1) ;c"] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let message = run(program, stage1, false).err().expect(program).to_string();
+                assert!(
+                    message.contains("neither a registered subprogram nor a valid name"),
+                    "{message}"
+                );
+                assert!(!message.contains("separated by a space"), "{message}");
+            }
+        }
         // a repeat count before the name: identical error on both paths
         assert_paths_agree("X1\nP=3 FOO", false);
         // frame keyword mid-block: identical UnsupportedStatement error
         assert_paths_agree("G1 CROTS X0", false);
+    }
+
+    /// The refusal of `program` (#140), identical on both paths and both line drivers.
+    fn unseparated_refusal(program: &str) -> String {
+        assert_paths_agree(program, false);
+        let _guard = env_lock();
+        let full = run(program, false, false).err().map(|e| e.to_string());
+        let fast = run(program, true, false).err().map(|e| e.to_string());
+        assert_eq!(full, fast, "{program}");
+        let message = full.unwrap_or_else(|| panic!("{program:?} must be refused"));
+        assert!(
+            message.starts_with("\nUnsupported statement on line"),
+            "{program}: {message}"
+        );
+        assert!(message.contains("must be separated by a space"), "{program}: {message}");
+        message
+    }
+
+    #[test]
+    fn unseparated_words_are_refused_on_both_paths() {
+        for (program, word) in [
+            ("G54\nN10G55\nX1", "N10G55"),
+            ("N20G1X3 Y0 Z0", "N20G1X3"),
+            ("X1\nX10Y20", "X10Y20"),
+            ("M3S1000", "M3S1000"),
+            ("M8G1 X1 F100", "M8G1"),
+            ("X1 M30X5", "M30X5"),
+            ("m3s1000", "m3s1000"),
+            ("M3M8", "M3M8"),
+            ("G1 X1M3", "X1M3"),
+            ("G1 F100 X10.5Y20.5", "X10.5Y20.5"),
+            ("X-10Y-20", "X-10Y-20"),
+            ("X.5Y1", "X.5Y1"),
+            ("x1.5y2", "x1.5y2"),
+            ("X=10Y=20", "X=10Y=20"),
+            ("R1 = 5X10 ;c", "R1 = 5X10"),
+            ("N10G55(1)", "N10G55(1)"),
+            ("G1 X10Y20(1)", "X10Y20(1)"),
+            ("G1X10.5", "G1X10.5"),
+            ("M3X-5", "M3X-5"),
+            ("X1EX3Y2", "X1EX3Y2"),
+            ("L100P3", "L100P3"),
+            ("TRANS X10Y20", "X10Y20"),
+            ("ATRANS X1.5Z2", "X1.5Z2"),
+            ("X1\nY2O", "Y2O"),
+            ("M30B=-2", "M30B"),
+            ("G1X=5", "G1X"),
+            ("X1_OFS=5", "X1_OFS"),
+            ("N10_X5", "N10_X5"),
+            ("X10_Y20", "X10_Y20"),
+            // An array element: the word is refused before its index is resolved.
+            ("M3FL[E]=5", "M3FL[E]"),
+            ("X1A[2]=5", "X1A[2]"),
+            ("G1 N10FL[R1]=5", "N10FL[R1]"),
+            ("M3FL[0]=SET(1,2)", "M3FL[0]"),
+        ] {
+            let message = unseparated_refusal(program);
+            assert!(
+                message.contains(&format!("The word '{word}' is not supported")),
+                "{program}: {message}"
+            );
+        }
+        // Separated, or one word with another reading: both paths run it.
+        for program in [
+            "N10 G55\nX1 M3 S1000",
+            "X1EX3",
+            "R1=5 X=R1\nL100\nL100 P3",
+            "AB12C\nX1 ;X10Y20",
+            "DEF REAL X1A=2\nX1A=3\nX=X1A",
+            "DEF REAL X1A[3]\nX1A[2]=3\nX1A[0]=SET(1,2)\nX=X1A[2]",
+            "MSG(\"X10Y20\")",
+            "G1 Z=IC(-10)E=IC(2) F=(1000)",
+        ] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            assert!(run(program, true, false).is_ok(), "{program:?} must run");
+        }
+    }
+
+    /// Word separation (#140) next to the per-axis settings and the
+    /// synchronized actions (#168): each rule decides its own blocks, with
+    /// the same outcome on both paths.
+    #[test]
+    fn word_separation_holds_next_to_settings_and_synchronized_actions() {
+        let refusal = |program: &str| {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            run(program, true, false).err().expect(program).to_string()
+        };
+        // A synchronized action is refused whole, whatever its words look like.
+        for program in [
+            "ID=1 DO R1=5",
+            "WHEN $AA_IM[X]>5 DO M3",
+            "ID=1 DO M3S1000",
+            "X10Y20 DO R1=1",
+            "N10G55 DO R1=5",
+            "TRANS X10Y20 DO R1=1",
+        ] {
+            let message = refusal(program);
+            assert!(message.contains("A synchronized action"), "{program}: {message}");
+        }
+        // A keyword that a word runs into starts no action: the word is refused.
+        for (program, word) in [
+            ("X1DO R1=5", "X1DO"),
+            ("ID=1DO R1=5", "ID=1DO"),
+            ("X1 M3S1000", "M3S1000"),
+        ] {
+            let message = refusal(program);
+            assert!(message.contains(&format!("The word '{word}'")), "{program}: {message}");
+            assert!(message.contains("must be separated by a space"), "{program}: {message}");
+        }
+        // A setting is no assignment to an undeclared name, and its value ends at a word boundary.
+        for program in [
+            "ACC[X]=50",
+            "ACC[X]=1.1*100",
+            "N10 JERKLIM[X]=50 X1 M3",
+            "ACC[X]=(50)Y1",
+            "DEF REAL Q7=5\nVELOLIM[X]=Q7*10",
+        ] {
+            assert_paths_agree(program, false);
+            let _guard = env_lock();
+            assert!(run(program, true, false).is_ok(), "{program:?} must run");
+        }
+        for (program, kind) in [
+            ("ACC[X]=50Y1", "parse_context"),
+            ("JERKLIM[X]=5Y", "parse_context"),
+            ("ACC[X]=50ACC[Y]=60", "parse_context"),
+            ("ACC[Q7]=50", "unexpected_axis"),
+            ("ACC[X]=500", "value_out_of_range"),
+        ] {
+            refusal(program);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let error = run(program, stage1, false).err().expect(program);
+                assert_eq!(error.kind(), kind, "{program}: {error}");
+            }
+        }
+        // A word run into a setting is refused as a word, not for its axis index.
+        for (program, word) in [
+            ("M3ACC[X]=50", "M3ACC[X]"),
+            ("X1ACC[X]=50", "X1ACC[X]"),
+            ("G1ACC[X]=50", "G1ACC[X]"),
+            ("N10ACC[X]=50", "N10ACC[X]"),
+            ("X1 M3JERKLIM[Y]=5", "M3JERKLIM[Y]"),
+        ] {
+            let message = unseparated_refusal(program);
+            assert!(message.contains(&format!("The word '{word}'")), "{program}: {message}");
+        }
+        // The two rules about subprogram names: a registered name is called
+        // whatever its shape (#140), and a keyword of synchronized actions
+        // cannot be registered (#168).
+        let with_subprogram = |program: &str, name: &str, stage1: bool| {
+            let extensions = crate::subprogram::Extensions {
+                subprograms: HashMap::from([(name.to_string(), "Y7\nM17\n".to_string())]),
+                ..Default::default()
+            };
+            std::env::set_var("NC_STAGE1", if stage1 { "1" } else { "0" });
+            let result = crate::interpreter::nc_to_table_with(
+                program, None, None, None, 100, false, None, false, None, extensions,
+            );
+            std::env::remove_var("NC_STAGE1");
+            result
+        };
+        let _guard = env_lock();
+        for stage1 in [false, true] {
+            let (table, _) = with_subprogram("X1 A1B", "A1B", stage1).expect("a registered A1B is called");
+            assert!(sorted_columns(&table).iter().any(|(name, _)| name == "Y"), "A1B ran");
+            let error = run("X1 A1B", stage1, false)
+                .err()
+                .expect("an unregistered A1B is refused");
+            assert_eq!(error.kind(), "unsupported_statement");
+            let error = with_subprogram("X1", "DO", stage1)
+                .err()
+                .expect("DO cannot be registered");
+            assert_eq!(error.kind(), "invalid_input", "{error}");
+            assert!(
+                error.to_string().starts_with("Invalid subprograms: DO is a keyword"),
+                "{error}"
+            );
+        }
+    }
+
+    /// `allow_undefined_variables` gives an undefined read the value 0. That
+    /// does not declare the name, so the name rule still refuses it (#140).
+    #[test]
+    fn an_undefined_read_does_not_declare_a_word() {
+        for (program, word) in [
+            ("G0 X0\nR1=M30B\nM30B=-2\nX9", "M30B"),
+            ("G0 X0\nM30B=M30B+1\nX9", "M30B"),
+            ("G0 X0\nX=Q7\nQ7=5", "Q7"),
+            ("G0 X0\nR1=M3FL[2]+1\nM3FL[2]=5", "M3FL[2]"),
+            ("G0 X0\nR1=M3FL[2]\nM3FL[1]=5", "M3FL[1]"),
+        ] {
+            assert_paths_agree(program, true);
+            let _guard = env_lock();
+            for stage1 in [false, true] {
+                let message = run(program, stage1, true).err().expect(program).to_string();
+                assert!(
+                    message.contains(&format!("The word '{word}' is not supported")),
+                    "{program}: {message}"
+                );
+            }
+        }
+        // A declared name, and a name that is no DIN word, run as before.
+        for program in [
+            "DEF REAL M30B\nR1=M30B\nM30B=-2\nX=M30B",
+            "DEF REAL M3FL[3]\nR1=M3FL[2]\nM3FL[2]=5\nX=M3FL[2]",
+            "R1=FOO\nFOO=5\nX=FOO+R7\nR7=1",
+        ] {
+            assert_paths_agree(program, true);
+            let _guard = env_lock();
+            assert!(run(program, true, true).is_ok(), "{program:?} must run");
+        }
+    }
+
+    #[test]
+    fn random_unseparated_words_are_refused_on_both_paths() {
+        // Words joined with and without a blank: one missing blank after a
+        // DIN word refuses the block, with the same error on both paths.
+        let words = [
+            "X5", "Y-3.5", "Z.5", "A+2", "x7", "M3", "G1", "G90", "S1000", "F100", "X=5", "Y=-2", "E=IC(1)",
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..600 {
+            let mut line = String::from(if next(3) == 0 { "N10" } else { "" });
+            let mut joined = false;
+            for _ in 0..1 + next(4) {
+                if !line.is_empty() {
+                    if next(3) == 0 {
+                        // A value in brackets ends its word without a blank.
+                        joined |= !line.ends_with(')');
+                    } else {
+                        line.push(' ');
+                    }
+                }
+                line.push_str(words[next(words.len())]);
+            }
+            if next(4) == 0 {
+                line.push_str(";c");
+            }
+            if !seen.insert(line.clone()) {
+                continue;
+            }
+            let program = format!("G0 X0 F1\n{line}");
+            if joined {
+                unseparated_refusal(&program);
+            } else {
+                assert_paths_agree(&program, false);
+                assert!(
+                    matches!(
+                        super::decode_line(&line, 2, &mut Vec::new()),
+                        super::DecodeResult::Trivial(..)
+                    ),
+                    "{line:?} must stay on the fast path"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1696,12 +2006,7 @@ M30
                 program.push_str("G1 X1 Y2\n");
             }
         }
-        let mut state = crate::state::State::new(
-            vec!["X".to_string(), "Y".to_string(), "F".to_string()],
-            200_000,
-            None,
-            false,
-        );
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X", "Y", "F"], 200_000));
         state.set_input(&program);
         let mut output = crate::output::OutputRows::collect();
         super::interpret_lines(&program, &mut output, &mut state).expect("no error");
@@ -1722,12 +2027,7 @@ M30
                 program.push_str("G1 X1 Y2\n");
             }
         }
-        let mut state = crate::state::State::new(
-            vec!["X".to_string(), "Y".to_string(), "F".to_string()],
-            200_000,
-            None,
-            false,
-        );
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X", "Y", "F"], 200_000));
         state.set_input(&program);
         let mut output = crate::output::OutputRows::collect();
         super::interpret_lines(&program, &mut output, &mut state).expect("no error");
@@ -1780,7 +2080,7 @@ M30
 
     #[test]
     fn streaming_eligibility_and_nested_error_locations() {
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         for program in [
             "X1\nLABEL: X=SIN(30)",
             "X1\nDEF REAL VALUE=2\nTRANS X=VALUE",
@@ -1808,7 +2108,7 @@ M30
     #[test]
     fn streaming_validates_syntax_before_emitting_even_after_m30() {
         let program = "X=SIN(MISSING)\nM30\n  X=";
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         state.set_input(program);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let mut output = crate::output::OutputRows::stream(tx);
@@ -1853,9 +2153,30 @@ M30
         assert_eq!(error.location().map(|l| l.line), Some(expected), "{error}");
     }
 
+    /// #170: the scope's own join would replace the message with "a scoped
+    /// thread panicked".
+    #[test]
+    fn a_decode_thread_panic_keeps_its_message() {
+        let program = "X1\nX2\n";
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
+        state.set_input(program);
+        let mut output = crate::output::OutputRows::collect();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::execute_decoded_ahead(program, &mut output, &mut state, |input, sender, spent| {
+                super::decode_chunks(input, sender, spent);
+                panic!("decode failed after {} lines", input.lines().count());
+            })
+        }))
+        .expect_err("the panic of the decode thread resumes on the executing thread");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("decode failed after 2 lines")
+        );
+    }
+
     #[test]
     fn preflight_chunks_agree_with_a_single_chunk() {
-        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        let mut state = crate::state::State::new(crate::interpreter::RunOptions::for_test(&["X"], 100));
         let body: String = (0..300).map(|i| format!("N{i} X{i} ; café\r\n")).collect();
         let cases = [
             (format!("{body}X=SIN(30)\r\n{body}"), Ok(true)),
@@ -1876,6 +2197,176 @@ M30
                 let joined: String = chunks.iter().map(|range| &program[range.clone()]).collect();
                 assert_eq!(joined, *program, "parts={parts}");
             }
+        }
+    }
+
+    /// The per-axis settings (#168) take the grammar; both paths agree on
+    /// their columns, final state, warnings and errors.
+    #[test]
+    fn per_axis_settings_agree_on_both_paths() {
+        for line in [
+            "JERKLIM[X]=150",
+            "ACC[X]=80 X1",
+            "VELOLIM[RA1]=50",
+            "FGREF[A]=10",
+            "ACCLIMA[X]=50",
+            // A setting command without its index, and synchronized actions, are refused by the grammar path.
+            "ACC=50",
+            "jerklima = 5",
+            "DO R1=5",
+            "ID=1 DO R1=5",
+            "X1 DO R1=5",
+            "WHEN R1==1 DO M3",
+            "EVERY",
+            "from",
+        ] {
+            assert!(
+                matches!(
+                    super::decode_line(line, 1, &mut Vec::new()),
+                    super::DecodeResult::NeedsGrammar
+                ),
+                "{line:?} must take the grammar"
+            );
+        }
+        for program in [
+            "G1 X0 F100\nJERKLIM[X]=150\nX1\nACC[RA1]=80 VELOLIM[Y]=50\nX2\nJERKLIM[X]=100\nX3",
+            "R1=40\nG1 F100 X0\nJERKLIM[X]=R1*2 X1\nacc[x]=R1+1\nX2",
+            "SOFT\nJERKLIM[X]=50\nG1 F100 X1\nBRISK\nX2\nDRIVE\nX3",
+            "X1\nFGREF[A]=10 ACC[A]=1 JERKLIM[A]=200 VELOLIM[A]=100\nA5",
+            "X1\nACC[X]=0",
+            "X1\nACC[X]=201",
+            "X1\nX2\nJERKLIM[X]=200.5",
+            "X1\nVELOLIM[X]=101",
+            "X1\nVELOLIM[Q7]=50",
+            "X1\nJERKLIM[F]=50",
+            "X1\nACC[SPI(1)]=50",
+            "X1\nVELOLIM[S1]=50",
+            "X1\nACC(S1)=50",
+            "X1\nACCLIMA[X]=50",
+            "X1\nJERKLIMA[X]=50\nX2",
+            "X1\nVELOLIMA[X]=50",
+            "X1\nR1=JERKLIM[X]",
+            "X1\nJERKLIM[X]=50\nR1=ACC[X]",
+            "X1\nACC[X]=SET(1,2)",
+            // Warnings: an unset group 21, then BRISK, then a second axis.
+            "JERKLIM[X]=50\nG1 F100 X1\nJERKLIM[Y]=50\nX2\nBRISK\nX3",
+            // Fractions, spindles and names like spindles.
+            "X1\nACC[X]=50.5",
+            "X1\nVELOLIM[X]=100/3",
+            "X1\nACC[S]=50",
+            "X1\nJERKLIM[S]=50",
+            "X1\nJERKLIM[S1]=50",
+            "X1\nFGREF[A]=-1",
+            "X1\nFGREF[A]=0\nA1",
+            // No variable: bare commands, DEF and FOR.
+            "X1\nACC=50\nX2",
+            "X1\nJERKLIMA=50",
+            "X1\nDEF REAL ACC[X]=50",
+            "X1\nDEF REAL FGREF[A]=50",
+            "X1\nDEF REAL ACC[5]\nACC[1]=50",
+            "X1\nFOR ACC[X]=1 TO 3\nX2\nENDFOR",
+            "X1\nFOR FGREF[A]=1 TO 3\nX2\nENDFOR",
+            // Synchronized actions.
+            "X1\nDO ACC[X]=50\nX2",
+            "X1\nID=1 DO JERKLIM[X]=50",
+            "X1\nIDS=1 DO FGREF[A]=5",
+            "X1\nID=1 DO R1=5\nX=R1",
+            "X1\nWHEN $AA_IW[X]>5 DO M3",
+            "X1\nID=2 WHENEVER R1==0 DO R2=1",
+            "X1\nN20 X2 DO R1=5",
+            "FROM=1 EVERY=2 WHEN=3\nX=FROM+EVERY+WHEN",
+            // Loops: a setting made in a loop body carries on after it.
+            "R1=0\nWHILE R1<3\nR1=R1+1\nJERKLIM[X]=R1*10\nX=R1\nENDWHILE\nX9",
+            "R1=0\nG1 F100 X0\nAGAIN: R1=R1+1\nACC[X]=R1*10 X=R1\nIF R1<3 GOTOB AGAIN\nX9",
+            "FOR R1=1 TO 3\nVELOLIM[X]=R1*10\nX=R1\nENDFOR\nX9",
+        ] {
+            assert_paths_agree(program, true);
+            assert_paths_agree(program, false);
+        }
+        // The comparison above sees the warnings and the setting state it claims to compare.
+        let _guard = env_lock();
+        let (result, warnings) = crate::state::capture_warnings(|| {
+            run("JERKLIM[X]=50\nG1 F100 X1\nBRISK\nX2\nJERKLIM[Y]=50 Y1", true, false)
+        });
+        let (_, state) = result.unwrap();
+        assert_eq!(
+            state.axis_settings[crate::axis_settings::AxisSetting::Jerklim],
+            vec![("X".to_string(), 50.0), ("Y".to_string(), 50.0)]
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Warning [line 2]: JERKLIM[X]=50 acts only under SOFT")
+                && warnings[0].contains("start[\"g_groups\"][\"gg21_accel_profile\"]"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("Warning [line 4]: JERKLIM[X]=50 has no effect while BRISK is active"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[2].starts_with("Warning [line 5]: JERKLIM[Y]=50 has no effect"),
+            "{warnings:?}"
+        );
+    }
+
+    /// The keyword list and the grammar's `sync_action_kw` are one vocabulary,
+    /// and the decoder declines every word of it.
+    #[test]
+    fn synchronized_action_keywords_match_the_grammar() {
+        use crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS;
+        use crate::types::{NCParser, Rule};
+        use pest::Parser;
+        let is_keyword = |word: &str| {
+            NCParser::parse(Rule::sync_action_kw, word).is_ok_and(|mut pairs| pairs.next().unwrap().as_str() == word)
+        };
+        for keyword in SYNCHRONIZED_ACTION_KEYWORDS {
+            for spelling in [keyword.to_string(), keyword.to_lowercase()] {
+                assert!(is_keyword(&spelling), "{spelling} must parse as sync_action_kw");
+                assert!(
+                    matches!(
+                        super::decode_line(&spelling, 1, &mut Vec::new()),
+                        super::DecodeResult::NeedsGrammar
+                    ),
+                    "the decoder must decline {spelling}"
+                );
+            }
+        }
+        // Keyword-like words, the grammar's reserved words and every prefix and extension of a keyword.
+        let mut soup: Vec<String> = [
+            "D",
+            "DOO",
+            "DONE",
+            "DO_",
+            "_DO",
+            "DO1",
+            "ID",
+            "IDS",
+            "WHE",
+            "WHEN_",
+            "WHENEVERY",
+            "WHENEVER1",
+            "FROMM",
+            "FRO",
+            "EVER",
+            "EVERYTHING",
+            "EVERYONE",
+            "UNTIL",
+            "THEN",
+            "WHILE",
+            "ALWAYS",
+            "ONCE",
+            "CANCEL",
+        ]
+        .map(String::from)
+        .to_vec();
+        soup.extend(super::RESERVED_WORDS.iter().map(|word| word.to_string()));
+        for keyword in SYNCHRONIZED_ACTION_KEYWORDS {
+            soup.extend((1..keyword.len()).map(|end| keyword[..end].to_string()));
+            soup.extend(["A", "0", "_"].map(|tail| format!("{keyword}{tail}")));
+        }
+        for word in soup {
+            let listed = SYNCHRONIZED_ACTION_KEYWORDS.contains(&word.as_str());
+            assert_eq!(is_keyword(&word), listed, "{word}");
         }
     }
 
@@ -1924,7 +2415,8 @@ M30
             "N10", "N", "10", "X5", "X", "Y1", "=", "5", "-3", "2.5", ".5", "AND", "OR", "XOR", "B_AND", "B_OR",
             "B_XOR", "DIV", "MOD", "NOT", "TRANS", "ROT", "SCALE", "MIRROR", "RPL", "DEF", "IC(2)", "(3*R1)", "(", ")",
             "*", "+", "/", "LBL:", ";c", "G1", "M3", "R1", "_V", "SIN(30)", "E", "F100", "IF", "GOTOF", "X1=", "T",
-            "\"s\"", "[", ",", "<", "x5", "n10", "SET", "$P", "G01", "g003", "M03", "+.5", "1.", "-.",
+            "\"s\"", "[", ",", "<", "x5", "n10", "SET", "$P", "G01", "g003", "M03", "+.5", "1.", "-.", "Y-2", "S1000",
+            "X=1", "FOO", "Q7", "L10", "(1)",
         ];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = |bound: usize| {
@@ -2026,6 +2518,111 @@ M30
                 comment_texts(&run_comment_rows(program, stage1, false)),
                 with_standalone
             );
+        }
+    }
+
+    /// Removes its environment variable on drop, so a failing test leaves none set.
+    struct EnvVar(&'static str);
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            std::env::set_var(name, value);
+            EnvVar(name)
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    /// Run on one path with a small iteration limit, on a worker thread, so a
+    /// loop that is not counted fails the test instead of hanging it.
+    fn run_limited(program: &str, stage1: bool, vm: bool, limit: usize) -> Result<Table, ParsingError> {
+        let _stage1 = EnvVar::set("NC_STAGE1", if stage1 { "1" } else { "0" });
+        let _vm = EnvVar::set("NC_VM", if vm { "1" } else { "0" });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let source = program.to_string();
+        std::thread::spawn(move || {
+            let result = nc_to_table(&source, None, None, None, limit, false, None, false, None);
+            let _ = sender.send(result.map(|(table, _)| table));
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("no result within 20 s, the iteration limit did not stop:\n{program}"))
+    }
+
+    /// Every loop form stops at the iteration limit with the same error, at
+    /// the line of the loop statement or of the backward jump, on every path.
+    #[test]
+    fn loop_limit_agrees_on_every_path() {
+        // (program, line of the error, or None for a program that must run)
+        let cases: [(&str, Option<usize>); 16] = [
+            ("FOR R1=1 TO 2\nR1=1\nENDFOR\nG1 X1 F1\n", Some(1)),
+            ("G1 F1\nFOR R1=1 TO 2\nX=R1\nR1=1\nENDFOR\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 5\nR1=R1-2\nENDFOR\n", Some(2)),
+            ("FOR R2=1 TO 3\nFOR R1=1 TO 2\nR1=1\nENDFOR\nENDFOR\n", Some(2)),
+            ("FOR R2=1 TO 3\nFOR R1=1 TO 2\nR2=1\nENDFOR\nENDFOR\n", Some(1)),
+            ("IF 1==1\nFOR R1=1 TO 2\nR1=1\nENDFOR\nENDIF\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 50\nX=R1\nENDFOR\n", Some(2)),
+            ("G1 F1\nFOR R1=1 TO 49\nX=R1\nENDFOR\n", None),
+            ("G1 F1\nFOR R2=1 TO 40\nFOR R1=1 TO 40\nX=R1\nENDFOR\nENDFOR\n", None),
+            ("R1=1\nWHILE R1<2\nR1=1\nENDWHILE\n", Some(2)),
+            ("R1=1\nWHILE R1<=49\nR1=R1+1\nENDWHILE\n", None),
+            ("G1 F1\nLOOP\nX1\nENDLOOP\n", Some(2)),
+            ("R1=1\nREPEAT\nR1=1\nUNTIL R1>1\n", Some(2)),
+            ("G1 F1\nAGAIN: X1\nGOTOB AGAIN\n", Some(3)),
+            ("G1 F1\nAGAIN: X1\nIF 1==1\nGOTOB AGAIN\nENDIF\n", Some(4)),
+            // Backward jumps are counted per pass over a loop body: 40 passes of 2 jumps each.
+            (
+                "R1=0\nWHILE R1<40\nR2=0\nBACK: R2=R2+1\nIF R2<3 GOTOB BACK\nR1=R1+1\nENDWHILE\n",
+                None,
+            ),
+        ];
+        let _guard = env_lock();
+        for (program, error_line) in cases {
+            let mut reference: Option<Table> = None;
+            for min_bytes in ["0", "18446744073709551615"] {
+                let _min_bytes = EnvVar::set("NC_STREAM_MIN_BYTES", min_bytes);
+                for (stage1, vm) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let path = format!("stage1={stage1} vm={vm} min_bytes={min_bytes}, program:\n{program}");
+                    match (run_limited(program, stage1, vm, 50), error_line) {
+                        (
+                            Err(ParsingError::LoopLimit {
+                                limit,
+                                line_no,
+                                preview,
+                            }),
+                            Some(expected),
+                        ) => {
+                            assert_eq!(limit, "50", "{path}");
+                            assert_eq!(line_no, expected, "{path}");
+                            assert_eq!(Some(preview.as_str()), program.lines().nth(expected - 1), "{path}");
+                        }
+                        (Ok(table), None) => match &reference {
+                            Some(first) => assert_eq!(sorted_columns(first), sorted_columns(&table), "{path}"),
+                            None => reference = Some(table),
+                        },
+                        (Ok(_), Some(_)) => panic!("ran to the end, expected a loop limit: {path}"),
+                        (Err(error), _) => panic!("unexpected error {error}: {path}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_iteration_limit_below_one_is_refused() {
+        let _guard = env_lock();
+        for (stage1, vm) in [(false, false), (true, false), (false, true)] {
+            match run_limited("G1 X1 F1\n", stage1, vm, 0) {
+                Err(ParsingError::InvalidInput { field, message }) => {
+                    assert_eq!(field, "iteration_limit");
+                    assert_eq!(message, "must be at least 1, got 0");
+                }
+                other => panic!("expected invalid_input, got {:?}", other.map(|_| ())),
+            }
         }
     }
 }

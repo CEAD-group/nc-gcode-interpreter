@@ -1,7 +1,8 @@
+use crate::axis_settings::AxisSetting;
 use crate::errors::ParsingError;
 use crate::frame::{self, Matrix3};
 use crate::output::FGROUP_COLUMN;
-use crate::state::{ColKind, State};
+use crate::state::{ColKind, PassCounter, State};
 use crate::types::Pair;
 use crate::types::Rule;
 use crate::types::Value;
@@ -40,6 +41,11 @@ pub struct JumpRequest {
 }
 
 impl JumpRequest {
+    /// The line of the jump statement, where a loop limit is reported.
+    pub(crate) fn line_no(&self) -> usize {
+        self.line_no
+    }
+
     pub fn into_not_found_error(self, state: &State) -> ParsingError {
         // When the destination exists as written, "did you mean" would
         // absurdly suggest the very name the user typed; the actual problem
@@ -233,7 +239,10 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
             if let Some((name, indices)) = external_target(&inner_pair, state)? {
                 return external_result(state.ext.read(&name, &indices), &name, line_no, preview);
             }
+            let variable = inner_pair.clone();
             interpret_variable(inner_pair, state).and_then(|key| {
+                // Checked before the lookup, so no input can make a setting command readable.
+                reject_bare_axis_setting(&variable, &key, state)?;
                 if let Some(value) = state.symbol_table.get(&key).cloned() {
                     state.note_read(&key);
                     Ok(value)
@@ -246,8 +255,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                     ))
                 } else if state.allow_undefined_variables {
                     crate::state::emit_warning(format_args!("Warning: Variable '{}' is undefined, initializing to 0.0", key));
-                    state.note_undefined_read(&key, line_no);
-                    state.symbol_table.insert(key, 0.0);
+                    state.initialize_undefined(&key, line_no);
                     Ok(0.0)
                 } else {
                     Err(ParsingError::UndefinedVariable {
@@ -267,13 +275,13 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
             if let Some(value) = read_actual_position_sysvar(&inner_pair, state)? {
                 return Ok(value);
             }
-            if is_fgref(&inner_pair) {
+            if let Some(word) = axis_setting_word(&inner_pair, state)? {
                 // The value lives only in the output rows, and the control default before the first write is not known.
                 return Err(ParsingError::UnsupportedStatement {
                     line_no,
                     preview,
                     statement: format!("Reading {}", inner_pair.as_str().trim()),
-                    hint: "FGREF can be set but not read back.".to_string(),
+                    hint: format!("{} can be set but not read back.", word.spec().command),
                 });
             }
             interpret_variable_array(inner_pair, state).and_then(|keys| {
@@ -286,8 +294,7 @@ fn interpret_primary(primary: Pair<Rule>, state: &mut State) -> Result<f64, Pars
                         "Warning: Variable array element '{}' is undefined, initializing to 0.0",
                         key
                     ));
-                    state.note_undefined_read(key, line_no);
-                    state.symbol_table.insert(key.clone(), 0.0);
+                    state.initialize_undefined(key, line_no);
                     Ok(0.0)
                 } else {
                     Err(ParsingError::UnknownVariable {
@@ -793,7 +800,7 @@ fn evaluate_unary(pairs: &[Pair<Rule>], pos: &mut usize, state: &mut State) -> R
         let (line_no, preview) = pairs
             .last()
             .map(|p| get_error_context(p, state))
-            .unwrap_or((0, "(could not retrieve line)".to_string()));
+            .unwrap_or_else(|| (0, crate::state::line_preview(None)));
         ParsingError::ParsingContext {
             line_no,
             column: None,
@@ -1622,7 +1629,57 @@ fn reject_mixed_preset(block: &Pair<Rule>, state: &State) -> Result<(), ParsingE
     }
 }
 
-pub(crate) fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
+/// Refuse a call that is neither a registered subprogram, which takes
+/// precedence, nor a callable name: calling a word like N10G55 or Y2O would
+/// silently lose its commands (#140).
+fn refuse_uncallable(call: &Pair<Rule>, parts: &CallParts, state: &State) -> Result<(), ParsingError> {
+    if crate::words::is_callable_name(&parts.name) || state.ext.subprograms.contains_key(&parts.name) {
+        return Ok(());
+    }
+    let (line_no, preview) = get_error_context(call, state);
+    let used_as = crate::words::NameUse::Call;
+    Err(crate::words::invalid_name_error(
+        &parts.name,
+        parts.text.trim(),
+        used_as,
+        line_no,
+        preview,
+    ))
+}
+
+/// Refuse a block that holds a synchronized action before any of its words
+/// runs: its actions belong to the main run (manual 4.18), not to the program.
+fn reject_synchronized_action(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
+    let Some(action) = synchronized_action_of(block) else {
+        return Ok(());
+    };
+    let (line_no, preview) = get_error_context(&action, state);
+    Err(ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: "A synchronized action (NC programming manual 4.18)".to_string(),
+        hint: "Synchronized actions are not executed by this interpreter, so the block is refused, not run as ordinary statements.".to_string(),
+    })
+}
+
+/// The synchronized action of a block. The grammar puts it last, before the
+/// comment, so only the end of the block is read.
+fn synchronized_action_of<'i>(block: &Pair<'i, Rule>) -> Option<Pair<'i, Rule>> {
+    let mut items = block.clone().into_inner();
+    let last = match items.next_back() {
+        Some(comment) if comment.as_rule() == Rule::comment => items.next_back(),
+        last => last,
+    };
+    last.filter(|item| item.as_rule() == Rule::synchronized_action)
+}
+
+/// The checks every block passes before it starts its output row, on both execution paths.
+pub(crate) fn check_block(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
+    reject_synchronized_action(block, state)?;
+    reject_second_call(block, state)
+}
+
+fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
     reject_mixed_preset(block, state)?;
     let mut first: Option<Pair<Rule>> = None;
     let mut count_before: Option<Pair<Rule>> = None;
@@ -1661,6 +1718,8 @@ pub(crate) fn reject_second_call(block: &Pair<Rule>, state: &State) -> Result<()
         if is_g_keyword {
             continue;
         }
+        // Refused here, so the first word that is no call is the one reported.
+        refuse_uncallable(&call, &parts, state)?;
         if let Some(count) = count_before.as_ref().filter(|_| first.is_none()) {
             return Err(annotate_error(
                 &count,
@@ -1711,11 +1770,11 @@ fn interpret_fgroup(call: &Pair<Rule>, state: &State) -> Result<Option<String>, 
     let mut axes: Vec<String> = Vec::new();
     for argument in parts.arguments.into_iter().flat_map(|arguments| arguments.into_inner()) {
         let axis = argument.as_str().trim().to_uppercase();
-        if !is_channel_axis(&axis, state) {
+        if !state.is_channel_axis(&axis) {
             let (line_no, preview) = get_error_context(&argument, state);
             return Err(ParsingError::UnexpectedAxis {
                 axis,
-                axes: state.axis_identifiers.join(", "),
+                axes: state.channel_axes(),
                 line_no,
                 preview,
             });
@@ -1782,7 +1841,7 @@ fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(
     for pair in arguments.chunks(2) {
         let axis = pair[0].as_str().trim().to_uppercase();
         // Programs that preset an axis outside the configured list ran before; keep them running.
-        if !is_channel_axis(&axis, state) {
+        if !state.is_channel_axis(&axis) {
             let (line_no, _) = get_error_context(&pair[0], state);
             crate::state::emit_warning(format_args!(
                 "Warning [line {}]: {} names '{}', which is not a configured axis; the preset is not applied",
@@ -1804,48 +1863,85 @@ fn interpret_preset(call: &Pair<Rule>, state: &mut State) -> Result<Option<Vec<(
     Ok(Some(presets))
 }
 
-/// The output key of an `FGREF[<axis>]` assignment target, `None` when the
-/// array is not FGREF. The index is an axis name, resolved without
-/// `axis_index_map`: the reference radius is kept per axis, not as an array
-/// variable. The interpreter does not know which axes are rotary, so any
-/// configured axis is accepted.
-fn fgref_target(pair: &Pair<Rule>, state: &State) -> Result<Option<String>, ParsingError> {
-    let mut inner = pair.clone().into_inner();
-    let (Some(name), Some(indices)) = (inner.next(), inner.next()) else {
+/// The per-axis setting an array reference names (`FGREF`, `ACC`, `JERKLIM`,
+/// `VELOLIM`), `None` for any other array. The coupling variants (`ACCLIMA`,
+/// ...) are refused here, for reads and writes alike.
+fn axis_setting_word(pair: &Pair<Rule>, state: &State) -> Result<Option<AxisSetting>, ParsingError> {
+    let Some(name) = pair.clone().into_inner().next() else {
         return Ok(None);
     };
-    if name.as_rule() != Rule::identifier || !name.as_str().eq_ignore_ascii_case("FGREF") {
+    if name.as_rule() != Rule::identifier {
         return Ok(None);
     }
-    let index: Vec<Pair<Rule>> = indices.into_inner().collect();
+    if let Some(setting) = AxisSetting::from_coupling_command(name.as_str()) {
+        let (line_no, preview) = get_error_context(pair, state);
+        return Err(ParsingError::UnsupportedStatement {
+            line_no,
+            preview,
+            statement: name.as_str().to_uppercase(),
+            hint: format!(
+                "It limits a following axis of an axis coupling, and couplings are not modelled. Only {}[<axis>] is interpreted.",
+                setting.spec().command
+            ),
+        });
+    }
+    Ok(AxisSetting::from_command(name.as_str()))
+}
+
+/// The setting and output key of a per-axis setting assignment target such
+/// as `FGREF[<axis>]`, `None` when the array is no such setting. The index is
+/// an axis name, resolved without `axis_index_map`: the value is kept per
+/// axis, not as an array variable. The interpreter does not know the axis
+/// types, so any configured channel axis is accepted.
+fn axis_setting_target(pair: &Pair<Rule>, state: &State) -> Result<Option<(AxisSetting, String)>, ParsingError> {
+    let Some(setting) = axis_setting_word(pair, state)? else {
+        return Ok(None);
+    };
+    let spec = setting.spec();
+    let index: Vec<Pair<Rule>> = pair
+        .clone()
+        .into_inner()
+        .nth(1)
+        .into_iter()
+        .flat_map(Pair::into_inner)
+        .collect();
     let axis = match index.as_slice() {
         [single] => single.as_str().trim().to_uppercase(),
         _ => String::new(),
     };
-    if !is_channel_axis(&axis, state) {
-        let (line_no, preview) = get_error_context(pair, state);
-        return Err(ParsingError::UnexpectedAxis {
-            axis: indices_text(pair),
-            axes: state.axis_identifiers.join(", "),
+    // A configured channel axis wins, also one named like a spindle (S1).
+    if state.is_channel_axis(&axis) {
+        return Ok(Some((setting, setting.column(&axis))));
+    }
+    let (line_no, preview) = get_error_context(pair, state);
+    if is_spindle_designator(&axis) {
+        let command = spec.command;
+        let hint = if spec.spindle_form {
+            format!("Spindles are not modelled. Only {command}[<axis>] for a channel axis is interpreted.")
+        } else {
+            format!("{command} has no spindle form, and spindles are not modelled. It takes a channel axis: {command}[<axis>].")
+        };
+        return Err(ParsingError::UnsupportedStatement {
             line_no,
             preview,
+            statement: format!("{} for a spindle", pair.as_str().trim()),
+            hint,
         });
     }
-    Ok(Some(crate::output::fgref_column(&axis)))
+    Err(ParsingError::UnexpectedAxis {
+        axis: indices_text(pair),
+        axes: state.channel_axes(),
+        line_no,
+        preview,
+    })
 }
 
-/// Whether `axis` (uppercase) names a channel axis. The configured axis list
-/// also holds the addresses N, F, S, D and T, which FGROUP and FGREF reject.
-fn is_channel_axis(axis: &str, state: &State) -> bool {
-    state.is_axis(axis) && !crate::state::NON_AXIS_ADDRESSES.contains(&axis)
-}
-
-/// Whether an array reference names FGREF.
-fn is_fgref(pair: &Pair<Rule>) -> bool {
-    pair.clone()
-        .into_inner()
-        .next()
-        .is_some_and(|name| name.as_rule() == Rule::identifier && name.as_str().eq_ignore_ascii_case("FGREF"))
+/// Whether an index (uppercase) names a spindle: `S`, `S<n>` or `SPI(<n>)`.
+fn is_spindle_designator(index: &str) -> bool {
+    index.starts_with("SPI(")
+        || index
+            .strip_prefix('S')
+            .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The text between the brackets of an array reference, for error messages.
@@ -1870,10 +1966,76 @@ fn normalize_reserved_case(key: String, state: &State) -> String {
     }
 }
 
-/// Interpret one assignment. Returns the target key and `Some(value)` for a
-/// numeric assignment, or `None` when the RHS was a quoted string (stored in
-/// `state.string_table`; strings never reach the numeric pipeline).
-fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(String, Option<f64>), ParsingError> {
+/// What an assignment wrote to. A caller decides by this, never by the shape of the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignmentTarget {
+    /// A numeric user variable, stored in the symbol table.
+    Variable,
+    /// A variable the external provider serves; nothing is stored here.
+    External,
+    /// A STRING variable or one of its characters.
+    Text,
+    /// An axis word: the value is a position in local coordinates.
+    Axis,
+    /// A block address such as I or CR: only the output row takes it.
+    BlockAddress,
+    /// A modal per-axis setting; the key is its output column.
+    AxisSetting(AxisSetting),
+}
+
+/// The result of one assignment: the target, its key, and the number
+/// assigned (`None` for a string or a frame value, which never reach the
+/// numeric pipeline).
+#[derive(Debug)]
+pub(crate) struct Assigned {
+    pub target: AssignmentTarget,
+    pub key: String,
+    pub value: Option<f64>,
+}
+
+impl Assigned {
+    fn new(target: AssignmentTarget, key: String, value: Option<f64>) -> Self {
+        Assigned { target, key, value }
+    }
+}
+
+/// Refuse a setting command (or its coupling variant) written without an axis index.
+fn reject_bare_axis_setting(variable: &Pair<Rule>, key: &str, state: &State) -> Result<(), ParsingError> {
+    let Some(setting) = AxisSetting::reserving(key) else {
+        return Ok(());
+    };
+    let (line_no, preview) = get_error_context(variable, state);
+    let command = setting.spec().command;
+    Err(ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("{} without an axis index", key.to_uppercase()),
+        hint: format!(
+            "{} is a reserved NC command, not a variable; the per-axis setting is written {command}[<axis>]=<value>.",
+            key.to_uppercase()
+        ),
+    })
+}
+
+/// The words that start a synchronized action; the grammar's `sync_action_kw`
+/// must match exactly these (a test holds the two together).
+pub(crate) const SYNCHRONIZED_ACTION_KEYWORDS: &[&str] = &["WHENEVER", "WHEN", "FROM", "EVERY", "DO"];
+
+/// Apply the name rule to an array element target before its index is resolved (#140).
+fn check_array_target_name(target: &Pair<Rule>, state: &State) -> Result<(), ParsingError> {
+    let Some(name) = target.clone().into_inner().next() else {
+        return Ok(());
+    };
+    // The rule reads only names that start with a DIN word, in either case.
+    if name.as_rule() != Rule::identifier || !crate::words::starts_with_a_din_word(name.as_str().trim()) {
+        return Ok(());
+    }
+    let base = name.as_str().trim().to_uppercase();
+    state.check_assignment_name(&base, None, target.as_str().trim(), target.line_col().0)
+}
+
+/// Interpret one assignment and say what it wrote to.
+pub(crate) fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<Assigned, ParsingError> {
     let (element_line_no, element_preview) = get_error_context(&element, state);
     // The assignment starts at its target, so this is the column of the name.
     let element_column = state.undeclared.is_some().then(|| element.line_col().1);
@@ -1882,6 +2044,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
     let variable_pair = inner_pairs
         .next()
         .ok_or_else(|| ParsingError::InvalidElementCount { expected: 2, actual: 0 })?;
+    let written = variable_pair.as_str().trim();
 
     let expression_pair = inner_pairs
         .next()
@@ -1907,7 +2070,11 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             element_line_no,
             element_preview,
         )?;
-        return Ok((variable_pair.as_str().trim().to_uppercase(), None));
+        return Ok(Assigned::new(
+            AssignmentTarget::External,
+            variable_pair.as_str().trim().to_uppercase(),
+            None,
+        ));
     }
 
     // A string-valued right-hand side: a quoted literal, a `<<` concatenation,
@@ -1931,6 +2098,7 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             return interpret_string_char_write(variable_pair, text, state);
         }
         let key = normalize_reserved_case(interpret_variable(variable_pair.clone(), state)?, state);
+        reject_bare_axis_setting(&variable_pair, &key, state)?;
         if state.is_axis(&key) || state.is_block_address(&key) {
             return Err(annotate_error(
                 &expression_pair,
@@ -1947,9 +2115,9 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                 state,
             ));
         }
-        state.note_assignment(&key, element_line_no, element_column);
+        state.note_assignment(&key, written, element_line_no, element_column)?;
         state.string_table.insert(key.clone(), text);
-        return Ok((key, None));
+        return Ok(Assigned::new(AssignmentTarget::Text, key, None));
     }
 
     // A served variable is written to the provider and not stored here.
@@ -1971,7 +2139,11 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             element_line_no,
             element_preview,
         )?;
-        return Ok((variable_pair.as_str().trim().to_uppercase(), Some(value)));
+        return Ok(Assigned::new(
+            AssignmentTarget::External,
+            variable_pair.as_str().trim().to_uppercase(),
+            Some(value),
+        ));
     }
 
     // All axis values are now stored as LOCAL coordinates.
@@ -1992,11 +2164,13 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
         }
         (Rule::variable, Rule::axis_increment) => {
             let key = normalize_reserved_case(interpret_variable(variable_pair.clone(), state)?, state);
+            reject_bare_axis_setting(&variable_pair, &key, state)?;
             let value = interpret_axis_increment(expression_pair, state, key.clone())?;
             (key, value)
         }
         (Rule::variable, Rule::expression) => {
             let key = normalize_reserved_case(interpret_variable(variable_pair.clone(), state)?, state);
+            reject_bare_axis_setting(&variable_pair, &key, state)?;
             let value = evaluate_expression(expression_pair, state)?;
             (key, value)
         }
@@ -2010,11 +2184,24 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
                     format!("{name} is a read-only actual position; it cannot be assigned"),
                 ));
             }
-            if let Some(key) = fgref_target(&variable_pair, state)? {
+            if let Some((setting, key)) = axis_setting_target(&variable_pair, state)? {
                 // A modal per-axis setting, not a variable: it reaches only the output row.
-                let value = evaluate_expression(expression_pair, state)?;
-                return Ok((key, Some(value)));
+                let programmed = evaluate_expression(expression_pair, state)?;
+                let value = match setting.check_value(programmed) {
+                    Ok(value) => value,
+                    Err(expected) => {
+                        return Err(ParsingError::ValueOutOfRange {
+                            line_no: element_line_no,
+                            preview: element_preview,
+                            name: key,
+                            value: programmed,
+                            expected,
+                        })
+                    }
+                };
+                return Ok(Assigned::new(AssignmentTarget::AxisSetting(setting), key, Some(value)));
             }
+            check_array_target_name(&variable_pair, state)?;
             let keys = interpret_variable_array(variable_pair, state)?;
             let value = evaluate_expression(expression_pair, state)?;
             (keys[keys.len() - 1].clone(), value)
@@ -2033,11 +2220,13 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
         }
     };
 
-    if state.is_axis(&key) {
+    let target = if state.is_axis(&key) {
         state.update_axis(&key, local_value)?;
+        AssignmentTarget::Axis
     } else if state.is_block_address(&key) {
         // Block addresses (e.g. spline PW/SD/PL) only appear in the output row;
         // they are neither axes nor user variables, so nothing is stored.
+        AssignmentTarget::BlockAddress
     } else if state.string_table.contains_key(&key) {
         // Keep every name in exactly one type: a STRING variable must not
         // silently become numeric (a real control raises a type error).
@@ -2048,23 +2237,23 @@ fn interpret_assignment(element: Pair<Rule>, state: &mut State) -> Result<(Strin
             format!("'{key}' is a STRING variable; it cannot be assigned a number"),
         ));
     } else {
-        state.note_assignment(&key, element_line_no, element_column);
+        state.note_assignment(&key, written, element_line_no, element_column)?;
         state.symbol_table.insert(key.clone(), local_value);
-    }
+        AssignmentTarget::Variable
+    };
 
-    Ok((key, Some(local_value)))
+    Ok(Assigned::new(target, key, Some(local_value)))
 }
 
 /// Write a single character into a STRING variable: `STRING[<index>] = "<char>"`
 /// (manual 4.1.4.8 "Reading and writing of individual characters"). The index
 /// is 0-based; the right-hand side is one character (type CHAR). Returns the
-/// base variable name and `None` (strings never enter the numeric pipeline),
-/// mirroring the whole-string assignment path.
+/// base variable name as a text target, mirroring the whole-string assignment path.
 fn interpret_string_char_write(
     variable_pair: Pair<Rule>,
     text: String,
     state: &mut State,
-) -> Result<(String, Option<f64>), ParsingError> {
+) -> Result<Assigned, ParsingError> {
     // variable_array = { (nc_variable | identifier) ~ "[" ~ indices ~ "]" }
     let (line_no, preview) = get_error_context(&variable_pair, state);
     let mut inner = variable_pair.into_inner();
@@ -2149,7 +2338,7 @@ fn interpret_string_char_write(
     chars[index] = new_char;
     *current = chars.into_iter().collect();
 
-    Ok((key, None))
+    Ok(Assigned::new(AssignmentTarget::Text, key, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -2745,7 +2934,19 @@ fn interpret_array_write(element: Pair<Rule>, output: &mut Output, state: &mut S
     let error =
         |message: String| ParsingError::with_context(line_no, preview.clone(), "array assignment".to_string(), message);
     let mut parts = element.into_inner();
-    let mut target = parts.next().expect("assignment_multi has a target").into_inner();
+    let target = parts.next().expect("assignment_multi has a target");
+    if let Some(setting) = axis_setting_word(&target, state)? {
+        // Not an array: SET or REP would store the values as variables and drop the setting.
+        let command = setting.spec().command;
+        return Err(ParsingError::UnsupportedStatement {
+            line_no,
+            preview,
+            statement: format!("SET or REP on {command}"),
+            hint: format!("{command} takes one value per axis: {command}[<axis>]=<value>."),
+        });
+    }
+    check_array_target_name(&target, state)?;
+    let mut target = target.into_inner();
     let name = interpret_identifier(target.next().expect("variable_array has a name"))?;
     let indices = interpret_indices(target.next().expect("variable_array has indices"), state)?;
     let mut position: Vec<usize> = indices.iter().map(|i| *i as usize).collect();
@@ -3061,6 +3262,9 @@ fn definition_target_name(assignment: &Pair<Rule>, state: &State) -> Option<Stri
     };
     Some(normalize_reserved_case(name, state))
 }
+/// Why a block address cannot be declared, for `ReservedNameUsedAsVariable`.
+const BLOCK_ADDRESS_REASON: &str = "is a reserved block address (spline PW/SD/PL)";
+
 fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<(), ParsingError> {
     let pairs = element.into_inner();
     // Whether this DEF declares STRING[n] variables (the data_type pair
@@ -3068,11 +3272,23 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
     let mut is_string = false;
     let mut declared = crate::state::VarType::Real;
     for pair in pairs {
+        // A setting command is no variable name, in any shape of declaration.
+        if let Some(base) = declared_base(&pair, state) {
+            if let Some(setting) = AxisSetting::reserving(&base) {
+                let (line_no, preview) = get_error_context(&pair, state);
+                return Err(ParsingError::ReservedNameUsedAsVariable {
+                    name: base.to_uppercase(),
+                    reason: format!("names the per-axis setting {}", setting.spec().command),
+                    line_no,
+                    preview,
+                });
+            }
+        }
         // Kept so `variables` and `start` can check a value against the type.
         if let Some(base) = declared_base(&pair, state) {
-            state
-                .var_types
-                .insert(crate::subprogram::base_name(&base).to_uppercase(), declared);
+            let base = crate::subprogram::base_name(&base).to_uppercase();
+            state.note_declaration(&base);
+            state.var_types.insert(base, declared);
         }
         if !state.ext.frames.is_empty() {
             if let Some(base) = declared_base(&pair, state) {
@@ -3100,47 +3316,61 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                     if state.is_axis(&name) {
                         return Err(ParsingError::AxisUsedAsVariable { name, line_no, preview });
                     } else if state.is_block_address(&name) {
-                        return Err(ParsingError::ReservedNameUsedAsVariable { name, line_no, preview });
+                        return Err(ParsingError::ReservedNameUsedAsVariable {
+                            name,
+                            reason: BLOCK_ADDRESS_REASON.to_string(),
+                            line_no,
+                            preview,
+                        });
                     }
                 }
                 let declaring = std::mem::replace(&mut state.declaring, true);
                 let res = interpret_assignment(pair, state);
                 state.declaring = declaring;
-                let res = res?;
-                if state.is_axis(res.0.as_str()) {
-                    return Err(ParsingError::AxisUsedAsVariable {
-                        name: res.0,
-                        line_no,
-                        preview,
-                    });
-                } else if state.is_block_address(res.0.as_str()) {
-                    return Err(ParsingError::ReservedNameUsedAsVariable {
-                        name: res.0,
-                        line_no,
-                        preview,
-                    });
-                }
-                match res.1 {
-                    Some(value) => {
+                let Assigned { target, key, value } = res?;
+                match (target, value) {
+                    (AssignmentTarget::Axis, _) => {
+                        return Err(ParsingError::AxisUsedAsVariable {
+                            name: key,
+                            line_no,
+                            preview,
+                        })
+                    }
+                    (AssignmentTarget::BlockAddress, _) => {
+                        return Err(ParsingError::ReservedNameUsedAsVariable {
+                            name: key,
+                            reason: BLOCK_ADDRESS_REASON.to_string(),
+                            line_no,
+                            preview,
+                        })
+                    }
+                    (AssignmentTarget::AxisSetting(setting), _) => {
+                        return Err(ParsingError::ReservedNameUsedAsVariable {
+                            name: key,
+                            reason: format!("names the per-axis setting {}", setting.spec().command),
+                            line_no,
+                            preview,
+                        })
+                    }
+                    (AssignmentTarget::Variable | AssignmentTarget::Text | AssignmentTarget::External, Some(value)) => {
                         if is_string {
                             return Err(ParsingError::with_context(
                                 line_no,
                                 preview,
                                 "interpret_definition".to_string(),
-                                format!("DEF STRING variable '{}' initialized with a number", res.0),
+                                format!("DEF STRING variable '{key}' initialized with a number"),
                             ));
                         }
-                        output.record_variable_change(&res.0, value);
+                        output.record_variable_change(&key, value);
                     }
-                    None => {
+                    (AssignmentTarget::Variable | AssignmentTarget::Text | AssignmentTarget::External, None) => {
                         if !is_string {
                             return Err(ParsingError::with_context(
                                 line_no,
                                 preview,
                                 "interpret_definition".to_string(),
                                 format!(
-                                    "numeric variable '{}' initialized with a string (declare it DEF STRING[n])",
-                                    res.0
+                                    "numeric variable '{key}' initialized with a string (declare it DEF STRING[n])"
                                 ),
                             ));
                         }
@@ -3166,6 +3396,7 @@ fn interpret_definition(element: Pair<Rule>, output: &mut Output, state: &mut St
                 } else if state.is_block_address(&key) {
                     return Err(ParsingError::ReservedNameUsedAsVariable {
                         name: key,
+                        reason: BLOCK_ADDRESS_REASON.to_string(),
                         line_no,
                         preview,
                     });
@@ -3222,12 +3453,12 @@ fn evaluate_condition(condition: Pair<Rule>, state: &mut State) -> Result<bool, 
 }
 /// Sinumerik REAL comparisons check for relative rather than absolute
 /// equality, with a relative tolerance of 10^-12 (NC programming manual,
-/// "Precision correction on comparison errors (TRUNC)"). This applies to
+/// 4.1.3.6 "Precision correction on comparison errors (TRUNC)"). This applies to
 /// ==, <>, <= and >=, and by default also excludes relatively-equal values
 /// from < and >.
 const REAL_EQUALITY_RELATIVE_TOLERANCE: f64 = 1e-12;
 
-fn reals_equal(lhs: f64, rhs: f64) -> bool {
+pub(crate) fn reals_equal(lhs: f64, rhs: f64) -> bool {
     lhs == rhs || (lhs - rhs).abs() <= REAL_EQUALITY_RELATIVE_TOLERANCE * lhs.abs().max(rhs.abs())
 }
 
@@ -3330,23 +3561,19 @@ fn interpret_statement_while(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
     let condition = pairs.next().expect("Expected a pair, got none");
     let blocks = pairs.next().expect("Expected a pair, got none");
-    let mut loop_count = 0;
-    while evaluate_condition(condition.clone(), state)? && loop_count < state.iteration_limit {
-        loop_count += 1;
+    let mut passes = PassCounter::default();
+    while evaluate_condition(condition.clone(), state)? {
         match interpret_blocks(blocks.clone(), output, state)? {
             BlockFlow::Continue => {}
             // A jump leaves the loop (resolving in an enclosing scope), and
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
-    }
-    if loop_count >= state.iteration_limit {
-        return Err(ParsingError::LoopLimit {
-            limit: state.iteration_limit.to_string(),
-        });
+        passes.count(state, line_no)?;
     }
     Ok(BlockFlow::Continue)
 }
@@ -3357,52 +3584,84 @@ fn interpret_statement_loop(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
     let blocks = pairs.next().expect("Expected a pair, got none");
-    let mut loop_count = 0;
+    let mut passes = PassCounter::default();
     loop {
         match interpret_blocks(blocks.clone(), output, state)? {
             BlockFlow::Continue => {}
             other => return Ok(other),
         }
-        loop_count += 1;
-        if loop_count >= state.iteration_limit {
-            return Err(ParsingError::LoopLimit {
-                limit: state.iteration_limit.to_string(),
-            });
-        }
+        passes.count(state, line_no)?;
     }
 }
-fn interpret_statement_for(
-    element: Pair<Rule>,
+/// Run the initial assignment of a FOR statement and return the counter's
+/// key. The loop reads and increments the counter in the symbol table, so
+/// only a numeric variable of the program can count.
+pub(crate) fn initialize_for_counter(
+    assignment: Pair<Rule>,
     output: &mut Output,
     state: &mut State,
-) -> Result<BlockFlow, ParsingError> {
-    let mut pairs = element.into_inner();
-
-    // Parse and execute the assignment statement
-    let assignment = pairs.next().expect("Expected an assignment, got none");
-    let (assign_line_no, assign_preview) = get_error_context(&assignment, state);
+) -> Result<String, ParsingError> {
+    let (line_no, preview) = get_error_context(&assignment, state);
+    let written = assignment
+        .clone()
+        .into_inner()
+        .next()
+        .map(|target| target.as_str().trim().to_string())
+        .unwrap_or_default();
     if let Some(target) = assignment.clone().into_inner().next() {
         if let Some((name, _)) = external_target(&target, state)? {
             return Err(ParsingError::with_context(
-                assign_line_no,
-                assign_preview,
+                line_no,
+                preview,
                 "FOR statement".to_string(),
                 format!("FOR counter '{name}' is an external variable; a counter must be a variable of the program"),
             ));
         }
     }
-    let (variable_name, initial_value) = interpret_assignment(assignment, state)?;
-    let Some(initial_value) = initial_value else {
-        return Err(ParsingError::with_context(
-            assign_line_no,
-            assign_preview,
-            "FOR statement".to_string(),
-            format!("FOR counter '{variable_name}' cannot be initialized with a string"),
-        ));
+    let Assigned { target, key, value } = interpret_assignment(assignment, state)?;
+    let what = match target {
+        AssignmentTarget::Variable => match value {
+            Some(value) => {
+                output.record_variable_change(&key, value);
+                return Ok(key);
+            }
+            None => "a string",
+        },
+        AssignmentTarget::Text => {
+            return Err(ParsingError::with_context(
+                line_no,
+                preview,
+                "FOR statement".to_string(),
+                format!("FOR counter '{key}' cannot be initialized with a string"),
+            ))
+        }
+        AssignmentTarget::External => "an external variable",
+        AssignmentTarget::Axis => "an axis",
+        AssignmentTarget::BlockAddress => "a block address",
+        AssignmentTarget::AxisSetting(_) => "a per-axis setting",
     };
-    output.record_variable_change(&variable_name, initial_value);
+    Err(ParsingError::UnsupportedStatement {
+        line_no,
+        preview,
+        statement: format!("FOR with the counter {written}"),
+        hint: format!("A FOR counter must be a numeric variable of the program; {written} is {what}."),
+    })
+}
+
+fn interpret_statement_for(
+    element: Pair<Rule>,
+    output: &mut Output,
+    state: &mut State,
+) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
+    let mut pairs = element.into_inner();
+
+    // Parse and execute the assignment statement
+    let assignment = pairs.next().expect("Expected an assignment, got none");
+    let variable_name = initialize_for_counter(assignment, output, state)?;
 
     // Evaluate the TO expression to determine the loop's end value
     let to_expression = pairs.next().expect("Expected a TO expression, got none");
@@ -3412,6 +3671,7 @@ fn interpret_statement_for(
     let blocks = pairs.next().expect("Expected blocks, got none");
 
     // Loop control
+    let mut passes = PassCounter::default();
     while let Some(&current_value) = state.symbol_table.get(&variable_name) {
         if current_value > end_value {
             break; // Exit loop if current value exceeds end value
@@ -3424,6 +3684,8 @@ fn interpret_statement_for(
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
+        // The body can set the counter back, so the passes are bounded too.
+        passes.count(state, line_no)?;
 
         // After parsing blocks, increment the loop control variable
         // Ensure this is done in a separate scope to avoid mutable borrow conflict
@@ -3447,6 +3709,7 @@ fn interpret_statement_repeat_until(
     output: &mut Output,
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
+    let line_no = element.line_col().0;
     let mut pairs = element.into_inner();
     let first_pair = pairs.next().expect("Expected a pair, got none");
     let blocks;
@@ -3491,7 +3754,7 @@ fn interpret_statement_repeat_until(
         }
     }
     let condition = pairs.next().expect("Expected condition, got none");
-    let mut loop_count = 0;
+    let mut passes = PassCounter::default();
     loop {
         match interpret_blocks(blocks.clone(), output, state)? {
             BlockFlow::Continue => {}
@@ -3499,12 +3762,7 @@ fn interpret_statement_repeat_until(
             // an executed end-of-program M code stops it outright.
             other => return Ok(other),
         }
-        loop_count += 1;
-        if loop_count >= state.iteration_limit {
-            return Err(ParsingError::LoopLimit {
-                limit: state.iteration_limit.to_string(),
-            });
-        }
+        passes.count(state, line_no)?;
         if evaluate_condition(condition.clone(), state)? {
             break;
         }
@@ -3730,15 +3988,10 @@ pub(crate) fn is_end_of_program_m_code(code: &str) -> bool {
     matches!(digits.trim_start_matches('0'), "2" | "17" | "30")
 }
 
-/// True for words that look like an axis word with a typo or a missing
-/// space: a letter directly followed by a digit, with more letters later
-/// (Y2O, X10Y20). Legitimate subprogram names rarely have this shape.
-pub(crate) fn looks_like_axis_word_typo(name: &str) -> bool {
-    let chars: Vec<char> = name.chars().collect();
-    chars.len() >= 3
-        && chars[0].is_ascii_alphabetic()
-        && chars[1].is_ascii_digit()
-        && chars[2..].iter().any(|c| c.is_ascii_alphabetic())
+/// The refusal of a grammar `unseparated_words` pair, which spans the words as written.
+fn unseparated_words_error(pair: &Pair<Rule>, state: &State) -> ParsingError {
+    let (line_no, preview) = get_error_context(pair, state);
+    crate::words::unseparated_words_error(pair.as_str(), line_no, preview)
 }
 
 fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut State) -> Result<BlockFlow, ParsingError> {
@@ -3757,6 +4010,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
     for statement in element.into_inner() {
         let last = output.last_mut().expect("Output vector should not be empty");
         match statement.as_rule() {
+            Rule::unseparated_words => return Err(unseparated_words_error(&statement, state)),
             Rule::non_returning_function_call => {
                 let (line_no, preview) = get_error_context(&statement, state);
                 if let Some(axes) = interpret_fgroup(&statement, state)? {
@@ -3823,7 +4077,7 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         continue;
                     }
                 }
-                let value = call.text;
+                let value = call.text.clone();
                 let name = call.name.as_str();
                 let decorated = call.pcall || repetitions.is_some();
                 if !value.contains('(') {
@@ -3878,17 +4132,8 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
                         last.insert(group, Value::Str(name.to_string()));
                         continue;
                     }
-                    // A parenless word like Y2O or X10Y20 is far more likely
-                    // a mistyped axis word than a subprogram call; the
-                    // toolpath would silently lose a move. Warn, but keep the
-                    // call semantics: only the user can tell.
-                    if looks_like_axis_word_typo(name) {
-                        crate::state::emit_warning(format_args!(
-                            "Warning: '{}' (line {}) is interpreted as a subprogram call; did you mean one or more axis words (e.g. Y20)?",
-                            name, line_no
-                        ));
-                    }
                 }
+                refuse_uncallable(&statement, &call, state)?;
                 if let Some(transformation) = crate::output::transformation_value(&value) {
                     last.insert(crate::output::TRANSFORMATION_COLUMN, Value::Str(transformation));
                 }
@@ -3917,10 +4162,15 @@ fn interpret_statement(element: Pair<Rule>, output: &mut Output, state: &mut Sta
             // alternative; both carry (variable_single_char, value) inners.
             Rule::assignment | Rule::axis_word => {
                 let line_no = statement.line_col().0;
-                let (key, local_value) = interpret_assignment(statement, state)?;
+                let Assigned { target, key, value } = interpret_assignment(statement, state)?;
                 // A string assignment is fully handled in the state (string
                 // table); nothing lands in the output row.
-                let Some(local_value) = local_value else { continue };
+                let Some(local_value) = value else { continue };
+                if let AssignmentTarget::AxisSetting(_) = target {
+                    // Only the output row takes a setting; it is no variable and no axis position.
+                    last.insert(crate::output::intern_column(&key), Value::Float(local_value));
+                    continue;
+                }
                 match state.resolve_output_key(&key) {
                     Some((ColKind::Axis, skey)) => {
                         // State keeps local coordinates; the output row gets the machine
@@ -3963,7 +4213,7 @@ fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(S
     let saved_axes = state.axes.clone();
     for pair in pairs {
         let (pair_line_no, pair_preview) = get_error_context(&pair, state);
-        let (key, value) = interpret_assignment(pair, state)?;
+        let Assigned { target, key, value } = interpret_assignment(pair, state)?;
         let Some(value) = value else {
             state.axes = saved_axes;
             return Err(ParsingError::with_context(
@@ -3973,7 +4223,7 @@ fn frame_assignments(pairs: Vec<Pair<Rule>>, state: &mut State) -> Result<Vec<(S
                 format!("frame instruction cannot assign a string to '{key}'"),
             ));
         };
-        if !state.is_axis(&key) {
+        if target != AssignmentTarget::Axis {
             state.axes = saved_axes;
             return Err(ParsingError::UnexpectedAxis {
                 axis: key,
@@ -4221,6 +4471,12 @@ fn interpret_frame_op(element: Pair<Rule>, state: &mut State) -> Result<(), Pars
     let kw = pairs.next().expect("frame_op must start with a frame keyword");
     let op = crate::modal_groups::normalize_g_command(kw.as_str());
     let assignments: Vec<Pair<Rule>> = pairs.collect();
+    if let Some(words) = assignments
+        .iter()
+        .find(|pair| pair.as_rule() == Rule::unseparated_words)
+    {
+        return Err(unseparated_words_error(words, state));
+    }
 
     // A frame instruction never moves the machine (State::change_frame).
     state.change_frame_as(crate::frame::FrameKind::from_keyword(&op), |state| match op.as_str() {
@@ -4334,11 +4590,7 @@ fn interpret_block_number(element: Pair<Rule>, output: &mut Output) {
 }
 fn get_error_context(pair: &Pair<Rule>, state: &State) -> (usize, String) {
     let (line_no, _) = pair.line_col();
-    let preview = state
-        .get_line(line_no)
-        .unwrap_or("(could not retrieve line)")
-        .to_string();
-    (line_no, preview)
+    (line_no, state.line_preview(line_no))
 }
 
 fn annotate_error(pair: &Pair<Rule>, context: &str, message: String, state: &State) -> ParsingError {
@@ -4394,7 +4646,7 @@ pub(crate) fn interpret_block(
         Rule::block => {
             // Start this block's output row, flushing the previous one.
             let line_no = element.line_col().0;
-            reject_second_call(&element, state)?;
+            check_block(&element, state)?;
             let suppressed = begin_offset_block(&element, state, line_no)?;
             output.start_row(line_no)?;
             let omit_comment = state.ext.omit_comment_rows && is_comment_line(&element);
@@ -4493,23 +4745,17 @@ fn run_blocks(
     state: &mut State,
 ) -> Result<BlockFlow, ParsingError> {
     let mut index = 0;
-    let mut jumps_taken = 0;
+    let mut backward_jumps = PassCounter::default();
     while index < block_pairs.len() {
         match interpret_block(block_pairs[index].clone(), output, state)? {
             BlockFlow::Continue => index += 1,
             BlockFlow::EndProgram => return Ok(BlockFlow::EndProgram),
             BlockFlow::Jump(request) => match resolve_jump(targets, index, &request) {
                 Some(destination) => {
-                    // Only backward jumps can form cycles; bound them like the
-                    // loop statements (tripping at the same >= threshold).
-                    // Forward jumps strictly advance and are fine in any number.
+                    // Only backward jumps can form cycles; forward jumps
+                    // strictly advance and are fine in any number.
                     if destination <= index {
-                        jumps_taken += 1;
-                        if jumps_taken >= state.iteration_limit {
-                            return Err(ParsingError::LoopLimit {
-                                limit: state.iteration_limit.to_string(),
-                            });
-                        }
+                        backward_jumps.count(state, request.line_no())?;
                     }
                     index = destination;
                 }
@@ -4524,6 +4770,59 @@ fn run_blocks(
 /// `evaluate_arithmetic_function` validates its argument count via
 /// `check_args` before indexing `args[..]`, so a wrong-arity call returns
 /// `ParsingError::InvalidFunctionArity` instead of panicking.
+#[cfg(test)]
+mod block_check_tests {
+    use super::{synchronized_action_of, Rule};
+    use crate::types::NCParser;
+    use pest::Parser;
+
+    /// Reading the end of a block finds the action that a search of every item finds.
+    #[test]
+    fn the_synchronized_action_is_read_from_the_end_of_the_block() {
+        let mut blocks = 0;
+        let mut actions = 0;
+        for line in [
+            "",
+            "; only a comment",
+            "X1",
+            "N10 X1 Y2 ; c",
+            "N10 LBL: G1 X1 M3 FOO(1) ; c",
+            "MSG(\"DO it\") ; WHEN",
+            "TRANS X1",
+            "DEF REAL DO_IT=1",
+            "DO R1=5",
+            "DO R1=5 ; c",
+            "N10 DO",
+            "ID=1 DO R1=5",
+            "ID=1 WHENEVER $AA_IW[X]>5 DO R1=1 ; c",
+            "N20 X2 Y3 M3 DO R1=5",
+            "X1 FROM R1==1 DO M3;c",
+            "TRANS X1 EVERY R1==1 DO M3",
+            "IF R1==1 GOTOF END",
+            "WHILE R1<3\nDO R1=5 ; c\nX1\nENDWHILE",
+            "IF R1==1 ; c\nWHEN R1==1 DO M3\nELSE\nX1 ; c\nENDIF",
+        ] {
+            let file = NCParser::parse(Rule::file, line).unwrap_or_else(|error| panic!("{line}: {error}"));
+            for block in file.flatten().filter(|pair| pair.as_rule() == Rule::block) {
+                let block = super::Pair::from(block);
+                let found = block
+                    .clone()
+                    .into_inner()
+                    .find(|item| item.as_rule() == Rule::synchronized_action);
+                let read = synchronized_action_of(&block);
+                assert_eq!(
+                    read.as_ref().map(|action| action.as_span()),
+                    found.as_ref().map(|action| action.as_span()),
+                    "{line}"
+                );
+                blocks += 1;
+                actions += usize::from(found.is_some());
+            }
+        }
+        assert!(blocks >= 25 && actions >= 10, "{blocks} blocks, {actions} actions");
+    }
+}
+
 #[cfg(test)]
 mod arity_tests {
     use crate::interpreter::nc_to_table;
