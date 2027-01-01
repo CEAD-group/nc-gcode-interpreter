@@ -272,6 +272,11 @@ released to PyPI.
 
 - A subprogram with an empty name is refused; it could not be called.
 
+- An ordinary axis line no longer pays for the checks that this version adds
+  for unusual lines, and a subprogram that is called again is not checked
+  again. The results are the same. Counted in instructions over 14 programs,
+  a run takes 1 to 12 % fewer than in 0.4.5.
+
 ### Fixed
 
 - `$PI` is the constant 3.1415927 in every expression, as the list manual
