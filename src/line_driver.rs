@@ -870,6 +870,19 @@ enum DecodeResult<'a> {
 /// past it. Rejects exponents, a second dot, or letter/underscore tails;
 /// those need the real grammar.
 fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
+    let value = scan_number(line, i)?;
+    // Exponents, a second dot, or letter tails need the real grammar.
+    if matches!(line.as_bytes().get(*i), Some(b) if b.is_ascii_alphabetic() || matches!(b, b'_' | b'.')) {
+        return None;
+    }
+    Some(value)
+}
+
+/// The longest integer part every REAL holds; a longer one may be no finite number.
+const FINITE_INTEGER_DIGITS: usize = f64::MAX_10_EXP as usize;
+
+/// [`parse_number`] for a caller that checks itself what follows the number.
+fn scan_number(line: &str, i: &mut usize) -> Option<f64> {
     let bytes = line.as_bytes();
     let start = *i;
     if *i < bytes.len() && matches!(bytes[*i], b'+' | b'-') {
@@ -889,14 +902,10 @@ fn parse_number(line: &str, i: &mut usize) -> Option<f64> {
         }
         fraction_digits = *i - fraction_start;
     }
-    if integer_digits + fraction_digits == 0 {
+    if integer_digits + fraction_digits == 0 || integer_digits > FINITE_INTEGER_DIGITS {
         return None;
     }
-    // Exponents, a second dot, or letter tails need the real grammar.
-    if *i < bytes.len() && (bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_' || bytes[*i] == b'.') {
-        return None;
-    }
-    line[start..*i].parse::<f64>().ok().and_then(arith::real)
+    line[start..*i].parse::<f64>().ok()
 }
 
 /// Control-flow keywords the grammar's `reserved` rule forbids as an
@@ -1104,12 +1113,18 @@ fn fold_const_expr(line: &str, i: &mut usize) -> Option<f64> {
     }
 }
 
-/// Whether a DIN word (a block number, an address with a number) that ends
-/// before byte `i` is separated from what follows: by a blank, a comment or
-/// the end of the block (#140). The decoder claims no line in which such a
-/// word runs on; the grammar decides it (`unseparated_words`, `m_command`).
-fn ends_word(bytes: &[u8], i: usize) -> bool {
-    matches!(bytes.get(i), None | Some(b' ' | b'\t' | b';'))
+/// Move `i` from the end of a DIN word (a block number, an address with a
+/// number) over the blanks after it, and report whether the word is separated
+/// from what follows: by a blank, a comment or the end of the block (#140).
+/// The decoder claims no line in which such a word runs on; the grammar
+/// decides it (`unseparated_words`, `m_command`).
+#[inline]
+fn ends_word(bytes: &[u8], i: &mut usize) -> bool {
+    let end = *i;
+    while matches!(bytes.get(*i), Some(b' ' | b'\t')) {
+        *i += 1;
+    }
+    *i > end || matches!(bytes.get(end), None | Some(b';'))
 }
 
 /// Byte-level scanner for trivially decodable lines. Conservative: any
@@ -1159,11 +1174,10 @@ fn decode_line_inner<'a>(
         }
         // The grammar's integer needs a non-letter after the digits, so
         // `N10X5` is one word there, not a block number.
-        if !ends_word(bytes, i) {
+        n = Some(&line[start..i]);
+        if !ends_word(bytes, &mut i) {
             return DecodeResult::NeedsGrammar;
         }
-        n = Some(&line[start..i]);
-        skip_ws(&mut i);
     }
 
     // optional jump label NAME: (2..32 chars, first two letters/underscore)
@@ -1208,10 +1222,10 @@ fn decode_line_inner<'a>(
                 while i < n_len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i == digits_start || !ends_word(bytes, i) {
+                let code = &line[word_start..i];
+                if i == digits_start || !ends_word(bytes, &mut i) {
                     return DecodeResult::NeedsGrammar;
                 }
-                let code = &line[word_start..i];
                 if letter == b'M' {
                     // The block check refuses a sixth M code when the block runs.
                     let m_codes = arena[words_start..]
@@ -1256,15 +1270,16 @@ fn decode_line_inner<'a>(
                     b'E' => "E",
                     _ => return DecodeResult::NeedsGrammar,
                 };
-                let Some(value) = parse_number(line, &mut i) else {
+                let Some(value) = scan_number(line, &mut i) else {
                     return DecodeResult::NeedsGrammar;
                 };
-                // Also keeps arrays (`X1[2]=...`) on the grammar path.
-                if !ends_word(bytes, i) {
+                // Also keeps exponents (`X1EX3`) and arrays (`X1[2]=...`) on the grammar path.
+                if !ends_word(bytes, &mut i) {
                     return DecodeResult::NeedsGrammar;
                 }
                 arena.push(Word::Assign(key, value));
             }
+            continue;
         } else {
             // Multi-character word: keyword command, ident=<expr> or a call.
             while i < n_len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -1320,10 +1335,11 @@ fn decode_line_inner<'a>(
                     let Some(value) = fold_const_expr(line, &mut i) else {
                         return DecodeResult::NeedsGrammar;
                     };
-                    if !ends_word(bytes, i) {
+                    if !ends_word(bytes, &mut i) {
                         return DecodeResult::NeedsGrammar;
                     }
                     arena.push(Word::Assign(key, value));
+                    continue;
                 }
             } else if i < n_len && !(bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b';' || bytes[i] == b'(') {
                 // '[', quotes and operators require the full grammar.
@@ -1665,6 +1681,28 @@ mod tests {
         assert_paths_agree("X1\nFOO BAR", false);
         // words without spaces, or an axis-word typo (#140): identical error on both paths
         assert_paths_agree("X1\nY2O", false);
+        // what may follow a number, and a literal no REAL holds: both paths decide alike
+        for program in [
+            "X.5;c",
+            "X1 \t;c\nY2",
+            "X1\tY2 ",
+            "X=5;c",
+            "X=5 ;c",
+            "X1\nX=5Y1",
+            "X1\nX1EX2",
+            "X1\nX1.2.3",
+            "X1\nX1[2]",
+        ] {
+            assert_paths_agree(program, false);
+        }
+        for digits in [
+            "9".repeat(308),
+            "9".repeat(309),
+            format!("{}1", "0".repeat(400)),
+            "9".repeat(400),
+        ] {
+            assert_paths_agree(&format!("X1\nX{digits} Y=-{digits}.5"), false);
+        }
         assert_paths_agree("X1\nN10G55\nX2", false);
         assert_paths_agree("N20G1X3 Y0 Z0", false);
         assert_paths_agree("x1\nn10g55", false);
