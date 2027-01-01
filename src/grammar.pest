@@ -20,7 +20,14 @@ comment             = @{ ";" ~ (!newline ~ ANY)* }
 // therefore can never parse as a statement. definition and frame_op must
 // stay in front: DEF/TRANS/... are not reserved words, so a statement would
 // otherwise swallow them as function calls or assignments.
-block               =  { block_number_set? ~ (label_def ~ !structure_line_kw)? ~ ((proc_header | extern_decl | redef_decl | definition | frame_op | statement+ | control) ~ !body_end_kw)? ~ comment? }
+block               =  { block_number_set? ~ (label_def ~ !structure_line_kw)? ~ ((proc_header | extern_decl | redef_decl | definition | frame_op | statement+ | control) ~ !body_end_kw)? ~ synchronized_action? ~ comment? }
+// A synchronized action (manual 4.18): [ID=<n> | IDS=<n>] [WHEN | WHENEVER |
+// FROM | EVERY <condition>] DO <actions>. It is taken whole, from its first
+// keyword to the end of the block, and the interpreter refuses it: its
+// actions run in the main run, not as statements of the program. The words
+// before the keyword (ID=1) parse as statements of the same block.
+synchronized_action = { sync_action_kw ~ (!(newline | ";") ~ ANY)* }
+sync_action_kw      = @{ (^"WHENEVER" | ^"WHEN" | ^"FROM" | ^"EVERY" | ^"DO") ~ !(ASCII_ALPHANUMERIC | "_") }
 // A block with a control-structure keyword carries no label (alarm 12630); a
 // conditional jump (IF ... GOTO) is no structure and keeps its label.
 structure_line_kw   = _{ body_end_kw | structure_head_kw | (block_if_kw ~ condition ~ comment? ~ (newline | EOI)) }
@@ -292,7 +299,8 @@ frame_g_code = _{ ^"G" ~ "0"* ~ ("58" | "59" | "25" | "26" | "110" | "111" | "11
 // PCALL may prefix a path to the name and P sets the number of runs (manual
 // 4.2.3.8 and 4.2.3.3). Plain calls keep their span, which is the output value.
 non_returning_function_call =  { (pcall_kw ~ call_path?)? ~ call_target ~ call_repetitions? }
-call_target                 =  { identifier ~ ("(" ~ function_arguments? ~ ")")? }
+// A synchronized-action keyword is no subprogram name: it starts the action part of its block.
+call_target                 =  { !sync_action_kw ~ identifier ~ ("(" ~ function_arguments? ~ ")")? }
 pcall_kw                    = @{ ^"PCALL" ~ !(ASCII_ALPHANUMERIC | "_") }
 call_path                   = @{ ("/" ~ (ASCII_ALPHANUMERIC | "_")+)* ~ "/" }
 call_repetitions            =  { call_repetitions_literal | (^"P" ~ "=" ~ expression) }

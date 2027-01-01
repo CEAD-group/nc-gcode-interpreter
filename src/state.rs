@@ -1,3 +1,4 @@
+use crate::axis_settings::AxisSettingStore;
 use crate::errors::ParsingError;
 use crate::frame::{self, FrameKind, Matrix3, Plane};
 use crate::interpreter::SourceText;
@@ -20,10 +21,35 @@ use std::sync::Arc;
 /// this change, so the default hasher costs nothing there.
 pub(crate) type FxMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
 
+#[cfg(test)]
+thread_local! {
+    /// The warnings of the current thread while a test collects them.
+    static CAPTURED_WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Emit an interpreter warning to stderr. Callers pass `format_args!(...)` so
 /// the message is only formatted at the point of emission.
 pub fn emit_warning(args: std::fmt::Arguments) {
+    #[cfg(test)]
+    {
+        let captured = CAPTURED_WARNINGS.with(|warnings| {
+            let mut warnings = warnings.borrow_mut();
+            warnings.as_mut().map(|list| list.push(args.to_string())).is_some()
+        });
+        if captured {
+            return;
+        }
+    }
     eprintln!("{}", args);
+}
+
+/// Run `run` and return its result with the warnings it emitted on this thread.
+#[cfg(test)]
+pub fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    CAPTURED_WARNINGS.with(|warnings| *warnings.borrow_mut() = Some(Vec::new()));
+    let result = run();
+    let warnings = CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().take());
+    (result, warnings.unwrap_or_default())
 }
 
 /// Block addresses: per-block values that are emitted to the output like axes,
@@ -58,7 +84,7 @@ const UNSUPPORTED_ADDRESSES: &[(&str, &str)] = &[
     ("K1", "CIP intermediate point (I1= J1= K1=)"),
 ];
 
-/// Addresses in the configured axis list that are not channel axes (FGROUP, FGREF).
+/// Addresses in the configured axis list that are not channel axes (FGROUP, the per-axis settings).
 pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 
 /// Which kind of output column an assignment key resolves to. Variables (which
@@ -68,7 +94,7 @@ pub const NON_AXIS_ADDRESSES: &[&str] = &["N", "F", "S", "D", "T"];
 pub enum ColKind {
     Axis,
     Block,
-    /// Modal per-axis setting such as `FGREF[<axis>]`: forward-filled, never a variable.
+    /// Modal value such as FZ: forward-filled.
     Modal,
 }
 
@@ -198,9 +224,10 @@ pub struct State {
     /// The T and transformation column values at the end of the run.
     pub tool: Option<String>,
     pub transformation: Option<String>,
-    /// The FGROUP value and FGREF radii (axis, radius) at the end of the run.
+    /// The FGROUP value at the end of the run.
     pub fgroup: Option<String>,
-    pub fgref: Vec<(String, f64)>,
+    /// The per-axis settings (axis, value) at the end of the run.
+    pub axis_settings: AxisSettingStore,
 }
 
 pub(crate) struct SuppressedFrame {
@@ -211,12 +238,18 @@ pub(crate) struct SuppressedFrame {
     settable: [f64; 6],
 }
 
+/// The name an axis is known by. Axis names are not case-sensitive and the
+/// grammar reads only ASCII names, so it is the ASCII upper case.
+pub(crate) fn canonical_axis_name(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
 impl State {
     /// Creates a new State with the given axis identifiers and configuration.
     ///
     /// # Arguments
     ///
-    /// * `axis_identifiers` - List of valid axis names (e.g., ["X", "Y", "Z", "E"])
+    /// * `axis_identifiers` - The axes by canonical name, as `resolve_axis_identifiers` gives them (e.g., ["X", "Y", "Z", "E"])
     /// * `iteration_limit` - Maximum number of iterations for loops
     /// * `axis_index_map` - Optional mapping of axis names to array indices (e.g., {"E": 4})
     pub fn new(
@@ -225,6 +258,7 @@ impl State {
         axis_index_map: Option<HashMap<String, usize>>,
         allow_undefined_variables: bool,
     ) -> Self {
+        debug_assert!(axis_identifiers.iter().all(|axis| *axis == canonical_axis_name(axis)));
         let mut symbols: HashMap<String, f64> = HashMap::new();
         symbols.insert("TRUE".to_string(), 1.0);
         symbols.insert("FALSE".to_string(), 0.0);
@@ -234,23 +268,13 @@ impl State {
             translation.insert(axis.clone(), 0.0);
         }
 
-        // Validate axis_index_map if provided
-        if let Some(map) = &axis_index_map {
-            for axis in map.keys() {
-                if !axis_identifiers.contains(&axis.to_uppercase()) {
-                    panic!("Axis '{}' in axis_index_map is not a valid axis", axis);
-                }
-            }
-        }
-
         // Pre-resolve every output-column key to its interned &'static str
         // once, up front. Axis identifiers are case-insensitive on lookup, so
-        // the registry is keyed by the uppercased name.
+        // the registry is keyed by the canonical name the identifiers have.
         let mut output_keys: FxMap<String, (ColKind, &'static str)> = FxMap::default();
         for axis in &axis_identifiers {
-            let upper = axis.to_uppercase();
-            let interned = crate::output::intern_column(&upper);
-            output_keys.insert(upper, (ColKind::Axis, interned));
+            let interned = crate::output::intern_column(axis);
+            output_keys.insert(axis.clone(), (ColKind::Axis, interned));
         }
         for &block in BLOCK_ADDRESSES {
             // Block addresses are constants; a direct static lookup is enough,
@@ -265,16 +289,6 @@ impl State {
             output_keys
                 .entry(name.to_string())
                 .or_insert((kind, crate::output::intern_column(name)));
-        }
-
-        for axis in &axis_identifiers {
-            let axis = axis.to_uppercase();
-            if NON_AXIS_ADDRESSES.contains(&axis.as_str()) {
-                continue;
-            }
-            let column = crate::output::fgref_column(&axis);
-            let interned = crate::output::intern_column(&column);
-            output_keys.insert(column, (ColKind::Modal, interned));
         }
 
         let mut one_letter_keys = [None; 128];
@@ -327,7 +341,7 @@ impl State {
             tool: None,
             transformation: None,
             fgroup: None,
-            fgref: Vec::new(),
+            axis_settings: AxisSettingStore::default(),
         }
     }
 
@@ -519,7 +533,49 @@ impl State {
 
     /// Checks if a given key is a valid axis identifier
     pub fn is_axis(&self, key: &str) -> bool {
-        self.axis_identifiers.contains(&key.to_uppercase())
+        self.canonical_axis(key).is_some()
+    }
+
+    /// The canonical name of the configured axis that `name` names, `None`
+    /// when it names none. This is the one resolver for an axis name that
+    /// comes from outside the program, such as a key of `start`: the name is
+    /// taken as written, without regard to ASCII case (#170).
+    pub fn canonical_axis(&self, name: &str) -> Option<String> {
+        let axis = canonical_axis_name(name);
+        self.axis_identifiers.contains(&axis).then_some(axis)
+    }
+
+    /// The canonical name of the channel axis that `name` names. The
+    /// configured axis list also holds the addresses N, F, S, D and T, which
+    /// FGROUP and the per-axis settings reject.
+    pub fn canonical_channel_axis(&self, name: &str) -> Option<String> {
+        self.canonical_axis(name)
+            .filter(|axis| !NON_AXIS_ADDRESSES.contains(&axis.as_str()))
+    }
+
+    /// Whether `name`, written in any case, names a channel axis.
+    pub fn is_channel_axis(&self, name: &str) -> bool {
+        self.canonical_channel_axis(name).is_some()
+    }
+
+    /// The output columns of the channel axes.
+    pub fn channel_axis_columns(&self) -> Vec<&'static str> {
+        self.axis_identifiers
+            .iter()
+            .filter(|axis| self.is_channel_axis(axis))
+            .map(|axis| crate::output::intern_column(axis))
+            .collect()
+    }
+
+    /// The channel axes, comma-separated, for error messages.
+    pub fn channel_axes(&self) -> String {
+        let axes: Vec<&str> = self
+            .axis_identifiers
+            .iter()
+            .map(String::as_str)
+            .filter(|axis| self.is_channel_axis(axis))
+            .collect();
+        axes.join(", ")
     }
 
     /// Checks if a given key is a block address (e.g. spline PW/SD/PL)
@@ -1177,21 +1233,17 @@ impl State {
         Some(self.other_machine(key, local))
     }
 
-    /// Gets the array index for an axis, if a mapping exists
+    /// The array index `axis_index_map` gives an axis, written in any case.
     pub fn get_axis_index(&self, axis: &str, line_no: usize, preview: &str) -> Result<usize, ParsingError> {
-        if let Some(map) = &self.axis_index_map {
-            map.get(axis).copied().ok_or_else(|| ParsingError::MissingAxisMapping {
+        // The map is keyed by canonical name (`canonical_axis_index_map`).
+        self.axis_index_map
+            .as_ref()
+            .and_then(|map| map.get(&canonical_axis_name(axis)).copied())
+            .ok_or_else(|| ParsingError::MissingAxisMapping {
                 line_no,
                 preview: preview.to_string(),
                 axis: axis.to_string(),
             })
-        } else {
-            Err(ParsingError::MissingAxisMapping {
-                line_no,
-                preview: preview.to_string(),
-                axis: axis.to_string(),
-            })
-        }
     }
 
     /// Snapshot the end-of-run state for the Python-facing `.state` dict. The
@@ -1241,7 +1293,7 @@ impl State {
             tool: self.tool.clone(),
             transformation: self.transformation.clone(),
             fgroup: self.fgroup.clone(),
-            fgref: self.fgref.clone(),
+            axis_settings: self.axis_settings.clone(),
         }
     }
 }
@@ -1250,7 +1302,8 @@ impl State {
 /// numeric sub-tables keep their `f64` values; `string_table` carries the
 /// `DEF STRING` variables (a numeric sub-dict cannot hold them). The Python
 /// binding turns this into `{axes, symbol_table, translation, rotation,
-/// string_table, g_groups, feed, tool, transformation, fgroup, fgref}`.
+/// string_table, g_groups, feed, tool, transformation, fgroup}` plus one
+/// key per `AxisSetting`.
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // fields read only by the python-feature bindings, not the bin
 pub struct FinalState {
@@ -1277,6 +1330,6 @@ pub struct FinalState {
     pub tool: Option<String>,
     pub transformation: Option<String>,
     pub fgroup: Option<String>,
-    /// FGREF reference radius per axis, sorted by axis.
-    pub fgref: Vec<(String, f64)>,
+    /// The per-axis settings, each sorted by axis.
+    pub axis_settings: AxisSettingStore,
 }

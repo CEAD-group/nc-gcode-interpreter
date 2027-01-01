@@ -1,5 +1,5 @@
 gg01_motion,X,F,comment
-,,,; Reduce the acceleration of the E axis to 50% of the programmed value
+,,,; The axis name E is the array index 4 through axis_index_map
 G1,50.000,1000.000,
 G1,4.000,1000.000,
 G1,123.000,1000.000,

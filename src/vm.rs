@@ -18,9 +18,9 @@
 //! beside the recursive path and can be diffed against it on the golden corpus.
 
 use super::{
-    evaluate_condition, evaluate_expression, get_error_context, interpret_assignment, interpret_block_number,
-    interpret_case, interpret_definition, interpret_frame_op, interpret_goto, interpret_if_goto, interpret_statement,
-    reject_second_call, resolve_jump, scan_jump_targets, BlockFlow,
+    check_block, evaluate_condition, evaluate_expression, get_error_context, initialize_for_counter,
+    interpret_block_number, interpret_case, interpret_definition, interpret_frame_op, interpret_goto,
+    interpret_if_goto, interpret_statement, resolve_jump, scan_jump_targets, BlockFlow,
 };
 use crate::errors::ParsingError;
 use crate::output::OutputRows as Output;
@@ -305,7 +305,7 @@ fn exec_block<'i>(block: Pair<'i, Rule>, output: &mut Output, state: &mut State)
         });
     }
     let line_no = block.line_col().0;
-    reject_second_call(&block, state)?;
+    check_block(&block, state)?;
     let suppressed = super::begin_offset_block(&block, state, line_no)?;
     output.start_row(line_no)?;
     let omit_comment = state.ext.omit_comment_rows && super::is_comment_line(&block);
@@ -452,17 +452,7 @@ fn enter_for<'i>(
 ) -> Result<ControlOutcome<'i>, ParsingError> {
     let mut pairs = stmt.into_inner();
     let assignment = pairs.next().expect("for: assignment");
-    let (assign_line_no, assign_preview) = get_error_context(&assignment, state);
-    let (var, initial) = interpret_assignment(assignment, state)?;
-    let Some(initial) = initial else {
-        return Err(ParsingError::with_context(
-            assign_line_no,
-            assign_preview,
-            "FOR statement".to_string(),
-            format!("FOR counter '{var}' cannot be initialized with a string"),
-        ));
-    };
-    output.record_variable_change(&var, initial);
+    let var = initialize_for_counter(assignment, output, state)?;
     let to_expr = pairs.next().expect("for: TO expression");
     let end = evaluate_expression(to_expr, state)?;
     let body = pairs.next().expect("for: body blocks");

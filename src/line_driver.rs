@@ -26,6 +26,7 @@ use crate::interpret_rules::{
     canonical_block_number, insert_m_key, interpret_block, is_end_of_program_m_code, resolve_jump, scan_jump_targets,
     BlockFlow,
 };
+use crate::keyword_list::KeywordList;
 use crate::modal_groups::{classify_g_command, normalize_g_command};
 use crate::state::{ColKind, State};
 use crate::types::{NCParser, Pair, Rule, Value};
@@ -412,25 +413,44 @@ fn interpret_streaming(input: &str, output: &mut Output, state: &mut State) -> R
         }
         return Ok(BlockFlow::Continue);
     }
-    // Decode on a second thread, a few chunks ahead, so execution does not pay
-    // for the decode the indexed driver runs in parallel.
+    execute_decoded_ahead(input, output, state, decode_chunks)
+}
+
+/// Execute `input` while `decode` runs on a second thread, a few chunks
+/// ahead, so execution does not pay for the decode the indexed driver runs in
+/// parallel. `decode` is a parameter so a test can make that thread panic.
+fn execute_decoded_ahead<'a>(
+    input: &'a str,
+    output: &mut Output,
+    state: &mut State,
+    decode: impl FnOnce(&'a str, std::sync::mpsc::SyncSender<DecodedChunk<'a>>, std::sync::mpsc::Receiver<DecodedChunk<'a>>)
+        + Send,
+) -> Result<BlockFlow, ParsingError> {
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodedChunk>(2);
         // Executed chunks go back to the decode thread, which refills their
         // buffers instead of allocating and freeing three per chunk.
         let (spent_sender, spent) = std::sync::mpsc::channel::<DecodedChunk>();
-        scope.spawn(move || decode_chunks(input, sender, spent));
-        // Returning early drops `receiver`, which stops the decode thread.
-        for chunk in receiver {
-            for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
-                let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
-                if !matches!(flow, BlockFlow::Continue) {
-                    return Ok(flow);
+        let decoder = scope.spawn(move || decode(input, sender, spent));
+        let flow = (|| {
+            // Returning early drops `receiver`, which stops the decode thread.
+            for chunk in receiver {
+                for (offset, (decoded, line)) in chunk.results.iter().zip(&chunk.lines).enumerate() {
+                    let flow = execute_streamed(decoded, line, chunk.first_line + offset, &chunk.arena, output, state)?;
+                    if !matches!(flow, BlockFlow::Continue) {
+                        return Ok(flow);
+                    }
                 }
+                let _ = spent_sender.send(chunk);
             }
-            let _ = spent_sender.send(chunk);
+            Ok(BlockFlow::Continue)
+        })();
+        // Joined here because the scope's own join replaces the panic message
+        // of the decode thread with "a scoped thread panicked".
+        match decoder.join() {
+            Ok(()) => flow,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
-        Ok(BlockFlow::Continue)
     })
 }
 
@@ -916,14 +936,24 @@ const WORD_OPERATORS: &[&str] = &["DIV", "MOD", "AND", "OR", "XOR", "B_AND", "B_
 
 /// Frame words the grammar path interprets or rejects, never the fast path.
 fn is_frame_keyword(word: &str) -> bool {
-    crate::interpret_rules::FRAME_KEYWORDS
-        .iter()
-        .chain(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS)
-        .any(|kw| kw.eq_ignore_ascii_case(word))
+    const FRAME: KeywordList = KeywordList::new(crate::interpret_rules::FRAME_KEYWORDS);
+    const ORIENTATION: KeywordList = KeywordList::new(crate::interpret_rules::ORIENTATION_FRAME_COMMANDS);
+    FRAME.contains(word) || ORIENTATION.contains(word)
 }
 
 fn is_reserved_word(word: &str) -> bool {
-    RESERVED_WORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
+    const RESERVED: KeywordList = KeywordList::new(RESERVED_WORDS);
+    RESERVED.contains(word)
+}
+
+fn is_word_operator(word: &str) -> bool {
+    const OPERATORS: KeywordList = KeywordList::new(WORD_OPERATORS);
+    OPERATORS.contains(word)
+}
+
+fn is_synchronized_action_keyword(word: &str) -> bool {
+    const KEYWORDS: KeywordList = KeywordList::new(crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS);
+    KEYWORDS.contains(word)
 }
 
 /// First byte of the grammar's `identifier` rule (ASCII_ALPHA or `_`,
@@ -1255,7 +1285,11 @@ fn decode_line_inner<'a>(
                 // A reserved word is not an `identifier` (`IF=5`) and a frame
                 // keyword takes frame_op at block start (`TRANS=5`), so both
                 // are parse errors in the full grammar, not assignments.
-                if is_reserved_word(word) || is_frame_keyword(word) {
+                // A per-axis setting command without an index is refused by the grammar path.
+                if is_reserved_word(word)
+                    || is_frame_keyword(word)
+                    || crate::axis_settings::AxisSetting::reserving(word).is_some()
+                {
                     return DecodeResult::NeedsGrammar;
                 }
                 i = eq + 1;
@@ -1321,7 +1355,8 @@ fn decode_line_inner<'a>(
                             || word.eq_ignore_ascii_case("FGROUP")
                             || word.eq_ignore_ascii_case("PRESETON")
                             || word.eq_ignore_ascii_case("PRESETONS")
-                            || WORD_OPERATORS.iter().any(|op| op.eq_ignore_ascii_case(word))
+                            || is_word_operator(word)
+                            || is_synchronized_action_keyword(word)
                         {
                             return DecodeResult::NeedsGrammar;
                         }
@@ -1467,8 +1502,9 @@ mod tests {
     }
 
     fn assert_driver_agrees(program: &str, allow_undefined: bool) {
-        let full = run(program, false, allow_undefined);
-        let fast = run(program, true, allow_undefined);
+        let (full, full_warnings) = crate::state::capture_warnings(|| run(program, false, allow_undefined));
+        let (fast, fast_warnings) = crate::state::capture_warnings(|| run(program, true, allow_undefined));
+        assert_eq!(full_warnings, fast_warnings, "warnings for:\n{program}");
         match (full, fast) {
             (Ok((full_table, full_state)), Ok((fast_table, fast_state))) => {
                 assert_eq!(
@@ -1486,6 +1522,10 @@ mod tests {
                     "translation for:\n{program}"
                 );
                 assert_eq!(full_state.rotation, fast_state.rotation, "rotation for:\n{program}");
+                assert_eq!(
+                    full_state.axis_settings, fast_state.axis_settings,
+                    "axis settings for:\n{program}"
+                );
             }
             (Err(full_err), Err(fast_err)) => {
                 // Both error. Interpretation errors (undefined variable,
@@ -1853,6 +1893,27 @@ M30
         assert_eq!(error.location().map(|l| l.line), Some(expected), "{error}");
     }
 
+    /// #170: the scope's own join would replace the message with "a scoped
+    /// thread panicked".
+    #[test]
+    fn a_decode_thread_panic_keeps_its_message() {
+        let program = "X1\nX2\n";
+        let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
+        state.set_input(program);
+        let mut output = crate::output::OutputRows::collect();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::execute_decoded_ahead(program, &mut output, &mut state, |input, sender, spent| {
+                super::decode_chunks(input, sender, spent);
+                panic!("decode failed after {} lines", input.lines().count());
+            })
+        }))
+        .expect_err("the panic of the decode thread resumes on the executing thread");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("decode failed after 2 lines")
+        );
+    }
+
     #[test]
     fn preflight_chunks_agree_with_a_single_chunk() {
         let mut state = crate::state::State::new(vec!["X".into()], 100, None, false);
@@ -1876,6 +1937,176 @@ M30
                 let joined: String = chunks.iter().map(|range| &program[range.clone()]).collect();
                 assert_eq!(joined, *program, "parts={parts}");
             }
+        }
+    }
+
+    /// The per-axis settings (#168) take the grammar; both paths agree on
+    /// their columns, final state, warnings and errors.
+    #[test]
+    fn per_axis_settings_agree_on_both_paths() {
+        for line in [
+            "JERKLIM[X]=150",
+            "ACC[X]=80 X1",
+            "VELOLIM[RA1]=50",
+            "FGREF[A]=10",
+            "ACCLIMA[X]=50",
+            // A setting command without its index, and synchronized actions, are refused by the grammar path.
+            "ACC=50",
+            "jerklima = 5",
+            "DO R1=5",
+            "ID=1 DO R1=5",
+            "X1 DO R1=5",
+            "WHEN R1==1 DO M3",
+            "EVERY",
+            "from",
+        ] {
+            assert!(
+                matches!(
+                    super::decode_line(line, 1, &mut Vec::new()),
+                    super::DecodeResult::NeedsGrammar
+                ),
+                "{line:?} must take the grammar"
+            );
+        }
+        for program in [
+            "G1 X0 F100\nJERKLIM[X]=150\nX1\nACC[RA1]=80 VELOLIM[Y]=50\nX2\nJERKLIM[X]=100\nX3",
+            "R1=40\nG1 F100 X0\nJERKLIM[X]=R1*2 X1\nacc[x]=R1+1\nX2",
+            "SOFT\nJERKLIM[X]=50\nG1 F100 X1\nBRISK\nX2\nDRIVE\nX3",
+            "X1\nFGREF[A]=10 ACC[A]=1 JERKLIM[A]=200 VELOLIM[A]=100\nA5",
+            "X1\nACC[X]=0",
+            "X1\nACC[X]=201",
+            "X1\nX2\nJERKLIM[X]=200.5",
+            "X1\nVELOLIM[X]=101",
+            "X1\nVELOLIM[Q7]=50",
+            "X1\nJERKLIM[F]=50",
+            "X1\nACC[SPI(1)]=50",
+            "X1\nVELOLIM[S1]=50",
+            "X1\nACC(S1)=50",
+            "X1\nACCLIMA[X]=50",
+            "X1\nJERKLIMA[X]=50\nX2",
+            "X1\nVELOLIMA[X]=50",
+            "X1\nR1=JERKLIM[X]",
+            "X1\nJERKLIM[X]=50\nR1=ACC[X]",
+            "X1\nACC[X]=SET(1,2)",
+            // Warnings: an unset group 21, then BRISK, then a second axis.
+            "JERKLIM[X]=50\nG1 F100 X1\nJERKLIM[Y]=50\nX2\nBRISK\nX3",
+            // Fractions, spindles and names like spindles.
+            "X1\nACC[X]=50.5",
+            "X1\nVELOLIM[X]=100/3",
+            "X1\nACC[S]=50",
+            "X1\nJERKLIM[S]=50",
+            "X1\nJERKLIM[S1]=50",
+            "X1\nFGREF[A]=-1",
+            "X1\nFGREF[A]=0\nA1",
+            // No variable: bare commands, DEF and FOR.
+            "X1\nACC=50\nX2",
+            "X1\nJERKLIMA=50",
+            "X1\nDEF REAL ACC[X]=50",
+            "X1\nDEF REAL FGREF[A]=50",
+            "X1\nDEF REAL ACC[5]\nACC[1]=50",
+            "X1\nFOR ACC[X]=1 TO 3\nX2\nENDFOR",
+            "X1\nFOR FGREF[A]=1 TO 3\nX2\nENDFOR",
+            // Synchronized actions.
+            "X1\nDO ACC[X]=50\nX2",
+            "X1\nID=1 DO JERKLIM[X]=50",
+            "X1\nIDS=1 DO FGREF[A]=5",
+            "X1\nID=1 DO R1=5\nX=R1",
+            "X1\nWHEN $AA_IW[X]>5 DO M3",
+            "X1\nID=2 WHENEVER R1==0 DO R2=1",
+            "X1\nN20 X2 DO R1=5",
+            "FROM=1 EVERY=2 WHEN=3\nX=FROM+EVERY+WHEN",
+            // Loops: a setting made in a loop body carries on after it.
+            "R1=0\nWHILE R1<3\nR1=R1+1\nJERKLIM[X]=R1*10\nX=R1\nENDWHILE\nX9",
+            "R1=0\nG1 F100 X0\nAGAIN: R1=R1+1\nACC[X]=R1*10 X=R1\nIF R1<3 GOTOB AGAIN\nX9",
+            "FOR R1=1 TO 3\nVELOLIM[X]=R1*10\nX=R1\nENDFOR\nX9",
+        ] {
+            assert_paths_agree(program, true);
+            assert_paths_agree(program, false);
+        }
+        // The comparison above sees the warnings and the setting state it claims to compare.
+        let _guard = env_lock();
+        let (result, warnings) = crate::state::capture_warnings(|| {
+            run("JERKLIM[X]=50\nG1 F100 X1\nBRISK\nX2\nJERKLIM[Y]=50 Y1", true, false)
+        });
+        let (_, state) = result.unwrap();
+        assert_eq!(
+            state.axis_settings[crate::axis_settings::AxisSetting::Jerklim],
+            vec![("X".to_string(), 50.0), ("Y".to_string(), 50.0)]
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Warning [line 2]: JERKLIM[X]=50 acts only under SOFT")
+                && warnings[0].contains("start[\"g_groups\"][\"gg21_accel_profile\"]"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("Warning [line 4]: JERKLIM[X]=50 has no effect while BRISK is active"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[2].starts_with("Warning [line 5]: JERKLIM[Y]=50 has no effect"),
+            "{warnings:?}"
+        );
+    }
+
+    /// The keyword list and the grammar's `sync_action_kw` are one vocabulary,
+    /// and the decoder declines every word of it.
+    #[test]
+    fn synchronized_action_keywords_match_the_grammar() {
+        use crate::interpret_rules::SYNCHRONIZED_ACTION_KEYWORDS;
+        use crate::types::{NCParser, Rule};
+        use pest::Parser;
+        let is_keyword = |word: &str| {
+            NCParser::parse(Rule::sync_action_kw, word).is_ok_and(|mut pairs| pairs.next().unwrap().as_str() == word)
+        };
+        for keyword in SYNCHRONIZED_ACTION_KEYWORDS {
+            for spelling in [keyword.to_string(), keyword.to_lowercase()] {
+                assert!(is_keyword(&spelling), "{spelling} must parse as sync_action_kw");
+                assert!(
+                    matches!(
+                        super::decode_line(&spelling, 1, &mut Vec::new()),
+                        super::DecodeResult::NeedsGrammar
+                    ),
+                    "the decoder must decline {spelling}"
+                );
+            }
+        }
+        // Keyword-like words, the grammar's reserved words and every prefix and extension of a keyword.
+        let mut soup: Vec<String> = [
+            "D",
+            "DOO",
+            "DONE",
+            "DO_",
+            "_DO",
+            "DO1",
+            "ID",
+            "IDS",
+            "WHE",
+            "WHEN_",
+            "WHENEVERY",
+            "WHENEVER1",
+            "FROMM",
+            "FRO",
+            "EVER",
+            "EVERYTHING",
+            "EVERYONE",
+            "UNTIL",
+            "THEN",
+            "WHILE",
+            "ALWAYS",
+            "ONCE",
+            "CANCEL",
+        ]
+        .map(String::from)
+        .to_vec();
+        soup.extend(super::RESERVED_WORDS.iter().map(|word| word.to_string()));
+        for keyword in SYNCHRONIZED_ACTION_KEYWORDS {
+            soup.extend((1..keyword.len()).map(|end| keyword[..end].to_string()));
+            soup.extend(["A", "0", "_"].map(|tail| format!("{keyword}{tail}")));
+        }
+        for word in soup {
+            let listed = SYNCHRONIZED_ACTION_KEYWORDS.contains(&word.as_str());
+            assert_eq!(is_keyword(&word), listed, "{word}");
         }
     }
 
